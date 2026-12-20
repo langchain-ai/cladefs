@@ -96,18 +96,34 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
   convert it. (Exception: `bucket layout`'s `oldest` was raised from 31 to 39 — `storage` 6 — by
   hotbed question 738.)
-- **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
-  its gates in `metadata.json` (`formats::Gates`: active `storage` plus the retired `removed_fxfs`
-  field, serialized as `fxfs` 66) at format time (`format-bucket` initializes `storage`
-  to this build's current version; `add-bucket` copies the root bucket's gates). Host writers
-  consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually differs
-  between `N-1` and `N`; existing per-format header numbers stay private to each format's decoder.
-  During partial/rolling upgrades and potential rollbacks, new builds read `oldest..=current` while
-  continuing to write the gated version until an operator explicitly ratchets forward
-  (`cladefsctl ratchet`), so mixed old/new nodes interoperate and rollbacks stay safe. When adding
-  a new `storage` version `N+1`, keep the `N` encoder working and fail hard (`ENOTSUP` /
-  format-gated error) if a caller explicitly requests an `N+1`-only feature before the bucket is
-  ratcheted.
+- **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
+  Each bucket stores its gates in `metadata.json` (`formats::Gates`: active `storage` plus the
+  retired `removed_fxfs` field, serialized as `fxfs` 66) at format time (`format-bucket` initializes
+  `storage` to this build's current version; `add-bucket` copies the root bucket's gates). Reading
+  stays `OLDEST_STORAGE..=CURRENT_STORAGE` (`oldest..=current` of every family, indefinitely);
+  writing has a floor of `CURRENT_STORAGE - 1` (`formats::gates::OLDEST_WRITABLE_STORAGE`). A build
+  writes its current storage version (`CURRENT_STORAGE`) and the one before
+  (`CURRENT_STORAGE - 1`) — keeping rolling upgrades and one-step rollbacks safe while mixed
+  old/new nodes run side by side — and refuses, hard and by name (`GateError::BelowWriteFloor`,
+  naming the bucket's level, the floor, and `cladefsctl ratchet`), to write to any readable bucket
+  ratcheted lower (`OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`; buckets below `OLDEST_STORAGE` or
+  lacking gates while non-empty are refused as `GateError::IncompatibleGate`). `[bucket] ratchet =
+  "latest"` ratchets readable older buckets first and checks after, and read-only paths and
+  `cladefsctl ratchet` still work on buckets in `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`. Host
+  writers consult `formats::Ratchet` (`ratchet.storage() >= CURRENT_STORAGE`) only where a format
+  actually differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
+  numbers stay private to each format's decoder. When adding a new `storage` version `N+1`, keep
+  the `N` encoder working, delete the `N-1` writer path in the same change, and fail hard
+  (`ENOTSUP` / format-gated error) if a caller explicitly requests an `N+1`-only feature before the
+  bucket is ratcheted. Upgrading across several storage versions goes through the last build that
+  writes each, or ratchets first.
+- **Unreadable `storage_versions` are refused at open (the user, 2026-12-17; board 18791).** Every
+  build checks a bucket's `metadata.json` `storage_versions` against
+  `OLDEST_STORAGE..=CURRENT_STORAGE` whenever loading a bucket to open cells, for readers and
+  writers alike, and refuses hard by name (`GateError::UnreadableStorageVersions`) if any version
+  in the list is outside what this build reads. Metadata inspection (`cladefsctl formats`,
+  `cladefsctl buckets`) and `cladefsctl ratchet` keep working so operators can inspect why a bucket
+  was refused.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised

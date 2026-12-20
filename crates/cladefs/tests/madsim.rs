@@ -3048,7 +3048,7 @@ async fn ephemeral_reopens_after_base_retirement() {
     record.paths_from = layout::Head::FINAL - 2;
     record.opened = None;
     record.legacy = None;
-    let (_, bytes) = record.encode_for_storage(9).unwrap();
+    let (_, bytes) = record.encode_for_storage(bucket.ratchet().storage()).unwrap();
     bucket.put(&layout::head(base), bytes.into(), PutMode::Overwrite).await.unwrap();
     // A second writer's checkpoint at the same segment cannot identify the
     // epoch a standing reference pins. Neither candidate may be discarded.

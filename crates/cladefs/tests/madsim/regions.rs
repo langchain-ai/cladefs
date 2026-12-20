@@ -406,10 +406,12 @@ impl Kms {
 }
 
 /// A region's bucket as a build before `metadata.json` left it, and its hosts (board 17383).
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Older {
     /// Its `formats` (format gates v1): these gates, or none, a pre-ratchet bucket's.
     gates: Option<formats::Gates>,
+    /// Optional explicit `metadata.json` bytes written instead of `formats` v1.
+    metadata: Option<Vec<u8>>,
     /// What its hosts keep.
     kept: Kept,
     /// Whether its hosts are configured with the next region's KMS, not the one its registry entry
@@ -481,10 +483,13 @@ impl Regions {
             identity::spread_to(&registry, entry, bucket).await.unwrap();
         }
         for (region, bucket) in (1..=count).zip(&opened) {
-            let Some(Older { gates, .. }) = older(region) else { continue };
+            let Some(Older { gates, metadata, .. }) = older(region) else { continue };
             bucket_cell::Bucket::delete(bucket, layout::METADATA).await.unwrap();
             bucket_cell::Bucket::delete(bucket, layout::FORMATS).await.unwrap();
-            if let Some(gates) = gates {
+            if let Some(bytes) = metadata {
+                let made = bucket_cell::bucket::create(bucket, layout::METADATA, bytes);
+                assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
+            } else if let Some(gates) = gates {
                 let made =
                     bucket_cell::bucket::create(bucket, layout::FORMATS, crate::formats_v1(gates));
                 assert!(matches!(made.await.unwrap(), bucket_cell::bucket::Created::Created(_)));
@@ -2162,10 +2167,16 @@ async fn hosts_ratcheting_to_the_latest_spread_it_to_every_bucket() {
         Some(match region {
             1 => Older {
                 gates: Some(Gates::oldest()),
+                metadata: None,
                 kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
                 foreign_kms: false,
             },
-            _ => Older { gates: Some(Gates::oldest()), kept: Kept::NONE, foreign_kms: false },
+            _ => Older {
+                gates: Some(Gates::oldest()),
+                metadata: None,
+                kept: Kept::NONE,
+                foreign_kms: false,
+            },
         })
     };
     let world = Regions::boot_older(vec![Kms::trusting(); 2], ODDS, older).await;
@@ -2274,6 +2285,7 @@ async fn a_boot_refused_leaves_its_gates(policy: cladefs_core::config::RatchetPo
     let older = |region| {
         (region == 1).then_some(Older {
             gates: Some(gated),
+            metadata: None,
             kept: Kept::NONE.with_ratchet(policy),
             foreign_kms: true,
         })
@@ -2295,5 +2307,81 @@ async fn a_boot_refused_leaves_its_gates(policy: cladefs_core::config::RatchetPo
     for host in hosts_of(1) {
         let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
         assert!(!serving, "host {host} booted under a KMS its bucket doesn't record");
+    }
+}
+
+/// Board 18791: a bucket ratcheted below this build's write floor (`OLDEST_WRITABLE_STORAGE - 1`)
+/// is refused at daemon boot under `ratchet = "manual"` (leaving the bucket's metadata untouched),
+/// including when a registry member bucket is below the floor; `ratchet = "latest"` raises it and
+/// boots.
+#[madsim::test]
+async fn boot_refuses_below_write_floor_and_registry_member_below_floor() {
+    use cladefs_core::config::RatchetPolicy;
+    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, Gates, OLDEST_WRITABLE_STORAGE};
+    let below = Gates { storage: OLDEST_WRITABLE_STORAGE - 1, removed_fxfs: CURRENT_REMOVED_FXFS };
+    // Region 1 is at CURRENT_STORAGE, region 2 is below the write floor (storage 7); both use
+    // `Manual`, so hosts in BOTH regions refuse to boot (region 2 on its home bucket, region 1 on
+    // its reachable registry member bucket 2), leaving region 2's `formats` v1 untouched.
+    let older = |region| {
+        (region == 2).then_some(Older {
+            gates: Some(below),
+            metadata: None,
+            kept: Kept::NONE.with_ratchet(RatchetPolicy::Manual),
+            foreign_kms: false,
+        })
+    };
+    let world = Regions::boot_older(vec![Kms::trusting(); 2], Odds::NONE, older).await;
+    madsim::time::sleep(Duration::from_secs(30)).await;
+    for host in hosts_of(1).into_iter().chain(hosts_of(2)) {
+        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
+        assert!(!serving, "host {host} booted despite bucket 2 being below write floor");
+    }
+    let seen2 = &world.region(2).seen;
+    let formats = bucket_cell::Bucket::get(&**seen2, layout::FORMATS).await.unwrap();
+    let as_left =
+        format!("cladefs format 1\nstorage {}\nfxfs {}\n", below.storage, below.removed_fxfs);
+    assert_eq!(String::from_utf8_lossy(&formats.bytes), as_left, "bucket 2 `formats` was written");
+    assert!(matches!(
+        bucket_cell::Bucket::get(&**seen2, layout::METADATA).await,
+        Err(bucket_cell::bucket::Error::NotFound)
+    ));
+    // Once an operator ratchets region 2 to `CURRENT_STORAGE`, both regions' hosts boot cleanly!
+    bucket_cell::gates::ratchet(&**seen2, Some(CURRENT_STORAGE), None).await.unwrap();
+    madsim::time::timeout(Duration::from_secs(60), async {
+        for host in hosts_of(1).into_iter().chain(hosts_of(2)) {
+            while !daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving()) {
+                madsim::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    })
+    .await
+    .expect("hosts never booted after operator ratcheted bucket 2");
+}
+
+/// Board 18791: a bucket whose `metadata.json` lists an unreadable storage version
+/// (`CURRENT_STORAGE + 1`) alongside a readable `storage` gate (`CURRENT_STORAGE`) is refused at
+/// daemon boot even under `ratchet = "latest"`.
+#[madsim::test]
+async fn boot_refuses_unreadable_storage_versions_even_under_latest() {
+    use cladefs_core::config::RatchetPolicy;
+    use formats::gates::{CURRENT_STORAGE, Gates};
+    let bad = bucket_cell::metadata::Metadata::new(
+        Gates::current(),
+        std::collections::BTreeSet::from([CURRENT_STORAGE, CURRENT_STORAGE + 1]),
+    )
+    .encode();
+    let world = Regions::boot_older(vec![Kms::trusting(); 1], Odds::NONE, |_| {
+        Some(Older {
+            gates: None,
+            metadata: Some(bad.clone()),
+            kept: Kept::NONE.with_ratchet(RatchetPolicy::Latest),
+            foreign_kms: false,
+        })
+    })
+    .await;
+    madsim::time::sleep(Duration::from_secs(30)).await;
+    for host in hosts_of(1) {
+        let serving = daemon_on(world.node(host).id()).is_some_and(|daemon| daemon.serving());
+        assert!(!serving, "host {host} booted on unreadable storage_versions");
     }
 }

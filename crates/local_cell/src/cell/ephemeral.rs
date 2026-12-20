@@ -477,8 +477,8 @@ impl LocalCheckpoint {
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<u64, Error> {
-        let bucket_format = super::bucket_layout_format(dir.host(), None);
-        let dir_format = crate::layout::format_for_dir(dir);
+        let bucket_format = super::bucket_layout_format(dir.host(), None)?;
+        let dir_format = crate::layout::format_for_dir(dir)?;
         let encoded = self.try_encode_as(encrypting, bucket_format, dir_format)?;
         let len = encoded.len() as u64;
         dir.replace(LOCAL_CHECKPOINT, &encoded)

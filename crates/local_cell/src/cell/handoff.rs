@@ -105,7 +105,7 @@ impl<D: Dir> LocalCell<D> {
                         ));
                     }
                     let keys = self.keys.clone();
-                    let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
+                    let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
                     Ok(Closed {
                         number,
                         footer,
@@ -239,7 +239,7 @@ impl<D: Dir> LocalCell<D> {
                         ));
                     }
                     let keys = self.keys.clone();
-                    let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
+                    let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
                     closed.push(Closed {
                         number,
                         footer,

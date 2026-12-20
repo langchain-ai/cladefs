@@ -2850,23 +2850,12 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
             }
             // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
-            // durable volume (or on buckets not yet ratcheted to `STORAGE_WAL`) so a non-WAL host
-            // never fences a live writer or force-drops a marker before failing (review 899 #5291,
-            // #5292).
+            // durable volume so a non-WAL host never fences a live writer or force-drops a marker
+            // before failing (review 899 #5291, #5292).
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
                 || found.level == Some(bucket_cell::layout::Fsync::Wal);
             if is_wal_cell && self.explicit_wal_id().is_none() {
                 return Err(Failure::WalUnavailable);
-            }
-            if is_wal_cell {
-                let storage = bucket.storage_for(cell).await?;
-                if storage < bucket_cell::layout::STORAGE_WAL {
-                    return Err(Failure::from(bucket_cell::Error::FormatGated {
-                        family: "storage",
-                        needed: bucket_cell::layout::STORAGE_WAL,
-                        gated: storage,
-                    }));
-                }
             }
             // cladefs: recovered before the taking under its keys, as the taking will hold them,
             // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
@@ -3021,14 +3010,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         if is_wal && self.explicit_wal_id().is_none() {
             return Err(Failure::WalUnavailable);
         }
-        if is_wal && storage < bucket_cell::layout::STORAGE_WAL {
-            return Err(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_WAL,
-                gated: storage,
-            }
-            .into());
-        }
         let level = is_wal.then_some(bucket_cell::layout::Fsync::Wal);
         // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
         // that a taker going on from it walks what its maker uploaded before any state of its.
@@ -3041,7 +3022,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             level,
             ..Head::of(bucket_cell::record::Made::Root, owner)
         };
-        let planned = head::as_made(planned, storage);
+        let planned = head::as_made(planned, storage).map_err(bucket_cell::Error::from)?;
         let kms = &self.keys.kms;
         let (head, cell_keys) = cancel.run(keys::root_taken(kms, cell, planned)).await?;
         let head = Head { fast_wal: None, ..head };

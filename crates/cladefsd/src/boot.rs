@@ -790,7 +790,7 @@ pub(super) async fn boot_embedded_with_vars(
                         continue;
                     }
                 };
-                if cell.needs_upgrade(owning_storage) {
+                if cell.needs_upgrade(owning_storage)? {
                     let did = local_cell::wal_volume::upgrade_cell_description(
                         &cell.path,
                         owning_storage,
@@ -1198,23 +1198,43 @@ async fn settle_home_gates(
     let bucket = Arc::clone(&home.bucket);
     let held = bucket_cell::Bucket::ratchet(&*bucket).snapshot();
     let gates = match ratchet {
-        Manual if home.moved => held,
+        Manual if home.moved => {
+            held.check_writable()
+                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
+            held
+        }
         Latest if home.moved && held == formats::Gates::current() => held,
-        Manual => tokio::time::timeout(
-            STARTUP_WARM_TIMEOUT,
-            bucket_cell::gates::ensure_formatted(&*bucket.own()),
-        )
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!(
-                "moving home bucket format gates to metadata.json: timed out after {}s",
-                STARTUP_WARM_TIMEOUT.as_secs()
+        Manual => {
+            // Check the write floor BEFORE moving `formats` -> `metadata.json` so a bucket below
+            // the floor is refused untouched (board 18791).
+            held.check_writable()
+                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
+            let moved = tokio::time::timeout(
+                STARTUP_WARM_TIMEOUT,
+                bucket_cell::gates::ensure_formatted(&*bucket.own()),
             )
-        })?
-        .map_err(|err| {
-            anyhow::anyhow!("moving home bucket format gates to metadata.json: {err}")
-        })?,
-        Latest => ratchet_to_latest(&bucket.own()).await?,
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "moving home bucket format gates to metadata.json: timed out after {}s",
+                    STARTUP_WARM_TIMEOUT.as_secs()
+                )
+            })?
+            .map_err(|err| {
+                anyhow::anyhow!("moving home bucket format gates to metadata.json: {err}")
+            })?;
+            moved
+                .check_writable()
+                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
+            moved
+        }
+        Latest => {
+            let ratcheted = ratchet_to_latest(&bucket.own()).await?;
+            ratcheted
+                .check_writable()
+                .map_err(|err| anyhow::anyhow!("home bucket format gates: {err}"))?;
+            ratcheted
+        }
     };
     let (bucket, gates) = cladefs_core::host_cell::install_home_bucket_on(
         &daemon.host,
@@ -1230,10 +1250,77 @@ async fn settle_home_gates(
     );
     let Some((number, registry)) = &home.cluster else { return Ok(None) };
     bucket.seed_home_metadata(*number, gates.storage);
+    // Check every reachable registry member bucket at boot: refuse unreadable `storage_versions`
+    // (or future gates) for all policies, and refuse members below the write floor under `Manual`
+    // (`Latest` spreads `CURRENT_STORAGE` to lagging members below; board 18791).
+    check_registry_member_gates(&bucket, *number, registry, ratchet).await?;
     if ratchet == Latest {
         spread_to_members(daemon, &bucket, gates, *number, registry);
     }
     Ok(Some(bucket))
+}
+
+/// Checks each reachable member bucket in `registry` at daemon boot (board 18791):
+/// - Always refuses any member with unreadable `storage_versions` or future gates (via
+///   `Registered::reach` -> `load_once_for_host`).
+/// - Under [`Manual`](cladefs_config::RatchetPolicy::Manual), also refuses any member ratcheted
+///   below this build's write floor (`OLDEST_WRITABLE_STORAGE`).
+/// - Under [`Latest`](cladefs_config::RatchetPolicy::Latest), allows lagging members below the
+///   write floor so [`spread_to_members`] raises them.
+/// - Transiently unreachable members do not block boot; their gates are checked when first
+///   reached (`Registered::reach` / `storage_for`).
+async fn check_registry_member_gates(
+    home: &bucket_cell::object_bucket::RoutedBucket,
+    own: u16,
+    registry: &bucket_cell::identity::Registry,
+    policy: cladefs_config::RatchetPolicy,
+) -> anyhow::Result<()> {
+    use cladefs_config::RatchetPolicy::Manual;
+    let members: Vec<bucket_cell::identity::Entry> =
+        bucket_cell::gates::members(registry, own).cloned().collect();
+    if members.is_empty() {
+        return Ok(());
+    }
+    let checks = members.into_iter().map(|entry| async move {
+        let number = entry.number;
+        match tokio::time::timeout(STARTUP_WARM_TIMEOUT, home.numbered(number)).await {
+            Ok(Ok(member)) => {
+                if policy == Manual {
+                    bucket_cell::Bucket::ratchet(&*member).check_writable().map_err(|err| {
+                        anyhow::anyhow!("registry bucket {number} format gates: {err}")
+                    })?;
+                }
+                Ok(())
+            }
+            Ok(Err(err)) if bucket_cell::identity::unreached(&err) => {
+                log::warn!(
+                    "cladefsd: skipping boot gate check for unreachable registry bucket {number}: \
+                     {err}"
+                );
+                Ok(())
+            }
+            Ok(Err(err @ bucket_cell::Error::Gates(_))) => {
+                Err(anyhow::anyhow!("registry bucket {number} format gates: {err}"))
+            }
+            Ok(Err(err)) => {
+                log::warn!(
+                    "cladefsd: skipping boot gate check for registry bucket {number}: {err}"
+                );
+                Ok(())
+            }
+            // Another cloud region's bucket out of reach holds no host's boot; its gates are
+            // checked when first reached.
+            Err(_) => {
+                log::warn!(
+                    "cladefsd: timed out checking boot gates for registry bucket {number} after {}s",
+                    STARTUP_WARM_TIMEOUT.as_secs()
+                );
+                Ok(())
+            }
+        }
+    });
+    futures::future::try_join_all(checks).await?;
+    Ok(())
 }
 
 /// `[bucket] ratchet = "latest"` (board 17383): ratchets the home bucket `home`'s gates to this
@@ -1509,8 +1596,9 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         return;
     }
     if tokio::time::timeout(STARTUP_WARM_TIMEOUT, async {
+        let probe = formats::Ratchet::current();
         let (formats_res, identity_res, registry_res) = futures::future::join3(
-            bucket_cell::gates::get_once(&*home_bucket.own()),
+            bucket_cell::gates::load_once_or_empty(&*home_bucket.own(), &probe),
             bucket_cell::identity::get_once(&*home_bucket.own()),
             bucket_cell::identity::registry_once(&*home_bucket.own()),
         )
@@ -1520,6 +1608,9 @@ pub(crate) async fn warm_home_bucket_if_formatted(daemon: &Arc<Daemon>) {
         else {
             return;
         };
+        if gates.check_writable().is_err() {
+            return;
+        }
         if registry.is_none() {
             let Ok(loaded) = bucket_cell::identity::registry_once(&*home_bucket.own()).await else {
                 return;

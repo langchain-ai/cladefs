@@ -148,8 +148,11 @@ at several layers ([docs/testing.md](docs/testing.md)):
 - **VMM:** Firecracker 1.18.0 with cladefs's series of changes (`vendor/firecracker`, a
   submodule). `crates/virtio_extent` is the device without its transport, for another VMM to host.
 - **macOS hosts:** libmachine runs arm64 Linux guests on Apple Silicon with Hypervisor.framework.
-- **Compatibility:** readers retain support for frozen storage formats. Bucket ratchets gate new
-  writes. Upgrade the VM process and daemon together for their exact-version wire protocol
+- **Compatibility:** readers retain support for all frozen storage formats (`oldest..=current`)
+  and refuse buckets whose `storage_versions` names an unreadable version. Writers support
+  `CURRENT_STORAGE - 1` and `CURRENT_STORAGE` (gated by the bucket ratchet) and refuse buckets
+  ratcheted lower until raised with `cladefsctl ratchet`. Upgrade the VM process and daemon
+  together for their exact-version wire protocol
   ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
 - **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
   A local directory (`file:///DIR`) can serve as the bucket.

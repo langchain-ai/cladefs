@@ -204,19 +204,17 @@ impl Pages {
     }
 
     /// Attempts to plan a small, in-place commit as a single delta-journal extent without touching
-    /// the radix tree (block device format v3, storage ratchet >= 4).
+    /// the radix tree (block device format v3).
     ///
-    /// Returns `Ok(None)` without minting any extent if the commit is ineligible (format < 3,
-    /// resize/cut, discards, too many dirty blocks or disjoint runs, or exceeding the v3 Root
-    /// journal budget), in which case the caller falls back to [`Pages::plan`] to checkpoint.
+    /// Returns `Ok(None)` without minting any extent if the commit is ineligible (resize/cut,
+    /// discards, too many dirty blocks or disjoint runs, or exceeding the v3 Root journal budget),
+    /// in which case the caller falls back to [`Pages::plan`] to checkpoint.
     pub fn plan_journal(
         &mut self,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        format_version: u32,
     ) -> Result<Option<JournalPlan>, Error> {
-        if format_version < 3
-            || self.size != self.committed.size
+        if self.size != self.committed.size
             || self.cut < self.tree.counts[0]
             || !self.holes.is_empty()
             || self.dirty.is_empty()
@@ -332,12 +330,7 @@ impl Pages {
             }
             if let Some(ob) = owner_len {
                 data.reserve(ob);
-                format::encode_chunk_owners_into(
-                    self.dirty.keys().copied(),
-                    bs,
-                    format_version,
-                    &mut data,
-                );
+                format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, &mut data);
             }
         } else {
             data.reserve(total_bytes);
@@ -348,12 +341,7 @@ impl Pages {
                 data.extend_from_slice(&self.dirty_buf[off..off + bs]);
             }
             if has_owners {
-                format::encode_chunk_owners_into(
-                    self.dirty.keys().copied(),
-                    bs,
-                    format_version,
-                    &mut data,
-                );
+                format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, &mut data);
             }
         }
         Ok(Some(JournalPlan {

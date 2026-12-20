@@ -261,6 +261,7 @@ impl<B: Bucket> BucketKms<B> {
         if !make {
             return Err(Error::Destroyed { tenant });
         }
+        check_writable_refused(&*self.bucket, &key).await.map_err(refused)?;
         let kek = TenantKek::random();
         // Held until its create is answered: no reload removes its key meanwhile.
         let _sealing = self.shared.sealing.read().await;
@@ -341,8 +342,37 @@ fn refused_kms(tenant: u64, refused: bucket::Refused) -> Error {
         bucket::Refusal::Request => std::io::ErrorKind::InvalidInput,
         bucket::Refusal::Unreadable => std::io::ErrorKind::InvalidData,
         bucket::Refusal::NoBucket(_) => std::io::ErrorKind::NotFound,
+        bucket::Refusal::BelowWriteFloor { .. } => std::io::ErrorKind::Unsupported,
     };
     Error::Io { tenant, source: std::io::Error::new(kind, refused) }
+}
+
+/// Holds `bucket` to this build's write floor before a bucket-KMS write, a level below it
+/// answered as [`bucket::Refusal::BelowWriteFloor`]. A bucket below the floor when its gates were
+/// last read has them read again first ([`crate::gates::check_member_writable`]): a `ByBucket`
+/// keeps a member's `BucketKms` for as long as it runs, and a bucket ratcheted since is written
+/// with no restart (review 1457 #6289). At or above the floor nothing is asked of the bucket: a
+/// level only rises.
+async fn check_writable_refused(bucket: &impl Bucket, key: &str) -> Result<(), bucket::Refused> {
+    use ::formats::GateError;
+    let refuse = |refusal| bucket::Refused::of(key, refusal);
+    match crate::gates::check_member_writable(bucket, true).await {
+        Ok(()) => Ok(()),
+        Err(crate::Error::Gates(GateError::BelowWriteFloor { gated, floor })) => {
+            Err(refuse(bucket::Refusal::BelowWriteFloor { gated, floor }))
+        }
+        Err(crate::Error::Refused(refused)) => Err(refused),
+        Err(crate::Error::Gates(_)) => Err(refuse(bucket::Refusal::Unreadable)),
+        // Its gates unread this time: the bucket is below the floor as they were last read, and
+        // the write is refused as that; the next write asks again.
+        Err(err) => {
+            log::warn!("bucket: reading its gates again, for {key}: {err}");
+            Err(refuse(bucket::Refusal::BelowWriteFloor {
+                gated: bucket.ratchet().storage(),
+                floor: ::formats::gates::OLDEST_WRITABLE_STORAGE,
+            }))
+        }
+    }
 }
 
 /// What [`destroy`] did.
@@ -363,6 +393,7 @@ pub enum Destroyed {
 /// (board 5861).
 pub async fn destroy(bucket: &impl Bucket, tenant: u64) -> Result<Destroyed, bucket::Refused> {
     let key = layout::kek(tenant);
+    check_writable_refused(bucket, &key).await?;
     loop {
         let Some(object) = bucket::get(bucket, &key).await? else {
             match bucket::create(bucket, &key, KekObject::tombstone(tenant)).await? {
@@ -515,16 +546,22 @@ async fn shred_buckets_inner(
             Err(why) => Err(why),
         },
     };
+    // Preflight every destination (home, every bucket-KMS member, and the root events authority)
+    // against this build's write floor before writing to any bucket, so a floor refusal leaves no
+    // tenant half shredded.
+    let mut floor_refused = false;
+    let mut home_ready = false;
     match own_selected {
         // Its backend unknown: nothing destroyed in it, its failure said above.
         _ if !home_known => {}
         Err(why) => shredded.failed.push((own_num, why)),
         Ok(Some(url)) => shredded.named.push((own_num, url)),
-        // Its `formats` first, as this build writes it before any other object of a bucket
-        // (board 16149, review 675 #4253): a tombstone alone in a new bucket would make it pass
-        // for pre-ratchet to its first daemon.
-        Ok(None) => match crate::gates::ensure_formatted(&*home.own()).await {
-            Ok(_) => shredded.destroying(own_num, destroy(&*home.own(), tenant).await),
+        Ok(None) => match crate::gates::load_for_writer(&*home.own(), home.own().ratchet()).await {
+            Ok(_) => home_ready = true,
+            Err(err @ crate::Error::Gates(_)) => {
+                floor_refused = true;
+                shredded.failed.push((own_num, format!("its format gates: {err}")));
+            }
             Err(err) => shredded.failed.push((own_num, format!("its format gates: {err}"))),
         },
     }
@@ -534,46 +571,112 @@ async fn shred_buckets_inner(
         numbers.extend(reg.buckets.iter().map(|e| e.number));
     }
     let others = numbers.into_iter().filter(|&number| Some(number) != own);
-    let shredding = others.map(|number| {
+    enum MemberPreflight {
+        Ready(Arc<ObjectBucket>),
+        Named(String),
+        GateRefused(String),
+        Failed(String),
+    }
+    let preflighting = others.map(|number| {
         let entry = entry_of(number);
         async move {
             let bucket_vars = vars.numbered(number);
             let selected = match select_named_kms(entry.as_ref(), &bucket_vars) {
                 Ok(selected) => selected,
-                Err(why) => return (number, Err(why)),
+                Err(why) => return (number, MemberPreflight::Failed(why)),
             };
             if let Some((url, _)) = selected {
-                return (number, Ok(Shred::Named(url.to_owned())));
+                return (number, MemberPreflight::Named(url.to_owned()));
             }
             let work = async {
-                let member =
-                    home.numbered(number).await.map_err(|err| format!("the bucket: {err}"))?;
-                Ok(Shred::Destroyed(destroy(&*member, tenant).await))
+                match home.numbered_writable(number).await {
+                    Ok(member) => MemberPreflight::Ready(member),
+                    Err(err @ crate::Error::Gates(_)) => {
+                        MemberPreflight::GateRefused(format!("the bucket: {err}"))
+                    }
+                    Err(err) => MemberPreflight::Failed(format!("the bucket: {err}")),
+                }
             };
-            let within = tokio::time::timeout(wait, work).await;
-            let out_of_reach = || format!("no answer within {wait:?}");
-            (number, within.unwrap_or_else(|_| Err(out_of_reach())))
+            // Timeout Elapsed error: recorded in `shredded.failed` so the caller knows to retry.
+            let outcome = match tokio::time::timeout(wait, work).await {
+                Ok(outcome) => outcome,
+                Err(_elapsed) => MemberPreflight::Failed(format!("no answer within {wait:?}")),
+            };
+            (number, outcome)
         }
+    });
+    let mut ready_members: Vec<(u16, Arc<ObjectBucket>)> = Vec::new();
+    for (number, outcome) in futures::future::join_all(preflighting).await {
+        match outcome {
+            MemberPreflight::Ready(member) => ready_members.push((number, member)),
+            MemberPreflight::Named(url) => shredded.named.push((number, url)),
+            MemberPreflight::GateRefused(why) => {
+                floor_refused = true;
+                shredded.failed.push((number, why));
+            }
+            MemberPreflight::Failed(why) => shredded.failed.push((number, why)),
+        }
+    }
+
+    // And the root's events authority, before any bucket is modified, whenever a bucket-KMS
+    // destination would be tombstoned: whatever else of the root failed above (its registry
+    // unread, its KMS unknown), which says nothing of its level (review 1457 #6288). Unreached,
+    // its level is unknown: the tombstones are written all the same, as an outage never held a
+    // shred back, and the event is the retry's to publish.
+    let mut events_auth: Option<Arc<ObjectBucket>> = None;
+    if home_ready || !ready_members.is_empty() {
+        match tokio::time::timeout(wait, crate::events::authority_writable(home)).await {
+            Ok(Ok(auth)) => events_auth = Some(auth),
+            Ok(Err(err @ crate::Error::Gates(_))) => {
+                floor_refused = true;
+                shredded.failed.push((identity::ROOT, format!("events authority: {err}")));
+            }
+            Ok(Err(err)) => {
+                shredded.failed.push((identity::ROOT, format!("events authority: {err}")));
+            }
+            Err(_elapsed) => {
+                shredded.failed.push((identity::ROOT, format!("events: no answer within {wait:?}")))
+            }
+        }
+    }
+
+    if floor_refused {
+        return shredded;
+    }
+
+    if home_ready {
+        // Its `formats` first, as this build writes it before any other object of a bucket
+        // (board 16149, review 675 #4253): a tombstone alone in a new bucket would make it pass
+        // for pre-ratchet to its first daemon.
+        match crate::gates::ensure_formatted(&*home.own()).await {
+            Ok(_) => shredded.destroying(own_num, destroy(&*home.own(), tenant).await),
+            Err(err) => shredded.failed.push((own_num, format!("its format gates: {err}"))),
+        }
+    }
+
+    let shredding = ready_members.into_iter().map(|(number, member)| async move {
+        let within = tokio::time::timeout(wait, destroy(&*member, tenant)).await;
+        let out_of_reach = || format!("no answer within {wait:?}");
+        (number, within.map_err(|_| out_of_reach()))
     });
     for (number, shred) in futures::future::join_all(shredding).await {
         match shred {
             Err(why) => shredded.failed.push((number, why)),
-            Ok(Shred::Destroyed(destroyed)) => shredded.destroying(number, destroyed),
-            Ok(Shred::Named(url)) => shredded.named.push((number, url)),
+            Ok(destroyed) => shredded.destroying(number, destroyed),
         }
     }
 
     // Publish TenantShredded to the root bucket's `events` object once at least one bucket was
     // tombstoned so every extent daemon halts open cells and `cladefs-gc` reaps the tenant.
-    if !shredded.destroyed.is_empty() {
+    // Its authority unreached above, its failure is said there already.
+    if let Some(auth) = events_auth
+        && !shredded.destroyed.is_empty()
+    {
         let publish = async {
-            let auth = crate::events::authority(home)
-                .await
-                .map_err(|err| format!("events authority: {err}"))?;
             crate::events::publish(&*auth, crate::events::Publish::TenantShredded(tenant))
                 .await
-                .map_err(|err| format!("publishing events: {err}"))?;
-            Ok::<(), String>(())
+                .map(drop)
+                .map_err(|err| format!("publishing events: {err}"))
         };
         match tokio::time::timeout(wait, publish).await {
             Ok(Ok(())) => {}
@@ -611,6 +714,7 @@ pub struct Rotated {
 /// are listed a page at a time; done again, it rewraps nothing more. cladefs: refused by the bucket,
 /// [`bucket::Refused`] (board 5861), what it rewrapped before rewrapped.
 pub async fn rotate<B: Bucket>(bucket: &B, keys: &MasterKeys) -> Result<Rotated, bucket::Refused> {
+    check_writable_refused(bucket, layout::TENANTS).await?;
     let mut rotated = Rotated::default();
     let mut tenants = std::pin::pin!(bucket::prefixes(bucket, layout::TENANTS.to_owned()));
     while let Some(prefix) = tenants.next().await {
@@ -692,7 +796,7 @@ async fn rotate_recorded_within<B: Bucket>(
     };
     let root = match ours.number {
         identity::ROOT => own.clone(),
-        _ => home.numbered(identity::ROOT).await.map_err(registry)?,
+        _ => home.numbered_writable(identity::ROOT).await.map_err(registry)?,
     };
     let newest = keys.newest().id().to_string();
     let recorded = identity::record_master_key(&*root, ours.number, &newest).await;
@@ -706,7 +810,7 @@ async fn rotate_recorded_within<B: Bucket>(
             let bucket = match entry.number {
                 number if number == ours.number => own.clone(),
                 identity::ROOT => root.clone(),
-                number => home.numbered(number).await?,
+                number => home.numbered_writable(number).await?,
             };
             identity::spread(recorded, &*bucket).await
         };
@@ -1604,14 +1708,6 @@ async fn sealed_under<B: Bucket>(
     Ok(None)
 }
 
-/// What shredding a tenant in a bucket did ([`ByBucket::shredding`]).
-enum Shred {
-    /// Its bucket KMS's destroy of the tenant's KEK object: done, or refused by the bucket.
-    Destroyed(Result<Destroyed, bucket::Refused>),
-    /// Under the KMS named by this URL, which keeps the tenant's KEK: to destroy there.
-    Named(String),
-}
-
 /// What [`ByBucket::other`] chose: the KMS and its name, and the bucket KMS it is, if it is one.
 type Chosen = ((KmsKey, kms::Shared), Option<Arc<BucketKms<ObjectBucket>>>);
 
@@ -1649,5 +1745,246 @@ impl Kmses for ByBucket {
             }
             self.chosen(bucket).await.map(|(chosen, _)| chosen)
         })
+    }
+}
+
+#[cfg(all(test, feature = "full"))]
+mod tests {
+    use super::*;
+    use crate::bucket::PutMode;
+    use crate::object_bucket::ObjectBucket;
+    use crate::routed::Resolve;
+    use ::formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, Gates, OLDEST_WRITABLE_STORAGE};
+    use object_store::memory::InMemory;
+    use std::collections::BTreeSet;
+
+    struct MemberResolver {
+        number: u16,
+        member: Arc<ObjectBucket>,
+    }
+
+    impl Resolve<ObjectBucket> for MemberResolver {
+        fn open<'a>(
+            &'a self,
+            _: &'a ObjectBucket,
+            number: u16,
+        ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, crate::Error>> {
+            assert_eq!(number, self.number, "unexpected bucket number {number}");
+            let member = self.member.clone();
+            Box::pin(async move {
+                crate::gates::load_once_for_host(&*member, member.ratchet()).await?;
+                Ok(member)
+            })
+        }
+
+        fn loads_gates(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn shred_buckets_refuses_member_below_write_floor_without_modifying_any_bucket() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let below = OLDEST_WRITABLE_STORAGE - 1;
+            let root = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let member = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+
+            let (_, registry) = identity::add(
+                &*root,
+                &identity::Details::default(),
+                &*member,
+                identity::Details::default(),
+            )
+            .await
+            .unwrap();
+            identity::spread(&registry, &*member).await.unwrap();
+
+            // Seed tenant 1's KEK object in both buckets while both are writable.
+            let master_hex = "11".repeat(32);
+            let root_keys = MasterKeys::parse(&master_hex, MASTER_KEY_VAR).unwrap();
+            let member_keys = MasterKeys::parse(&master_hex, MASTER_KEY_VAR).unwrap();
+            let root_kms = BucketKms::new(root.clone(), root_keys);
+            let member_kms = BucketKms::new(member.clone(), member_keys);
+            let dek = Secret::from_bytes(&[0x42u8; 32]);
+            root_kms.wrap(1, &dek).await.unwrap();
+            member_kms.wrap(1, &dek).await.unwrap();
+
+            // Lower member (bucket 2) below the write floor while keeping root (bucket 1) at
+            // CURRENT_STORAGE.
+            let member_meta = crate::metadata::Metadata::new(
+                Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([below]),
+            )
+            .encode();
+            member
+                .put(layout::METADATA, bytes::Bytes::from(member_meta), PutMode::Overwrite)
+                .await
+                .unwrap();
+            let root_meta = crate::metadata::Metadata::new(
+                Gates { storage: CURRENT_STORAGE, removed_fxfs: CURRENT_REMOVED_FXFS },
+                BTreeSet::from([CURRENT_STORAGE]),
+            )
+            .encode();
+            root.put(layout::METADATA, bytes::Bytes::from(root_meta), PutMode::Overwrite)
+                .await
+                .unwrap();
+
+            let kek_key = layout::kek(1);
+            let root_kek_before = root.get(&kek_key).await.unwrap();
+            let member_kek_before = member.get(&kek_key).await.unwrap();
+            assert!(matches!(root.get(layout::EVENTS).await, Err(crate::bucket::Error::NotFound)));
+
+            // Fresh handles as a standalone `cladefsctl shred-tenant` process opens them.
+            let routed_root = RoutedBucket::new(
+                root.clone(),
+                Arc::new(MemberResolver { number: 2, member: member.clone() }),
+            );
+            let shredded =
+                shred_buckets(&routed_root, &Vars::new([]), 1, Duration::from_secs(5)).await;
+
+            assert!(
+                shredded.destroyed.is_empty(),
+                "shred must refuse before writing to any bucket, got destroyed={:?} failed={:?}",
+                shredded.destroyed,
+                shredded.failed
+            );
+            assert!(
+                shredded.failed.iter().any(|(number, why)| {
+                    *number == 2
+                        && why.contains("write floor")
+                        && why.contains("cladefsctl ratchet")
+                }),
+                "shred must report member bucket 2 below write floor, got {:?}",
+                shredded.failed
+            );
+            let root_kek_after = root.get(&kek_key).await.unwrap();
+            assert_eq!(
+                (root_kek_after.meta.version, root_kek_after.bytes),
+                (root_kek_before.meta.version, root_kek_before.bytes),
+                "root bucket KEK must remain unchanged"
+            );
+            let member_kek_after = member.get(&kek_key).await.unwrap();
+            assert_eq!(
+                (member_kek_after.meta.version, member_kek_after.bytes),
+                (member_kek_before.meta.version, member_kek_before.bytes),
+                "member bucket KEK must remain unchanged"
+            );
+            assert!(
+                matches!(root.get(layout::EVENTS).await, Err(crate::bucket::Error::NotFound)),
+                "root events object must not be written"
+            );
+        });
+    }
+
+    /// `bucket`'s metadata written at `storage`, as a build of that level left it.
+    async fn gated_at(bucket: &ObjectBucket, storage: u32) {
+        let metadata = crate::metadata::Metadata::new(
+            Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS },
+            BTreeSet::from([storage]),
+        )
+        .encode();
+        bucket
+            .put(layout::METADATA, bytes::Bytes::from(metadata), PutMode::Overwrite)
+            .await
+            .unwrap();
+    }
+
+    /// The root's events authority is held to the write floor before any tombstone is written,
+    /// whatever else of the root failed first (review 1457 #6288): here its registry entry, which
+    /// names both a KMS and a master key, so that its KMS is unknown. The root is the events
+    /// authority of a shred from bucket 2 all the same, and is below the floor.
+    #[test]
+    fn shred_buckets_checks_the_events_authority_though_the_roots_kms_is_unknown() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let root = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let home = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            let conflicting = identity::Details {
+                kms: Some("vault://kms.invalid/cladefs".to_owned()),
+                master_key_id: Some("11".repeat(8)),
+                ..identity::Details::default()
+            };
+            let (_, registry) =
+                identity::add(&*root, &conflicting, &*home, identity::Details::default())
+                    .await
+                    .unwrap();
+            identity::spread(&registry, &*home).await.unwrap();
+
+            let keys = MasterKeys::parse(&"11".repeat(32), MASTER_KEY_VAR).unwrap();
+            BucketKms::new(home.clone(), keys)
+                .wrap(1, &Secret::from_bytes(&[0x42u8; 32]))
+                .await
+                .unwrap();
+            gated_at(&home, CURRENT_STORAGE).await;
+            gated_at(&root, OLDEST_WRITABLE_STORAGE - 1).await;
+            let kek_key = layout::kek(1);
+            let kek_before = home.get(&kek_key).await.unwrap();
+
+            let routed_home = RoutedBucket::new(
+                home.clone(),
+                Arc::new(MemberResolver { number: identity::ROOT, member: root.clone() }),
+            );
+            let shredded =
+                shred_buckets(&routed_home, &Vars::new([]), 1, Duration::from_secs(5)).await;
+
+            assert!(
+                shredded.destroyed.is_empty(),
+                "nothing is destroyed while the events authority is below the floor: {shredded:?}"
+            );
+            assert!(
+                shredded.failed.iter().any(|(number, why)| {
+                    *number == identity::ROOT && why.contains("events authority")
+                }) && shredded.failed.iter().any(|(_, why)| why.contains("write floor")),
+                "the root is named as below the write floor: {:?}",
+                shredded.failed
+            );
+            let kek_after = home.get(&kek_key).await.unwrap();
+            assert_eq!(
+                (kek_after.meta.version, kek_after.bytes),
+                (kek_before.meta.version, kek_before.bytes),
+                "the home bucket's KEK object is as it was"
+            );
+            assert!(
+                matches!(root.get(layout::EVENTS).await, Err(crate::bucket::Error::NotFound)),
+                "no event is published in the root"
+            );
+        });
+    }
+
+    /// A `BucketKms` kept over a bucket below the write floor makes a tenant's first KEK once the
+    /// bucket is ratcheted, with no restart (review 1457 #6289): the bucket's gates are read again
+    /// before the refusal, which went by the level cached when the bucket was opened.
+    #[test]
+    fn a_kept_bucket_kms_makes_a_kek_once_its_bucket_is_ratcheted() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let bucket = Arc::new(ObjectBucket::new(Arc::new(InMemory::new()), ""));
+            gated_at(&bucket, OLDEST_WRITABLE_STORAGE - 1).await;
+            crate::gates::load_once_for_host(&*bucket, bucket.ratchet()).await.unwrap();
+            assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE - 1);
+
+            let keys = MasterKeys::parse(&"11".repeat(32), MASTER_KEY_VAR).unwrap();
+            let kms = BucketKms::new(bucket.clone(), keys);
+            let dek = Secret::from_bytes(&[0x42u8; 32]);
+            let kek_key = layout::kek(7);
+            let refused = kms.wrap(7, &dek).await.unwrap_err();
+            assert!(
+                matches!(
+                    &refused,
+                    Error::Io { source, .. } if source.kind() == std::io::ErrorKind::Unsupported
+                ),
+                "below the floor, no KEK is made: {refused:?}"
+            );
+            assert!(matches!(bucket.get(&kek_key).await, Err(crate::bucket::Error::NotFound)));
+
+            // Another process ratchets the bucket; this one's handle still holds the old level.
+            gated_at(&bucket, OLDEST_WRITABLE_STORAGE).await;
+            assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE - 1);
+
+            kms.wrap(7, &dek).await.expect("the KEK is made once the bucket is at the floor");
+            assert!(bucket.get(&kek_key).await.is_ok());
+            assert_eq!(bucket.ratchet().storage(), OLDEST_WRITABLE_STORAGE);
+        });
     }
 }

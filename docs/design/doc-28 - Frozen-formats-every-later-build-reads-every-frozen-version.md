@@ -30,11 +30,17 @@ So, once a format is **frozen**:
    the current types (e.g., `From<V27> for V28`). Or the change goes
    through an extension point the format already has (an unknown key kind the collector keeps, a
    protobuf field), which needs no version.
-3. **Nothing frozen is rewritten to convert it, and new versions wait for the ratchet.** Old
-   versions are read as they are, for as long as they exist. A writer writes at the home bucket's
-   gated version (`formats` object, [`formats::Ratchet`]) rather than jumping straight to
-   `current`, so partial/rolling upgrades and rollbacks remain safe while mixed old and new nodes
-   run side by side. New buckets initialize every family's gate to `current` at format time.
+3. **Nothing frozen is rewritten to convert it, new versions wait for the ratchet, and writing has a
+   floor (the user, 2026-12-17).** Old versions are read as they are, for as long as they exist.
+   A build writes `CURRENT_STORAGE` and `CURRENT_STORAGE - 1`
+   (`formats::gates::OLDEST_WRITABLE_STORAGE`), keeping rolling upgrades and one-step rollbacks
+   safe while mixed old and new nodes run side by side, and refuses hard to write to any bucket
+   ratcheted below `OLDEST_WRITABLE_STORAGE` (naming the bucket's level, the floor, and
+   `cladefsctl ratchet`). When adding version `N+1`, the `N` writer stays and the `N-1` writer is
+   deleted in the same change. New buckets initialize every family's gate to `current` at format
+   time. Every reader and writer also checks `metadata.json`'s `storage_versions` against
+   `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard if the bucket names a version this build
+   does not read.
 4. **What proves it: a golden corpus.** Each frozen format keeps, in the repo, objects of every
    version it reads, written by the build that froze or changed it, and what each decodes to.
    Those files are append-only (`scripts/format-freeze.py`, in CI and the commit-msg hook): a
@@ -167,44 +173,66 @@ of board 17383 or later moves the bucket, writing `formats` as format gates v2 (
 then, which every build before the move refuses by name), then `metadata.json`, read alone from then
 on. The move is one-way: hosts and collectors before it no longer open the bucket.
 
-- **`storage`** (`OLDEST_STORAGE..=CURRENT_STORAGE`, currently `6..=CURRENT_STORAGE`; bucket layout's
-  `oldest` was raised to 39 / `storage` 6 by hotbed question 738): single linear monotonic version
-  for the host binary release train (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch
-  directly on `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`;
-  existing per-format header numbers stay private to each format's decoder (bump by 1 whenever a
-  host storage format change ships).
+- **`storage`** (reads `OLDEST_STORAGE..=CURRENT_STORAGE`, currently `6..=CURRENT_STORAGE` after
+  bucket layout's `oldest` was raised to 39 / `storage` 6 by hotbed question 738; writes
+  `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` where `OLDEST_WRITABLE_STORAGE = CURRENT_STORAGE - 1`):
+  single linear monotonic version for the host binary release train (`cladefsd`, `cladefs-gc`,
+  `cladefsctl`, VMM). Writers branch on `ratchet.storage() >= CURRENT_STORAGE` only where a format
+  actually changes between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
+  numbers stay private to each format's decoder (bump by 1 whenever a host storage format change
+  ships, keeping the `N` writer and deleting the `N-1` writer in the same change). Any writer
+  opening a readable bucket ratcheted below `OLDEST_WRITABLE_STORAGE` refuses hard with
+  `BelowWriteFloor` naming the bucket's level, the floor, and `cladefsctl ratchet` (buckets gated
+  below `OLDEST_STORAGE` or lacking gates while non-empty are refused hard as `IncompatibleGate`);
+  `[bucket] ratchet = "latest"` ratchets readable older buckets first and checks after; read-only
+  paths and `cladefsctl ratchet` still work on buckets in
+  `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`.
+- **`storage_versions` readability check:** every reader and writer opening a bucket for cells
+  checks `metadata.json`'s `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE`, refusing
+  hard with `UnreadableStorageVersions` if any listed version falls outside what this build reads.
+  Metadata inspection (`cladefsctl formats`, `cladefsctl buckets`) and `cladefsctl ratchet` keep
+  working so operators can see why a bucket was refused.
 - **`fxfs` (`removed_fxfs`, frozen at `66`)**: retired guest Fxfs format version (hotbed question
   673), preserved in the `format-gates` v1 wire format so existing buckets stay readable. Guest
   filesystems now run Linux XFS or ext4 on `/dev/vextN` (`VIRTIO_EXTENT_F_DISK`), so `fxfs` is
   never bumped.
 - **Format time:** `cladefsctl format-bucket` (and automatic `identity::format`) creates `formats`
-  with this build's current `storage` version (and frozen `fxfs 66`), so freshly formatted buckets
-  immediately use the latest formats without a separate step.
-- **Multi-bucket `add-bucket`:** copies the root bucket's `formats` object into the newly added
-  bucket so adding a bucket to an existing cluster never jumps ahead of existing hosts.
-- **Boot & live polling:** `cladefsd` loads and validates `formats` from its home bucket at boot
-  (refusing to start if a field is outside this build's supported range) and polls it via
-  `If-None-Match` alongside `events` so ratchets take effect live without restarts.
-- **Writers & peers:** host writers branch directly on `ratchet.storage() >= N` only where a format
-  actually differs between `N-1` and `N` (failing hard with `ENOTSUP` / `Error::FormatGated` if a
-  caller explicitly asks for an `N`-only feature while gated below `N`). Peer RPCs
-  (`cladefsd::peers`) advertise the active gated write versions so upgraded hosts gated at `N-1`
-  interoperate cleanly with older peers on `N-1`.
+  and `metadata.json` with this build's current `storage` version (and frozen `fxfs 66`), so
+  freshly formatted buckets immediately use the latest formats without a separate step.
+- **Multi-bucket `add-bucket`:** copies the root bucket's gates into the newly added bucket so
+  adding a bucket to an existing cluster never jumps ahead of existing hosts, and refuses if the
+  root bucket is below this build's write floor.
+- **Boot & live polling:** `cladefsd` loads and validates `metadata.json` (`formats` on unmoved
+  buckets) from its home bucket and reachable registry buckets at boot — refusing unreadable
+  `storage_versions`, gates above `CURRENT_STORAGE`, or (under `ratchet = "manual"`) buckets below
+  `OLDEST_WRITABLE_STORAGE` — and polls via `If-None-Match` alongside `events` so ratchets take
+  effect live without restarts.
+- **Writers & peers:** host writers branch on `ratchet.storage() >= CURRENT_STORAGE` only where a
+  format actually differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE` (failing hard with
+  `ENOTSUP` / `Error::FormatGated` if a caller explicitly asks for a `CURRENT_STORAGE`-only
+  feature while gated at `CURRENT_STORAGE - 1`). Peer RPCs (`cladefsd::peers`) advertise the active
+  gated write versions so upgraded hosts gated at `CURRENT_STORAGE - 1` interoperate cleanly with
+  older peers on `CURRENT_STORAGE - 1`.
 - **Advancing the ratchet:** once all nodes run the new build and rollback is no longer needed, an
-  operator runs `cladefsctl ratchet URL` (or `--storage N`), which conditionally updates `formats`
-  via CAS (strictly monotonic: never lowers a version) and spreads it to every bucket in the
-  registry.
+  operator runs `cladefsctl ratchet URL` (or `--storage N`), which conditionally updates
+  `metadata.json` via CAS (strictly monotonic: never lowers a version) and spreads it to every
+  bucket in the registry.
 
 ## Upgrading, once frozen
 
 A host's upgrade is still its drain (`docs/operating.md`), and with ratchets a rolling upgrade
 across a format version bump is two-phase:
 
-1. Roll out the new build across all hosts (daemons, `cladefs-gc`, VMMs). While mixed builds run or
-   during bake, writers stay at the bucket's gated version so old and new hosts interoperate and any
-   host can roll back cleanly.
+1. Roll out the new build across all hosts (daemons, `cladefs-gc`, VMMs). Because each build writes
+   `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`, the bucket must already be ratcheted to at least
+   `CURRENT_STORAGE - 1` before upgrading. While mixed builds run or during bake, writers stay at
+   `CURRENT_STORAGE - 1` so old and new hosts interoperate and any host can roll back cleanly.
 2. Once the fleet is upgraded and rollback is no longer needed, run `cladefsctl ratchet` to ungate
-   the new `storage` version. After ratcheting, older builds refuse the bucket on boot.
+   `CURRENT_STORAGE`. After ratcheting, older builds refuse the bucket on boot.
+
+To upgrade a bucket across more than one storage version, either step through the last build that
+writes each version in turn, or run `cladefsctl ratchet` first (or boot with `[bucket] ratchet =
+"latest"`) once no older hosts remain on the bucket.
 
 ## Undoing it
 

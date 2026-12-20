@@ -638,11 +638,11 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
         "expected open to fail at reader-pin PUT under refs/, refused paths: {refused:?}"
     );
 
-    // (b) Bucket gated below STORAGE_READER_PINS must fail with ENOTSUP (FormatGated).
-    let old_bucket = Arc::new(RoutedBucket::unrouted(Arc::new(
-        ObjectBucket::new(mem, "")
-            .with_ratchet(bucket_cell::testing::ratchet_at(bucket_cell::layout::STORAGE_WAL)),
-    )));
+    // (b) Bucket gated below the write floor must fail with ENOTSUP (BelowWriteFloor).
+    let old_bucket =
+        Arc::new(RoutedBucket::unrouted(Arc::new(ObjectBucket::new(mem, "").with_ratchet(
+            bucket_cell::testing::ratchet_at(formats::gates::OLDEST_WRITABLE_STORAGE - 1),
+        ))));
     let old_url = format!("memory:///board-18895-old-{:p}", Arc::as_ptr(&old_bucket));
     crate::host_cell::use_bucket(&old_url, old_bucket);
     let old_ver = dir.path().join("ver-old");
@@ -654,11 +654,11 @@ async fn create_at_version_refuses_unwritable_and_ungated_buckets() {
         .open(&old_ver)
         .await
         .err()
-        .expect("opening a version below STORAGE_READER_PINS must fail hard");
+        .expect("opening a version below write floor must fail hard");
     assert_eq!(
         old_err.errno(),
         Some(Errno::ENOTSUP),
-        "expected ENOTSUP below STORAGE_READER_PINS, got {old_err:?}"
+        "expected ENOTSUP below write floor, got {old_err:?}"
     );
 
     base.close().await;

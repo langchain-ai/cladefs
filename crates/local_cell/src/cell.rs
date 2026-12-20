@@ -1136,7 +1136,10 @@ pub struct Relocating {
     pub data: bucket_cell::fetch::ReadChunks,
 }
 
-fn bucket_layout_format(host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> u32 {
+fn bucket_layout_format(
+    host: Option<&Arc<crate::Host>>,
+    storage: Option<u32>,
+) -> Result<u32, formats::gates::GateError> {
     let storage = crate::layout::storage_for(|| host, storage);
     bucket_cell::layout::format_for_storage(storage)
 }
@@ -1144,8 +1147,12 @@ fn bucket_layout_format(host: Option<&Arc<crate::Host>>, storage: Option<u32>) -
 /// cladefs: the footer of `extent`'s own file, the object it is in the bucket: it names the extent,
 /// so that one copied to another's key is refused (`bucket_cell::layout::own_extent`,
 /// TASK-411.3).
-fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> Vec<u8> {
-    bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, storage))
+fn own_footer(
+    extent: ExtentId,
+    host: Option<&Arc<crate::Host>>,
+    storage: Option<u32>,
+) -> Result<Vec<u8>, formats::gates::GateError> {
+    Ok(bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, storage)?))
 }
 
 /// Removes local files that are already landed in the bucket without adopting them into the host's

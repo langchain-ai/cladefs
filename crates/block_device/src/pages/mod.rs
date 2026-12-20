@@ -182,7 +182,7 @@ pub(crate) struct Pages {
     /// Cached raw chunk bytes for live journaled chunks (bounded by `MAX_JOURNAL_TOTAL_BLOCKS`)
     /// so partially shadowed journal extents fold into the radix tree with zero device reads.
     journal_cache: HashMap<u64, Box<[u8]>>,
-    /// Delta-journal extents minted by this writer with a trailing `format::encode_owners_as`
+    /// Delta-journal extents minted by this writer with a trailing `format::encode_owners`
     /// owners block appended after their data blocks, eligible for zero-copy promotion directly
     /// into the radix tree at checkpoint without rewriting their data blocks.
     journal_owned: std::collections::HashSet<ExtentId>,

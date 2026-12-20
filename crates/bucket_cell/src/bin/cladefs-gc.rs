@@ -579,10 +579,10 @@ async fn collect(
     let own = bucket.own();
     let mut sweeps = 0;
     loop {
-        // Reload the bucket's storage format ratchet before every sweep so a bucket formatted or
-        // ratcheted forward after `cladefs-gc --every` started is always respected (board 15127,
-        // review 243 finding 1268).
-        load_gc_gates(&*own).await?;
+        // Reload the bucket's storage format ratchet before every sweep so live ratchets take
+        // effect and buckets below the write floor or with unreadable `storage_versions` are
+        // refused hard (board 15127, board 18791).
+        load_gc_gates_writer(&*own).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collect_aggregates = run.metrics.is_some() || run.report.is_some();
         let shared_report = collect_aggregates.then(|| Arc::new(Shared::<SweepReport>::default()));
@@ -843,7 +843,7 @@ async fn delete_tenant(
     own_num: Option<u16>,
     tenant: u64,
 ) -> Result<(), String> {
-    let auth = bucket_cell::events::authority(bucket)
+    let auth = bucket_cell::events::authority_writable(bucket)
         .await
         .map_err(|err| format!("--delete-tenant: events authority: {err}"))?;
     bucket_cell::events::publish(&*auth, bucket_cell::events::Publish::TenantShredded(tenant))
@@ -873,21 +873,23 @@ async fn delete_tenant(
     Ok(())
 }
 
-/// Deletes `cell` of `bucket`, whichever placement took it last, as an operator does.
-/// Loads and validates `own`'s format ratchet before GC writes; when the bucket is completely
-/// empty, pins the collector to `Gates::oldest()` so it never writes past what a formatter will
-/// initialize (board 15127, review 243 finding 1268). Non-empty buckets lacking gates or gated
-/// below `OLDEST_STORAGE` fail hard inside `load_for_host`.
-async fn load_gc_gates(own: &impl Bucket) -> Result<(), String> {
-    if bucket_cell::gates::load_for_host(own, own.ratchet())
+/// Loads and validates `own`'s format ratchet and `storage_versions` for a read-only command
+/// (`--dry-run`, `--explain`, `--cells`, `--usage`): allows readable buckets below the write floor
+/// while refusing pre-ratchet buckets, unreadable `storage_versions`, or out-of-range gates hard.
+async fn load_gc_gates_readonly(own: &impl Bucket) -> Result<(), String> {
+    bucket_cell::gates::load_for_host(own, own.ratchet())
         .await
-        .map_err(|err| format!("loading bucket format gates: {err}"))?
-        .is_none()
-    {
-        own.ratchet()
-            .load(bucket_cell::gates::Gates::oldest())
-            .map_err(|err| format!("pinning bucket format gates: {err}"))?;
-    }
+        .map_err(|err| format!("loading bucket format gates: {err}"))?;
+    Ok(())
+}
+
+/// Loads and validates `own`'s format ratchet and `storage_versions` for a writing command (sweep,
+/// `--delete-cell`, `--delete-tenant`, `--rotate-master-key`): refuses buckets below this build's
+/// write floor (including pre-ratchet buckets) or holding unreadable `storage_versions` hard.
+async fn load_gc_gates_writer(own: &impl Bucket) -> Result<(), String> {
+    bucket_cell::gates::load_for_writer(own, own.ratchet())
+        .await
+        .map_err(|err| format!("loading bucket format gates: {err}"))?;
     Ok(())
 }
 
@@ -948,7 +950,7 @@ async fn explain(bucket: &RoutedBucket, cell: CellId, version: Option<u64>) -> R
         if let Some(home) = foreign_bucket(own_number(&*own).await?, cell) {
             return Err(format!("run against home bucket {home}"));
         }
-        load_gc_gates(&*own).await?;
+        load_gc_gates_readonly(&*own).await?;
         let shredded = shredded_tenants(bucket).await?;
         let collector = Collector::new().shredded(shredded.clone());
         let report = collector.explain_cell(bucket, cell, version).await.map_err(|err| {
@@ -1507,7 +1509,7 @@ fn main() -> Result<(), String> {
     let runtime = building.build().map_err(|err| format!("a runtime: {err}"))?;
     runtime.block_on(async {
         let own = bucket.own();
-        load_gc_gates(&*own).await?;
+        load_gc_gates_readonly(&*own).await?;
         let own_num = match &command {
             Command::Explain { cell, version } => {
                 return explain(&bucket, *cell, *version)
@@ -1532,13 +1534,17 @@ fn main() -> Result<(), String> {
         if let Command::DeleteCell { cell, missing: false } = command {
             refuse_missing(&*own, cell).await?;
         }
-        // Read-only commands write nothing, and rely on no condition of a write's (board 8367).
-        if !matches!(
+        // Enforce the write floor before writing leases, deletions, or updated registries (doc-28,
+        // board 18791). Read-only commands (`--dry-run`, `--cells`, `--usage`, `--explain`) write
+        // nothing and keep working on readable buckets below the write floor (board 8367).
+        let is_read_only = matches!(
             command,
             Command::Collect { mode: Mode::DryRun, .. }
                 | Command::Cells { .. }
                 | Command::Usage { .. }
-        ) {
+        );
+        if !is_read_only {
+            load_gc_gates_writer(&*own).await?;
             probe(&*own, rand::random()).await?;
         }
         match command {

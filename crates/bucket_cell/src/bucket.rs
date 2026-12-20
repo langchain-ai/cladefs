@@ -229,6 +229,14 @@ pub enum Refusal {
     /// Retrying will not make it appear; fail immediately naming the bucket.
     #[error("no bucket {0} is recorded")]
     NoBucket(u16),
+    /// cladefs: the destination bucket is ratcheted below this build's write floor. Retrying
+    /// will not raise it; fail immediately naming the level, floor, and `cladefsctl ratchet`.
+    #[error(
+        "bucket storage version {gated} is below this build's write floor \
+         ({floor}..={}); run `cladefsctl ratchet` to raise it",
+        formats::gates::CURRENT_STORAGE
+    )]
+    BelowWriteFloor { gated: u32, floor: u32 },
 }
 
 /// cladefs: a request of `key` that the bucket refuses for good ([`Error::Refused`]): what a call
@@ -250,6 +258,9 @@ impl From<Refused> for crate::Error {
     fn from(refused: Refused) -> Self {
         match refused.refusal {
             Refusal::NoBucket(number) => Self::NoBucket(number),
+            Refusal::BelowWriteFloor { gated, floor } => {
+                Self::Gates(formats::GateError::BelowWriteFloor { gated, floor })
+            }
             _ => Self::Refused(refused),
         }
     }

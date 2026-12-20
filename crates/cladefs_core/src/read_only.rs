@@ -426,14 +426,14 @@ impl ReadOnlyCell {
     /// A local opener can serve older buckets only through the directory.
     pub async fn supported(bucket: &RoutedBucket, cell: CellId) -> Result<bool, Error> {
         Ok(bucket.storage_for(cell).await.map_err(bucket_err)?
-            >= bucket_cell::layout::STORAGE_READER_PINS)
+            >= formats::gates::OLDEST_WRITABLE_STORAGE)
     }
 
     /// Opens `cell` in `bucket` strictly read-only at its latest uploaded state without placing it,
     /// creating a local directory, or modifying its head.
     ///
-    /// - Refuses buckets not yet ratcheted to [`bucket_cell::layout::STORAGE_READER_PINS`]
-    ///   (`ENOTSUP`).
+    /// - Refuses buckets below [`formats::gates::OLDEST_WRITABLE_STORAGE`] (`ENOTSUP`), since
+    ///   reader pins write to the bucket.
     /// - Refuses missing, deleted, or in-progress forking cells (`ENOENT`).
     /// - Refuses shredded or host-forgotten cells (`EACCES`).
     /// - Refuses cells whose kind does not match `expected_kind` (`EINVAL`).

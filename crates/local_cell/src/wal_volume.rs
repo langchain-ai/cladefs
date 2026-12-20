@@ -375,8 +375,17 @@ pub struct DiscoveredCell {
 impl DiscoveredCell {
     /// Returns whether this cell's `store` description is behind `owning_storage`'s cell-directory
     /// format version and should be upgraded on startup.
-    pub fn needs_upgrade(&self, owning_storage: u32) -> bool {
-        self.description_version < format_for_storage(owning_storage)
+    ///
+    /// A cell whose bucket is below this build's write floor needs none: nothing of it is written
+    /// until its bucket is ratcheted, and its description is upgraded at the start after that. The
+    /// daemon starts meanwhile, as it does for a member bucket out of reach: `ratchet = "latest"`
+    /// raises a lagging member only after the boot scan (review 1488).
+    pub fn needs_upgrade(&self, owning_storage: u32) -> Result<bool, formats::gates::GateError> {
+        match format_for_storage(owning_storage) {
+            Ok(format) => Ok(self.description_version < format),
+            Err(formats::gates::GateError::BelowWriteFloor { .. }) => Ok(false),
+            Err(err) => Err(err),
+        }
     }
 }
 
@@ -503,7 +512,7 @@ pub async fn upgrade_cell_description(
     cell_path: &Path,
     owning_storage: u32,
 ) -> Result<bool, Error> {
-    let target_format = format_for_storage(owning_storage);
+    let target_format = format_for_storage(owning_storage)?;
     let desc_path = cell_path.join(DESCRIPTION);
     let raw = read_regular_bounded(&desc_path, crate::MAX_DESCRIPTION_BYTES as usize).await?;
     let text = String::from_utf8(raw)
@@ -943,6 +952,30 @@ impl VolumeHeadAttachment {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cell whose bucket is below this build's write floor takes no write, its description's
+    /// upgrade among them: the daemon's boot scan leaves it as it is, where failing would stop the
+    /// daemon for one lagging member bucket (review 1488).
+    #[test]
+    fn a_cell_of_a_bucket_below_the_write_floor_needs_no_upgrade() {
+        use formats::gates::{CURRENT_STORAGE, OLDEST_STORAGE, OLDEST_WRITABLE_STORAGE};
+        let cell = DiscoveredCell {
+            cell: CellId { tenant: 1, id: 1 },
+            path: PathBuf::from("/cells/1/1"),
+            description_version: crate::layout::FORMAT.oldest,
+            bucket: None,
+            has_unuploaded: false,
+        };
+        for storage in OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE {
+            assert_eq!(cell.needs_upgrade(storage), Ok(false), "storage {storage}");
+        }
+        for storage in OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE {
+            assert_eq!(cell.needs_upgrade(storage), Ok(true), "storage {storage}");
+        }
+        // What this build can't read is no bucket it leaves alone: it says so.
+        assert!(cell.needs_upgrade(CURRENT_STORAGE + 1).is_err());
+        assert!(cell.needs_upgrade(OLDEST_STORAGE - 1).is_err());
+    }
 
     struct WalVolumeGolden;
 

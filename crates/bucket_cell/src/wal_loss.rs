@@ -106,6 +106,7 @@ fn decode(id: [u8; 16], bytes: &[u8]) -> Result<Declaration, Error> {
 
 /// The first declaration wins, including its timestamp and reason.
 pub async fn declare(root: &impl Bucket, id: [u8; 16], reason: &str) -> Result<(), Error> {
+    formats::gates::check_writable_storage(root.ratchet().storage())?;
     let bytes = bytes::Bytes::from(encode(id, root.now(), reason)?);
     let name = path(id);
     let mut failures = 0;

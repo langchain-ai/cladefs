@@ -174,6 +174,10 @@ impl<B: Bucket> RoutedBucket<B> {
     }
 
     /// The bucket numbered `number`, opened by its resolver once. `NoBucket` if unrouted.
+    ///
+    /// For read-only access (and [`crate::gates::spread_to_member`], which raises a member's
+    /// level). Every member write resolves through [`Self::numbered_writable`] so a member below
+    /// this build's write floor is refused before any write lands.
     pub async fn numbered(&self, number: u16) -> Result<Arc<B>, crate::Error> {
         let route = self.route.as_ref().ok_or(crate::Error::NoBucket(number))?;
         if let Some(member) = route.members.lock().unwrap().get(&number) {
@@ -181,6 +185,15 @@ impl<B: Bucket> RoutedBucket<B> {
         }
         let opened = route.resolve.open(&self.home, number).await?;
         Ok(route.members.lock().unwrap().entry(number).or_insert(opened).clone())
+    }
+
+    /// Like [`Self::numbered`], holding the resolved member bucket to this build's write floor
+    /// (`formats::gates::OLDEST_WRITABLE_STORAGE`) before any write or delete lands in it.
+    pub async fn numbered_writable(&self, number: u16) -> Result<Arc<B>, crate::Error> {
+        let route = self.route.as_ref().ok_or(crate::Error::NoBucket(number))?;
+        let member = self.numbered(number).await?;
+        crate::gates::check_member_writable(&*member, route.resolve.loads_gates()).await?;
+        Ok(member)
     }
 
     /// cladefs: the numbers of the buckets an ephemeral cell's reference may be in, which
@@ -266,6 +279,21 @@ impl<B: Bucket> RoutedBucket<B> {
         }
     }
 
+    /// Like [`Self::resolve_member`], holding the member bucket to this build's write floor.
+    async fn resolve_member_writable(&self, number: u16) -> Result<Arc<B>, crate::Error> {
+        let mut failures = 0u32;
+        loop {
+            match self.numbered_writable(number).await {
+                Ok(member) => return Ok(member),
+                Err(err) if is_transient_route_error(&err) => {
+                    failures = failures.saturating_add(1);
+                    self.home.pause(failures).await;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     async fn numbered_answered(&self, number: u16, key: &str) -> Result<Arc<B>, Refused> {
         self.resolve_member(number).await.map_err(|err| match err {
             crate::Error::Refused(refusal) => refusal,
@@ -330,26 +358,19 @@ impl<B: Bucket> RoutedBucket<B> {
         if self.own_number(route).await? == Some(number) {
             return Ok(None);
         }
-        self.numbered(number).await.map(Some).map_err(|err| match err {
-            // cladefs: an unrecorded bucket or permanent routing error will not appear by waiting;
-            // refuse immediately so callers fail promptly instead of retrying forever (board 14543).
-            crate::Error::NoBucket(missing) => {
-                log::error!("bucket: reaching bucket {missing}, for {key}: {err}");
-                Error::Refused(Refusal::NoBucket(missing))
-            }
-            crate::Error::Refused(refused) => Error::Refused(refused.refusal),
-            // Transient transport errors or a newly added bucket whose `identity` object has not
-            // yet been written by concurrent `identity::add` (`Mismatched { found: None, .. }`)
-            // remain retryable (review 483 #3050).
-            err if is_transient_route_error(&err) => {
-                log::warn!("bucket: reaching bucket {number}, for {key}: {err}");
-                Error::Unavailable
-            }
-            err => {
-                log::error!("bucket: reaching bucket {number}, for {key}: {err}");
-                Error::Refused(Refusal::Unreadable)
-            }
-        })
+        self.numbered(number).await.map(Some).map_err(|err| map_route_error(number, key, err))
+    }
+
+    async fn member_writable(&self, key: &str) -> Result<Option<Arc<B>>, Error> {
+        let Some(route) = &self.route else { return Ok(None) };
+        let Some(number) = layout::routed_to(key) else { return Ok(None) };
+        if self.own_number(route).await? == Some(number) {
+            return Ok(None);
+        }
+        self.numbered_writable(number)
+            .await
+            .map(Some)
+            .map_err(|err| map_route_error(number, key, err))
     }
 
     /// Mirrors `origin` into this bucket if `child` is of this bucket and `origin.parent` is of
@@ -483,6 +504,35 @@ fn is_transient_route_error(err: &crate::Error) -> bool {
     crate::identity::unreached(err) || matches!(err, crate::Error::Mismatched { found: None, .. })
 }
 
+/// Maps a routed member lookup/write-floor error to a [`bucket::Error`]: permanent routing and
+/// write-floor refusals fail fast without retry, while transient transport errors stay retryable.
+fn map_route_error(number: u16, key: &str, err: crate::Error) -> Error {
+    match err {
+        crate::Error::Gates(formats::GateError::BelowWriteFloor { gated, floor }) => {
+            log::error!("bucket: writing to bucket {number}, for {key}: {err}");
+            Error::Refused(Refusal::BelowWriteFloor { gated, floor })
+        }
+        // cladefs: an unrecorded bucket or permanent routing error will not appear by waiting;
+        // refuse immediately so callers fail promptly instead of retrying forever (board 14543).
+        crate::Error::NoBucket(missing) => {
+            log::error!("bucket: reaching bucket {missing}, for {key}: {err}");
+            Error::Refused(Refusal::NoBucket(missing))
+        }
+        crate::Error::Refused(refused) => Error::Refused(refused.refusal),
+        // Transient transport errors or a newly added bucket whose `identity` object has not yet
+        // been written by concurrent `identity::add` (`Mismatched { found: None, .. }`) remain
+        // retryable (review 483 #3050).
+        err if is_transient_route_error(&err) => {
+            log::warn!("bucket: reaching bucket {number}, for {key}: {err}");
+            Error::Unavailable
+        }
+        err => {
+            log::error!("bucket: reaching bucket {number}, for {key}: {err}");
+            Error::Refused(Refusal::Unreadable)
+        }
+    }
+}
+
 impl From<Arc<ObjectBucket>> for RoutedBucket<ObjectBucket> {
     fn from(bucket: Arc<ObjectBucket>) -> Self {
         Self::unrouted(bucket)
@@ -552,7 +602,8 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         // Retry only transient transport failures while resolving the member bucket; fail fast on
         // permanent errors such as `Error::NoBucket`, corrupt identity, or refusal (board 15199).
         let member = self.resolve_member(number).await?;
-        match crate::gates::get(&*member).await? {
+        let probe = formats::Ratchet::current();
+        match crate::gates::load_for_host(&*member, &probe).await? {
             Some(gates) => {
                 member.ratchet().advance(gates)?;
                 Ok(gates.storage)
@@ -588,13 +639,9 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
                 member
             }
         };
-        match crate::gates::get_once(&*member).await? {
-            Some(gates) => {
-                gates.validate()?;
-                Ok(gates.storage)
-            }
-            None => Err(crate::gates::pre_ratchet_error()),
-        }
+        let probe = formats::Ratchet::current();
+        let gates = crate::gates::load_once_for_host(&*member, &probe).await?;
+        Ok(gates.storage)
     }
 
     async fn get(&self, key: &str) -> Result<Object, Error> {
@@ -696,14 +743,14 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
     }
 
     async fn put(&self, key: &str, bytes: crate::Bytes, mode: PutMode) -> Result<Version, Error> {
-        match self.member(key).await? {
+        match self.member_writable(key).await? {
             Some(member) => member.put(key, bytes, mode).await,
             None => self.home.put(key, bytes, mode).await,
         }
     }
 
     async fn delete(&self, key: &str) -> Result<(), Error> {
-        match self.member(key).await? {
+        match self.member_writable(key).await? {
             Some(member) => member.delete(key).await,
             None => self.home.delete(key).await,
         }
@@ -716,7 +763,7 @@ impl<B: Bucket> Bucket for RoutedBucket<B> {
         let mut here = Vec::new();
         let mut there: Vec<(Arc<B>, Vec<&str>)> = Vec::new();
         for &key in keys {
-            match self.member(key).await? {
+            match self.member_writable(key).await? {
                 None => here.push(key),
                 Some(member) => match there.iter_mut().find(|(m, _)| Arc::ptr_eq(m, &member)) {
                     Some((_, keys)) => keys.push(key),
@@ -797,7 +844,7 @@ impl<B: Bucket> crate::mirror::Here for RoutedBucket<B> {
     fn retire<'a>(
         &'a self,
         keys: &'a [&'a str],
-    ) -> futures::future::BoxFuture<'a, Result<usize, crate::bucket::Refused>> {
+    ) -> futures::future::BoxFuture<'a, Result<usize, crate::Error>> {
         Box::pin(async move {
             let Some(route) = &self.route else { return Ok(0) };
             // cladefs: its identity asked until its bucket answers, as `marked` asks it (board
@@ -822,7 +869,7 @@ impl<B: Bucket> crate::mirror::Here for RoutedBucket<B> {
                 if target == number {
                     crate::lifecycle::retire_direct(&*self.home, &group).await?;
                 } else {
-                    let member = self.numbered_answered(target, group[0]).await?;
+                    let member = self.resolve_member_writable(target).await?;
                     crate::lifecycle::retire_direct(&*member, &group).await?;
                 }
                 retired += group.len();

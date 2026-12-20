@@ -28,11 +28,10 @@ impl Node {
         block_size: usize,
         level: u32,
         index: u64,
-        version: u32,
         pool: &mut Vec<Box<[u8]>>,
     ) -> Self {
         let mut block = pool.pop().unwrap_or_else(|| vec![0; block_size].into_boxed_slice());
-        format::init_node_block_as(&mut block, level, index, version);
+        format::init_node_block(&mut block, level, index);
         Self { block, live: 0 }
     }
 
@@ -167,7 +166,7 @@ impl NodeLevel {
     }
 
     pub(super) fn empty(self, index: u64) -> Node {
-        Node::empty(self.block_size, self.level, index, format::FORMAT.oldest, &mut Vec::new())
+        Node::empty(self.block_size, self.level, index, &mut Vec::new())
     }
 }
 

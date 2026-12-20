@@ -216,7 +216,7 @@ impl<D: Dir> LocalCell<D> {
             if logs.by_segment.contains_key(&segment) {
                 continue;
             }
-            let dir_format = crate::layout::format_for_dir(&*self.dir);
+            let dir_format = crate::layout::format_for_dir(&*self.dir)?;
             let init = self.lock().segments.take_log_init(segment);
             match init {
                 LogInit::Existing(log) => {
@@ -438,7 +438,7 @@ impl<D: Dir> LocalCell<D> {
                 std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
                 std::collections::btree_map::Entry::Vacant(entry) => {
                     let log = self.lock().segments.log_file(&*self.dir, segment)?;
-                    let dir_format = crate::layout::format_for_dir(&*self.dir);
+                    let dir_format = crate::layout::format_for_dir(&*self.dir)?;
                     entry.insert(SegmentLog::new_with_format(
                         log.file,
                         log.salt,

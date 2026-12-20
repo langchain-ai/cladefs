@@ -635,7 +635,7 @@ impl crate::mirror::Here for SimBucket {
     fn retire<'a>(
         &'a self,
         keys: &'a [&'a str],
-    ) -> futures::future::BoxFuture<'a, Result<usize, crate::bucket::Refused>> {
+    ) -> futures::future::BoxFuture<'a, Result<usize, crate::Error>> {
         // cladefs: each reference retired in its child's own bucket, as `RoutedBucket` does
         // (board 10446).
         let mut by_bucket: BTreeMap<u16, Vec<&str>> = BTreeMap::new();

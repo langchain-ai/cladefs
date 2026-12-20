@@ -456,11 +456,13 @@ impl Made {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = gated(objects, storage);
-        let bucket_gates = formats::Gates {
+        // Format the bucket's gates before writing base objects so `host()`'s `new_cell` sees a
+        // bucket gated at `storage` rather than an unformatted pre-ratchet bucket.
+        let initial = formats::gates::Gates {
             storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
-            removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS,
+            ..formats::gates::Gates::current()
         };
-        bucket_cell::gates::spread(bucket_gates, &*elsewhere.own()).await.unwrap();
+        bucket_cell::gates::spread(initial, &*elsewhere.own()).await.unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.
@@ -743,15 +745,16 @@ async fn bucket_lifecycle_by_phase() {
 /// evidence read once for both, 1 in 1.
 ///
 /// cladefs: since board 15702 (commit 63580aa47a) `recover_version_with_head` tries direct
-/// Restore protocol request and round-trip costs at layout 39+ (doc-33, board 16633): a version's
-/// trusted read is the base's record read and its epochs' paths listed at once (`<C>e/`, by
-/// delimiter, board 16604), its epoch's states listed, then the newest state read and the record
-/// read again at once (5 requests in 3 round trips). Cold copy-open reads that plus the checkpoint
-/// the state names (6 in 4), and a fork 8 in 6. A fork's first open, its record never claimed, has
-/// no state to look for: one CAS ("a warm fork's open stays at today's two round trips").
+/// Restore round-trip costs at the write floor (`OLDEST_WRITABLE_STORAGE`, layout 41), as doc-33
+/// costs it (Readers, Costs; board 16633): a version's trusted read is the base's record read and
+/// its epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states
+/// listed, then the newest state read and the record read again at once (5 requests in 3 round
+/// trips). Cold copy-open reads that plus the checkpoint the state names (6 in 4), and a fork 8 in
+/// 6. A fork's first open, its record never claimed, has no state to look for: one CAS ("a warm
+/// fork's open stays at today's two round trips").
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
-    let costs = restore_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+    let costs = restore_costs(formats::gates::OLDEST_WRITABLE_STORAGE).await;
     assert_eq!(
         costs,
         [
@@ -874,19 +877,20 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         (del_asked.down, del_unw_asked.down)
     };
 
-    let storage = bucket_cell::layout::STORAGE_EPOCH_STATES;
-    let (written_small, unwritten_small) = measure(64, storage).await;
-    let (written_large, unwritten_large) = measure(512, storage).await;
-    assert_eq!(
-        written_small, written_large,
-        "TASK-451: written-fork delete download bytes must not grow with base extent count \
-         (storage {storage}: 64={written_small}, 512={written_large})"
-    );
-    assert_eq!(
-        unwritten_small, unwritten_large,
-        "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
-         (storage {storage}: 64={unwritten_small}, 512={unwritten_large})"
-    );
+    for storage in [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE] {
+        let (written_small, unwritten_small) = measure(64, storage).await;
+        let (written_large, unwritten_large) = measure(512, storage).await;
+        assert_eq!(
+            written_small, written_large,
+            "TASK-451: written-fork delete download bytes must not grow with base extent count \
+             (storage {storage}: 64={written_small}, 512={written_large})"
+        );
+        assert_eq!(
+            unwritten_small, unwritten_large,
+            "TASK-451: unwritten-fork delete download bytes must not grow with base extent count \
+             (storage {storage}: 64={unwritten_small}, 512={unwritten_large})"
+        );
+    }
 }
 
 /// TASK-449's review: a host's fork remembers the clone's cell as it held it, which the clone's

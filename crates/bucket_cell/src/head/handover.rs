@@ -43,6 +43,7 @@ pub async fn prepare(
             return Err(Error::Stale);
         }
         let storage = bucket.storage_for(member.cell).await?;
+        layout::format_for_storage(storage)?;
         let needed = if head.ephemeral_owner.is_some() || head.promoting.is_some() {
             layout::STORAGE_EPHEMERAL_HEAD
         } else {

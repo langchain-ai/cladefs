@@ -3195,20 +3195,42 @@ async fn wal_overwrite_coalescing_reduces_uploaded_bytes_and_preserves_versions(
     let _ = (ver_seq, final_seq);
 }
 
-/// Board 17310: Verifies `storage = 9` (v21) local EBS hole-punching + crash recovery after
-/// Board 17310: Mixed-version `storage = 8` rollback compatibility (never writes v21 or
-/// `local-punch` before the bucket is ratcheted).
+/// Board 18791: Verifies mixed-version rollback compatibility at `OLDEST_WRITABLE_STORAGE` (10:
+/// writes layout-42 taking heads and v21 cell descriptions) and that a bucket below the write
+/// floor (`OLDEST_WRITABLE_STORAGE - 1`) refuses daemon boot with `BelowWriteFloor`.
 #[madsim::test]
-async fn wal_storage_v8_rollback_keeps_v20_store_without_local_punch() {
+async fn wal_storage_floor_rollback_keeps_v42_head_and_refuses_below_floor() {
     let _latency = WalLatencyGuard::nvme();
-    let (bucket_v8, faults_v8) = world();
-    faults_v8.set(bucket_cell::faults::Odds::NONE);
-    super::format_at_storage(&bucket_v8, 8).await;
-    let (nodes, roots) = hosts_keeping(1, &bucket_v8, Kept::wal());
+    let below = formats::gates::OLDEST_WRITABLE_STORAGE - 1;
+    let (bucket_below, faults_below) = world();
+    faults_below.set(bucket_cell::faults::Odds::NONE);
+    super::format_at_storage(&bucket_below, below).await;
+
+    let (bucket_floor, faults_floor) = world();
+    faults_floor.set(bucket_cell::faults::Odds::NONE);
+    super::format_at_storage(&bucket_floor, formats::gates::OLDEST_WRITABLE_STORAGE).await;
+    let (nodes, roots) = hosts_keeping(1, &bucket_floor, Kept::wal());
     let _ended = crate::Ended(vec![nodes[0].id()]);
     let handle = madsim::runtime::Handle::current();
     let node = handle.get_node(nodes[0].id()).unwrap();
     let mgr = manager();
+
+    let below_disk = wal_dir(&roots[0]).with_extension("below-floor");
+    let boot_err = node
+        .spawn({
+            let bucket_below = Arc::clone(&bucket_below);
+            async move {
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket_below);
+                daemon.boot_embedded(one_disk(&below_disk, false)).await.unwrap_err()
+            }
+        })
+        .await
+        .unwrap();
+    assert!(
+        format!("{boot_err:#}").contains("below this build's write floor"),
+        "expected BelowWriteFloor booting on storage={below} bucket, got: {boot_err:#}"
+    );
 
     let _ = mgr.spawn(async move { wait_for_wal_id(1).await }).await.unwrap();
     let cell = mgr
@@ -3248,25 +3270,32 @@ async fn wal_storage_v8_rollback_keeps_v20_store_without_local_punch() {
     .await
     .unwrap();
 
+    let head = bucket_cell::head::get(&*bucket_floor, cladefs::CellId { tenant: 0, id: cell })
+        .await
+        .unwrap()
+        .expect("head written at write floor");
+    assert_eq!(
+        head.format,
+        42,
+        "storage={} bucket must write layout-42 taking heads for rollback compatibility",
+        formats::gates::OLDEST_WRITABLE_STORAGE
+    );
+
     let cell_dir = wal_dir(&roots[0])
         .join("cells")
         .join(base32_id::Padded(0u64).to_string())
         .join(base32_id::Padded(cell).to_string());
-    let (desc, has_punch) = node
+    let desc = node
         .spawn(async move {
-            host_fs::may_block(|| {
-                let desc = host_fs::read_to_string(cell_dir.join("store")).unwrap();
-                let has_punch = host_fs::exists(cell_dir.join("local-punch")).unwrap_or(false);
-                (desc, has_punch)
-            })
+            host_fs::may_block(|| host_fs::read_to_string(cell_dir.join("store")).unwrap())
         })
         .await
         .unwrap();
     assert!(
-        desc.starts_with("cladefs cell directory 20\n"),
-        "storage=8 bucket must write v20 description for rollback compatibility, got: {desc}"
+        desc.starts_with("cladefs cell directory 21\n"),
+        "storage={} bucket must write v21 cell directory description, got: {desc}",
+        formats::gates::OLDEST_WRITABLE_STORAGE
     );
-    assert!(!has_punch, "storage=8 bucket must never write v21 local-punch");
 }
 
 /// Board 17310: End-to-end `storage = 9` (v21) local EBS hole-punching of freed extents while
@@ -3464,7 +3493,7 @@ async fn wal_upgrade_checks_retained_commits_against_the_bucket() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
-    super::format_at_storage(&bucket, 8).await;
+    super::format_at_storage(&bucket, formats::gates::OLDEST_WRITABLE_STORAGE).await;
     let (nodes, roots) = hosts_keeping(1, &bucket, Kept::wal());
     let _ended = crate::Ended(vec![nodes[0].id()]);
     let handle = madsim::runtime::Handle::current();
@@ -4261,8 +4290,8 @@ async fn wal_full_stack_chaos_attrition() {
     let (bucket, faults) = world();
     faults.set(bucket_cell::faults::Odds::NONE);
 
-    // Start at storage = 8 (v20) to exercise live 8 -> 9 ratchet + on-startup auto-upgrade.
-    super::format_at_storage(&bucket, 8).await;
+    // Start at `OLDEST_WRITABLE_STORAGE` (10) to exercise live floor -> current ratchet.
+    super::format_at_storage(&bucket, formats::gates::OLDEST_WRITABLE_STORAGE).await;
 
     let kept =
         Kept::wal().with_drain_mode(cladefs_core::config::DrainMode::Wal).with_nvme_part_cache();
@@ -4324,12 +4353,12 @@ async fn wal_full_stack_chaos_attrition() {
     }
 
     for round in 0..4u64 {
-        // Live-ratchet the bucket 8 -> 9 before round 2, as an operator does while hosts run: the
-        // host round 1 started may still be booting (board 17461).
+        // Live-ratchet the bucket from floor to current before round 2, as an operator does while
+        // hosts run: the host round 1 started may still be booting (board 17461).
         faults.set(bucket_cell::faults::Odds::NONE);
         host_fs::faults::set(host_fs::faults::Odds::NONE);
         if round == 2 {
-            crate::ratchet_live(&bucket, 9).await;
+            crate::ratchet_live(&bucket, formats::gates::CURRENT_STORAGE).await;
         }
 
         // Open guest and ensure `head.wal` is attached BEFORE black-holing the bucket so the

@@ -221,9 +221,9 @@ mod alloc {
         bucket: &impl Bucket,
         number: u16,
         storage: u32,
-    ) -> Result<u64, crate::bucket::Refused> {
+    ) -> Result<u64, Error> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
-        let format = layout::format_for_storage(storage);
+        let format = layout::format_for_storage(storage)?;
         let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
@@ -238,10 +238,7 @@ mod alloc {
     /// Takes a block of the bucket numbered `number`, `bucket`, that no allocator took, at random, and
     /// returns it.
     #[cfg(test)]
-    pub(super) async fn take(
-        bucket: &impl Bucket,
-        number: u16,
-    ) -> Result<u64, crate::bucket::Refused> {
+    pub(super) async fn take(bucket: &impl Bucket, number: u16) -> Result<u64, Error> {
         take_for_storage(bucket, number, bucket.ratchet().storage()).await
     }
 }

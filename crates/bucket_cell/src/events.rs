@@ -401,7 +401,7 @@ fn validate(log: &EventLog) -> Result<(), crate::Error> {
 }
 
 /// The authoritative bucket holding [`layout::EVENTS`]: root bucket #1 when `home` is formatted
-/// and routed, else `home.own()`.
+/// and routed, else `home.own()`. For read-only callers; writers use [`authority_writable`].
 #[cfg(feature = "full")]
 pub async fn authority<B: Bucket>(home: &RoutedBucket<B>) -> Result<Arc<B>, crate::Error> {
     if !home.is_routed() {
@@ -416,6 +416,14 @@ pub async fn authority<B: Bucket>(home: &RoutedBucket<B>) -> Result<Arc<B>, crat
     }
 }
 
+/// Like [`authority`], enforcing this build's write floor (`OLDEST_WRITABLE_STORAGE`) on the
+/// authoritative `events` bucket before any write ([`publish`]).
+#[cfg(feature = "full")]
+pub async fn authority_writable<B: Bucket>(home: &RoutedBucket<B>) -> Result<Arc<B>, crate::Error> {
+    let (auth, _) = resolve_authority_writable(home).await?;
+    Ok(auth)
+}
+
 /// The bucket number of `home` for [`PeersUpdated`] / [`BucketPeers`] (`0` if unformatted).
 #[cfg(feature = "full")]
 pub async fn bucket_number<B: Bucket>(home: &RoutedBucket<B>) -> Result<u32, crate::Error> {
@@ -425,7 +433,8 @@ pub async fn bucket_number<B: Bucket>(home: &RoutedBucket<B>) -> Result<u32, cra
 /// Resolves both the authoritative `events` bucket (root bucket #1 when `home` is formatted and
 /// routed, else `home.own()`) and `home`'s bucket number (`0` if unformatted) from a single
 /// identity read so concurrent formatting cannot pair a provisional `home` authority with a newly
-/// assigned member number (review 294 finding 1717).
+/// assigned member number (review 294 finding 1717). For read-only callers; writers use
+/// [`resolve_authority_writable`].
 #[cfg(feature = "full")]
 pub async fn resolve_authority<B: Bucket>(
     home: &RoutedBucket<B>,
@@ -439,6 +448,27 @@ pub async fn resolve_authority<B: Bucket>(
         home.numbered(crate::identity::ROOT).await?
     } else {
         home.own()
+    };
+    Ok((auth, number))
+}
+
+/// Like [`resolve_authority`], enforcing this build's write floor (`OLDEST_WRITABLE_STORAGE`) on
+/// the authoritative `events` bucket before any write ([`publish`]).
+#[cfg(feature = "full")]
+pub async fn resolve_authority_writable<B: Bucket>(
+    home: &RoutedBucket<B>,
+) -> Result<(Arc<B>, u32), crate::Error> {
+    let own = crate::identity::get(&*home.own()).await?;
+    let number = own.as_ref().map_or(0, |id| u32::from(id.number));
+    let auth = if home.is_routed()
+        && let Some(id) = own
+        && id.number != crate::identity::ROOT
+    {
+        home.numbered_writable(crate::identity::ROOT).await?
+    } else {
+        let own_bucket = home.own();
+        formats::gates::check_writable_storage(own_bucket.ratchet().storage())?;
+        own_bucket
     };
     Ok((auth, number))
 }
@@ -467,6 +497,7 @@ pub async fn get_authoritative(bucket: &impl Bucket) -> Result<Option<EventLog>,
 /// Publishes `change` to [`layout::EVENTS`] in `bucket` using CAS create/update.
 /// Returns the updated [`EventLog`].
 pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, crate::Error> {
+    formats::gates::check_writable_storage(bucket.ratchet().storage())?;
     loop {
         let now = bucket.now();
         let current = bucket::get(bucket, layout::EVENTS).await?;

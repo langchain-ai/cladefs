@@ -160,10 +160,11 @@ impl Control {
         // daemons, publish `PeersUpdated` so other unscoped daemons sharing the bucket converge
         // without fan-out, then apply locally.
         let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-        let authority =
-            cladefs_core::caller::until_gone(bucket_cell::events::resolve_authority(&bucket))
-                .await
-                .ok_or_else(|| status(Errno::ECONNABORTED))?;
+        let authority = cladefs_core::caller::until_gone(
+            bucket_cell::events::resolve_authority_writable(&bucket),
+        )
+        .await
+        .ok_or_else(|| status(Errno::ECONNABORTED))?;
         let published = match authority {
             Ok((auth, number)) => bucket_cell::events::publish(
                 &*auth,

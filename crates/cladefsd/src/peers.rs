@@ -90,17 +90,21 @@ const PEER_NAME: &str = "cladefs-peer";
 
 /// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
 /// (board 15048, review 241 finding 1242).
-pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
+pub(crate) fn formats_for_host(
+    host: &cladefs_core::Host,
+) -> Result<proto::Formats, formats::gates::GateError> {
     formats_for_ratchet(host.bucket_host().ratchet())
 }
 
-fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {
+fn formats_for_ratchet(
+    ratchet: &formats::Ratchet,
+) -> Result<proto::Formats, formats::gates::GateError> {
     let storage = ratchet.storage();
     let mut versions = proto::Formats {
         cell_directory: local_cell::FORMAT.current,
         cell_records: cladefs_core::cell_dir::FORMAT.current,
         extent_frame: extent_frame::FORMAT.current,
-        bucket_layout: bucket_cell::layout::format_for_storage(storage),
+        bucket_layout: bucket_cell::layout::format_for_storage(storage)?,
         cell_directory_oldest: local_cell::FORMAT.oldest,
         cell_records_oldest: cladefs_core::cell_dir::FORMAT.oldest,
         extent_frame_oldest: extent_frame::FORMAT.oldest,
@@ -111,7 +115,7 @@ fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {
         versions.cell_directory = cell;
         versions.cell_directory_oldest = cell;
     }
-    versions
+    Ok(versions)
 }
 
 /// cladefs: a test failpoint (`peers::formats=return(N)`) overriding this host's cell directory

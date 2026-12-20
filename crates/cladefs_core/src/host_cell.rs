@@ -208,37 +208,96 @@ pub fn stop_buckets_on(host: &crate::Host) {
     host.host_cells().stopping.stop();
 }
 
-/// The bucket at `url` in `state`.
+/// The bucket at `url` in `state` for writing (enforces readable `storage_versions` and the
+/// build's write floor).
 pub fn bucket_in(state: &State, url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
-    bucket_opened_in(state, url, |resolve, url| resolve.open_url(url))
+    bucket_opened_in(state, url, |resolve, url| resolve.open_url(url), true)
 }
 
-/// The bucket at `url` on `host` ([`ObjectBucket::from_url`]): `host`'s, made if it has none yet.
+/// The bucket at `url` on `host` ([`ObjectBucket::from_url`]) for writing: `host`'s, made if it
+/// has none yet.
 pub fn bucket_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
     bucket_in(host.host_cells(), url)
 }
 
-/// Async version of [`bucket_on`] that awaits the target bucket's `formats` gate load directly on
-/// the caller's executor without blocking threads or deadlocking `madsim`'s scheduler (board
-/// 15226, review 288 finding 1650).
-pub async fn bucket_loaded_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
-    bucket_loaded_in(host.host_cells(), url, |resolve, url| resolve.open_url(url)).await
+/// Read-only bucket handle at `url` on `host`: validates `storage_versions` and readable gates
+/// (`OLDEST_STORAGE..=CURRENT_STORAGE`) while allowing buckets ratcheted below the write floor
+/// (used by KMS handle setup during boot before `ratchet = "latest"` settles gates, and by
+/// read-only opens).
+pub fn bucket_readonly_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
+    bucket_opened_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), false)
 }
 
-/// The bucket at `url` ([`ObjectBucket::from_url`]): this process's, made if it has none yet.
+/// Async version of [`bucket_on`] for writing: awaits the target bucket's `formats` gate load
+/// directly on the caller's executor without blocking threads or deadlocking `madsim`'s scheduler
+/// (board 15226, review 288 finding 1650), enforcing readable `storage_versions` and the write
+/// floor.
+pub async fn bucket_loaded_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
+    bucket_loaded_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), true).await
+}
+
+/// Async read-only bucket opener on `host`: validates `storage_versions` and readable gates
+/// (`OLDEST_STORAGE..=CURRENT_STORAGE`) while allowing buckets ratcheted below the write floor.
+pub async fn bucket_readonly_loaded_on(
+    host: &crate::Host,
+    url: &str,
+) -> anyhow::Result<Arc<RoutedBucket>> {
+    bucket_loaded_in(host.host_cells(), url, |resolve, url| resolve.open_url(url), false).await
+}
+
+/// Opens an unvalidated handle to the bucket at `url` on `host` for metadata inspection and
+/// ratcheting (`cladefsctl formats`, `cladefsctl buckets`, `cladefsctl ratchet`), without checking
+/// cell-open gates or caching an unvalidated handle in `state.buckets`.
+#[cfg(not(madsim))]
+pub fn bucket_admin_on(host: &crate::Host, url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
+    let state = host.host_cells();
+    let resolve = state.registered();
+    let bucket = resolve.open_url(url).map_err(anyhow::Error::msg)?;
+    Ok(Arc::new(state.routed(bucket.routed(resolve))))
+}
+
+/// Process-host wrapper for [`bucket_admin_on`].
+#[cfg(not(madsim))]
+pub fn bucket_admin(url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
+    bucket_admin_on(crate::Host::process(), url)
+}
+
+/// Monotonically advances the cached handle's ratchet for `url` on `host` if one is already open
+/// (e.g. after `cladefsctl ratchet` raises a bucket's gates).
+#[cfg(not(madsim))]
+pub fn advance_cached_ratchet_on(
+    host: &crate::Host,
+    url: &str,
+    gates: formats::Gates,
+) -> Result<(), formats::GateError> {
+    let state = host.host_cells();
+    let guard = state.buckets.lock().unwrap();
+    if let Some(bucket) = guard.buckets.get(url) {
+        bucket_cell::Bucket::ratchet(&**bucket).advance(gates)?;
+    }
+    Ok(())
+}
+
+/// The bucket at `url` ([`ObjectBucket::from_url`]) for writing: this process's, made if it has
+/// none yet.
 #[cfg(not(madsim))]
 pub fn bucket(url: &str) -> anyhow::Result<Arc<RoutedBucket>> {
     bucket_on(crate::Host::process(), url)
 }
 
-/// cladefs: the bucket numbered `number` at `url` on `host`.
+/// cladefs: the bucket numbered `number` at `url` on `host` for writing.
 #[cfg(not(madsim))]
 pub fn bucket_of_on(
     host: &crate::Host,
     url: &str,
     number: u16,
 ) -> anyhow::Result<Arc<RoutedBucket>> {
-    bucket_opened_in(host.host_cells(), url, |resolve, url| resolve.open_url_numbered(url, number))
+    bucket_opened_in(
+        host.host_cells(),
+        url,
+        |resolve, url| resolve.open_url_numbered(url, number),
+        true,
+    )
 }
 
 /// cladefs: the bucket numbered `number` at `url`, as [`bucket`] has it: opened with that bucket's
@@ -269,19 +328,37 @@ where
     })
 }
 
+/// Enforces the build's write floor on `bucket` when opened for writing, preserving the typed
+/// `bucket_cell::Error` in the error chain for errno mapping.
+fn check_bucket_writable(bucket: &RoutedBucket, url: &str) -> anyhow::Result<()> {
+    bucket.ratchet().check_writable().map_err(|err| {
+        anyhow::Error::new(bucket_cell::Error::from(err))
+            .context(format!("bucket {url} is below this build's write floor"))
+    })
+}
+
 /// Async loader for `state`'s bucket at `url`: probes `formats` into a fresh local `Ratchet`
 /// BEFORE touching `state.ratchet` or inserting into `state.buckets`, so losing concurrent opens
 /// never roll back the live ratchet (review 288 #1652) and typed `bucket_cell::Error`s remain in
-/// the error chain for errno mapping (review 288 #1654).
+/// the error chain for errno mapping (review 288 #1654). When `for_write` is true, also enforces
+/// the build's write floor (`OLDEST_WRITABLE_STORAGE`).
 async fn bucket_loaded_in(
     state: &State,
     url: &str,
     open: impl FnOnce(&bucket_cell::object_bucket::Registered, &str) -> Result<ObjectBucket, String>,
+    for_write: bool,
 ) -> anyhow::Result<Arc<RoutedBucket>> {
     let existing = {
         let guard = state.buckets.lock().unwrap();
         match guard.buckets.get(url) {
-            Some(bucket) if guard.gates_loaded.contains(url) => return Ok(bucket.clone()),
+            Some(bucket) if guard.gates_loaded.contains(url) => {
+                let bucket = bucket.clone();
+                drop(guard);
+                if for_write {
+                    check_bucket_writable(&bucket, url)?;
+                }
+                return Ok(bucket);
+            }
             Some(bucket) => Some(bucket.clone()),
             None => None,
         }
@@ -293,6 +370,12 @@ async fn bucket_loaded_in(
             anyhow::Error::new(err).context(format!("loading format gates for bucket {url}"))
         })?;
         let loaded = probe.snapshot();
+        if for_write {
+            loaded.check_writable().map_err(|err| {
+                anyhow::Error::new(bucket_cell::Error::from(err))
+                    .context(format!("bucket {url} is below this build's write floor"))
+            })?;
+        }
         let mut guard = state.buckets.lock().unwrap();
         if !guard.gates_loaded.contains(url) {
             if is_home {
@@ -323,6 +406,10 @@ async fn bucket_loaded_in(
             }
             guard.gates_loaded.insert(url.to_owned());
         }
+        drop(guard);
+        if for_write {
+            check_bucket_writable(&existing, url)?;
+        }
         return Ok(existing);
     }
     let resolve = state.registered();
@@ -331,6 +418,12 @@ async fn bucket_loaded_in(
         anyhow::Error::new(err).context(format!("loading format gates for bucket {url}"))
     })?;
     let loaded = bucket.ratchet().snapshot();
+    if for_write {
+        loaded.check_writable().map_err(|err| {
+            anyhow::Error::new(bucket_cell::Error::from(err))
+                .context(format!("bucket {url} is below this build's write floor"))
+        })?;
+    }
     let mut guard = state.buckets.lock().unwrap();
     if let Some(existing) = guard.buckets.get(url).cloned() {
         // If a concurrent synchronous caller (e.g. `bucket_opened_in` under `madsim`) inserted an
@@ -365,6 +458,10 @@ async fn bucket_loaded_in(
             }
             guard.gates_loaded.insert(url.to_owned());
         }
+        drop(guard);
+        if for_write {
+            check_bucket_writable(&existing, url)?;
+        }
         return Ok(existing);
     }
     if is_home {
@@ -397,18 +494,31 @@ fn bucket_opened_in(
     url: &str,
     open: impl FnOnce(&bucket_cell::object_bucket::Registered, &str) -> Result<ObjectBucket, String>
     + Send,
+    for_write: bool,
 ) -> anyhow::Result<Arc<RoutedBucket>> {
     #[cfg(not(madsim))]
     {
-        if let Some(bucket) = state.buckets.lock().unwrap().buckets.get(url) {
-            return Ok(bucket.clone());
+        if let Some(bucket) = {
+            let guard = state.buckets.lock().unwrap();
+            guard.gates_loaded.contains(url).then(|| guard.buckets.get(url).cloned()).flatten()
+        } {
+            if for_write {
+                check_bucket_writable(&bucket, url)?;
+            }
+            return Ok(bucket);
         }
-        block_on_gate_load(bucket_loaded_in(state, url, open))?
+        block_on_gate_load(bucket_loaded_in(state, url, open, for_write))?
     }
     #[cfg(madsim)]
     {
-        if let Some(bucket) = state.buckets.lock().unwrap().buckets.get(url) {
-            return Ok(bucket.clone());
+        if let Some((bucket, loaded)) = {
+            let guard = state.buckets.lock().unwrap();
+            guard.buckets.get(url).cloned().map(|b| (b, guard.gates_loaded.contains(url)))
+        } {
+            if for_write && loaded {
+                check_bucket_writable(&bucket, url)?;
+            }
+            return Ok(bucket);
         }
         let resolve = state.registered();
         let mut bucket = open(&resolve, url).map_err(anyhow::Error::msg)?;
@@ -1331,7 +1441,7 @@ pub async fn inspect_with_bucket_on(
     .await?;
     let url = claimed.bucket().map(str::to_owned);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path.display())))?;
-    let bucket = crate::caller::until_gone(bucket_loaded_on(host, &url))
+    let bucket = crate::caller::until_gone(bucket_readonly_loaded_on(host, &url))
         .await
         .ok_or(Failure::Cancelled)?
         .with_context(|| format!("opening the bucket {url}"))?;
@@ -1485,8 +1595,12 @@ async fn opened_with_head_and_holder_on(
     let url = recovering.bucket().map(str::to_owned);
     let path = || recovering_path(&recovering);
     let url = url.ok_or_else(|| Failure::msg(format!("{} names no bucket", path())))?;
-    let bucket =
-        bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
+    let bucket = if recovering.version().is_some() {
+        bucket_readonly_loaded_on(host, &url).await
+    } else {
+        bucket_loaded_on(host, &url).await
+    }
+    .with_context(|| format!("opening the bucket {url}"))?;
     let runtime = crate::bucket::runtime_on(host)?;
     let holder: u64 = intended_holder.filter(|&h| h != 0).unwrap_or_else(next_holder);
     let token = keeping.token;
@@ -1870,9 +1984,11 @@ fn fork_failure(cell: CellId, err: Failure) -> anyhow::Error {
         Failure::Bucket(refused @ bucket_cell::Error::Decommissioned(_)) => {
             anyhow::Error::new(Errno::ESTALE).context(format!("forking to cell {cell}: {refused}"))
         }
-        Failure::Bucket(gated @ bucket_cell::Error::FormatGated { .. }) => {
-            anyhow::Error::new(gated).context(format!("forking to cell {cell}"))
-        }
+        // Kept as it is, for its errno (`bucket::bucket_error_errno`'s `ENOTSUP`): a bucket's
+        // format gate, its write floor among them.
+        Failure::Bucket(
+            gated @ (bucket_cell::Error::FormatGated { .. } | bucket_cell::Error::Gates(_)),
+        ) => anyhow::Error::new(gated).context(format!("forking to cell {cell}")),
         err => anyhow::anyhow!("forking to cell {cell}: {err}"),
     }
 }
@@ -1910,6 +2026,13 @@ pub(crate) async fn fork_ephemeral_from(
     prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
 ) -> Result<(), Error> {
     let host = crate::ephemeral_host::host_on(host_ctx)?;
+    // Its reference goes into its parent's bucket. One below this build's write floor refuses it,
+    // and refuses the retiring of what a fork stopped there leaves, so that its journal entry
+    // stayed: refused first, the fork leaves nothing (review 1488).
+    uploader
+        .check_reference_writable()
+        .await
+        .map_err(|err| Error::new(fork_failure(child.cell, err)))?;
     let inheriting = uploader.inheriting(child).await?;
     make_dir(path)?;
     let cell = child.cell;

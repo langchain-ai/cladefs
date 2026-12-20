@@ -185,11 +185,11 @@ describe("cladefs-gc Worker + WASM", () => {
 	});
 
 	it("lists cells, dry-runs, and collects stray unreferenced objects in a cell via WASM", async () => {
-		// Seed bucket metadata at the current storage version.
+		// Seed bucket metadata at storage 7 (readable, below this build's write floor).
 		await env.BUCKET.put(
 			"metadata.json",
 			new TextEncoder().encode(
-				JSON.stringify({ format: 1, storage: 9, fxfs: 66, storage_versions: [9] }) + "\n",
+				JSON.stringify({ format: 1, storage: 7, fxfs: 66, storage_versions: [7] }) + "\n",
 			),
 		);
 		// Seed a stray segment under cell 0/1 (no head -> dead cell, stray object is garbage).
@@ -204,7 +204,8 @@ describe("cladefs-gc Worker + WASM", () => {
 		const listed = (await listRes.json()) as { count: number; cells: { id: string }[] };
 		expect(listed.cells.map((c) => c.id)).toContain("0/1");
 
-		// /dry-run/0/1 reports the stray segment as doomed without deleting it.
+		// /dry-run/0/1 reports the stray segment as doomed without deleting it on a readable
+		// bucket below the write floor (storage 7).
 		const dryRes = await SELF.fetch("http://example.com/dry-run/0/1", { headers: AUTH });
 		expect(dryRes.status).toBe(200);
 		const dry = (await dryRes.json()) as DryRunResult;
@@ -212,6 +213,22 @@ describe("cladefs-gc Worker + WASM", () => {
 		expect(dry.doomed.map((d) => d.key)).toContain(cellKey);
 		expect(dry.fenced).toBe(false);
 		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+
+		// Writing collection refuses a storage-7 bucket below this build's write floor.
+		const refusedRes = await SELF.fetch("http://example.com/cell/0/1", {
+			method: "POST",
+			headers: AUTH,
+		});
+		expect(refusedRes.status).toBe(500);
+		const refused = (await refusedRes.json()) as { error: string };
+		expect(refused.error).toContain("below this build's write floor");
+		expect(await env.BUCKET.head(cellKey)).not.toBeNull();
+
+		// Ratchet the bucket's metadata to storage 11 so writing collection can proceed.
+		await env.BUCKET.put(
+			"metadata.json",
+			`${JSON.stringify({ format: 1, storage: 11, fxfs: 66, storage_versions: [7, 11] })}\n`,
+		);
 
 		// Queue consumer collects cell 0/1 and deletes the stray segment.
 		let acked = false;

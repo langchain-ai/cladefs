@@ -124,7 +124,7 @@ pub trait Here: Send + Sync {
     /// ([`lifecycle::retire`]): those of children of this bucket a mirror moved here, or forks
     /// wrote here, their cells dead. Others it leaves. How many it retired, whether there or not,
     /// as a pass counts its retirements ([`crate::collector::Report::retired`]).
-    fn retire<'a>(&'a self, keys: &'a [&'a str]) -> BoxFuture<'a, Result<usize, Refused>>;
+    fn retire<'a>(&'a self, keys: &'a [&'a str]) -> BoxFuture<'a, Result<usize, Error>>;
 
     /// Shared host-wide concurrency limiter for full-object mirror reads/copies (board 15097,
     /// review 318 #1840).
@@ -166,7 +166,7 @@ async fn claim_marker(
     marker: &str,
     run: u64,
 ) -> Result<Claimed, Error> {
-    let format = layout::format_for_storage(own.ratchet().storage());
+    let format = layout::format_for_storage(own.ratchet().storage())?;
     let copying = layout::encode(&Mirror::copying_as(run, format));
     match bucket::create(own, marker, copying.clone()).await? {
         Created::Created(version) => Ok(Claimed::Copying(version)),
@@ -190,8 +190,8 @@ async fn claim_marker(
 /// Transitions `marker` from `Copying` to [`layout::MirrorState::Marked`] conditionally on
 /// `version` (`PutMode::Update`, board 9498): returns `false` if another mirror took over the
 /// marker slot or B's collector deleted the copy meanwhile, however late the request lands.
-async fn mark(own: &impl Bucket, marker: &str, version: &Version) -> Result<bool, Refused> {
-    let format = layout::format_for_storage(own.ratchet().storage());
+async fn mark(own: &impl Bucket, marker: &str, version: &Version) -> Result<bool, Error> {
+    let format = layout::format_for_storage(own.ratchet().storage())?;
     let marked = layout::encode(&Mirror::marked_as(format));
     Ok(matches!(bucket::update(own, marker, marked, version).await?, Updated::Updated(_)))
 }
@@ -200,7 +200,7 @@ impl Pin {
     /// Creates a fresh per-run pin of `parent`'s version at `at` in `own` (`PutMode::Create`),
     /// after a best-effort prefix `LIST` on [`layout::pins`] to skip copying when another mirror
     /// already holds a non-stale pin ([`Mirrored::UnderWay`], board 11699).
-    async fn take(own: &impl Bucket, parent: CellId, at: u64) -> Result<Option<Self>, Refused> {
+    async fn take(own: &impl Bucket, parent: CellId, at: u64) -> Result<Option<Self>, Error> {
         let existing = bucket::list(own, &layout::pins(parent, at)).await?;
         if existing
             .iter()
@@ -210,7 +210,7 @@ impl Pin {
         }
         let run = own.random_u64();
         let key = layout::pin(parent, at, run);
-        let format = layout::format_for_storage(own.ratchet().storage());
+        let format = layout::format_for_storage(own.ratchet().storage())?;
         let bytes = layout::encode(&Reference::of_format(run, format));
         let sent = Instant::now();
         let Created::Created(version) = bucket::create(own, &key, bytes.clone()).await? else {
@@ -454,6 +454,11 @@ async fn mirror_with(
     at: u64,
     copies: Option<&MirrorLimiter>,
 ) -> Result<Mirrored, Error> {
+    // Refuse mirroring into or placing a hold in a bucket below this build's write floor before
+    // writing any pin, marker, or hold (board 18791).
+    own.ratchet().check_writable()?;
+    let parent_storage = bucket.storage_for(parent).await?;
+    formats::gates::check_writable_storage(parent_storage)?;
     // Fall back to the routed bucket's host-wide mirror limiter when invoked directly (e.g.
     // collector stale-pin resume, review 318 #1840).
     let copies = copies.or_else(|| bucket.mirrors().and_then(|here| here.limiter()));
@@ -558,7 +563,7 @@ async fn write_hold(bucket: &impl Bucket, hold: &str, pin: &Pin) -> Result<(), E
         Some(parent) => bucket.storage_for(parent).await?,
         None => bucket.ratchet().storage(),
     };
-    let format = layout::format_for_storage(storage);
+    let format = layout::format_for_storage(storage)?;
     bucket::create(bucket, hold, pin.hold_as(format)).await.map(drop)?;
     Ok(())
 }
@@ -728,7 +733,7 @@ async fn refer_here(
     parent: CellId,
     at: u64,
 ) -> Result<(usize, usize), Error> {
-    let own_format = layout::format_for_storage(own.ratchet().storage());
+    let own_format = layout::format_for_storage(own.ratchet().storage())?;
     // flat-refs-list: best-effort migration of fork references to `own`; only retires exact keys
     // already copied to `own`, never decides origin emptiness (a newly created key stays safely
     // in `bucket`).

@@ -1534,20 +1534,35 @@ unexpectedly, connected Firecracker processes exit with `158` (`CladefsdLost`) o
 
 Every persistent on-disk and bucket format family is **frozen** under `formats/<family>/`:
 
-- **Old versions stay readable indefinitely:** every later build reads every version from each
-  family's frozen `oldest` through `current` (`oldest..=current`), converting on read without
-  in-place rewrites.
-- **New versions wait for the ratchet:** each bucket stores a monotonic ratchet in its
-  `metadata.json` (`storage` version `6..=10`, the frozen retired `fxfs` 66, and
-  `storage_versions`: every storage version the bucket may hold objects of, shown by
-  `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates while non-empty are
-  refused hard. During a rolling upgrade,
-  upgraded daemons read all older versions while continuing to write the bucket's current gated
-  `storage` version so old and new hosts interoperate and rollbacks remain safe.
+- **Old versions stay readable indefinitely, and `storage_versions` is checked at open:** every
+  later build reads every version from each family's frozen `oldest` through `current`
+  (`oldest..=current`, with `storage` `6..=11`), converting on read without in-place rewrites. When
+  opening a bucket for cells (readers and writers alike), every build also checks `metadata.json`'s
+  `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard
+  (`UnreadableStorageVersions`) if any listed version is outside its readable range.
+  `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working so operators
+  can inspect why a bucket was refused.
+- **New versions wait for the ratchet, with a two-version write floor (`CURRENT_STORAGE - 1..=CURRENT_STORAGE`):**
+  each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=11`, the
+  frozen retired `fxfs` 66, and `storage_versions`: every storage version the bucket may hold
+  objects of, shown by `cladefsctl formats`). Buckets gated below `storage` 6 or lacking gates
+  while non-empty are refused hard (`IncompatibleGate`). A build writes only `CURRENT_STORAGE` and
+  `CURRENT_STORAGE - 1` (`10..=11` in this build), which supports rolling upgrades and one-step
+  rollbacks while mixed old and new hosts interoperate. Any writer (`cladefsd` boot for its home
+  and registry buckets, `cladefs-gc` write commands, `cladefsctl` writing commands, mirrors)
+  refuses hard to write to a readable bucket ratcheted below the floor (`6..=9`):
+  ```text
+  bucket storage version 9 is below this build's write floor (10..=11); run `cladefsctl ratchet` to raise it
+  ```
+  Read-only paths (`cladefs-gc --dry-run` / `--explain` / `--cells` / `--usage`, version readers)
+  and `cladefsctl ratchet` still work on buckets in `6..=9`. Upgrading a bucket across more than
+  one storage version takes a two-step path: either step through the last build that writes each
+  version in turn, or stop older writers and run `cladefsctl ratchet` first (or boot with
+  `[bucket] ratchet = "latest"`).
 - **Ratcheting forward:** once **all** hosts and `cladefs-gc` run the new build and you no longer
   need to roll back past the format boundary, advance the bucket's ratchet explicitly:
   ```sh
-  cladefsctl formats s3://ROOT             # inspect current gated version vs build range
+  cladefsctl formats s3://ROOT             # inspect current gated version vs build read/write ranges
   cladefsctl ratchet s3://ROOT             # advance storage to this build's latest (or --storage N)
   ```
   Ratchets are strictly monotonic (cannot be lowered). Requesting a feature gated on a higher
@@ -1564,8 +1579,9 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   [bucket]
   ratchet = "latest"   # default "manual": only `cladefsctl ratchet` advances the gates
   ```
-  Each `cladefsd` then ratchets its home bucket to its build's latest `storage` at boot, before it
-  writes anything, and logs the old and new `storage` when it
+  Each `cladefsd` then ratchets its home bucket to its build's latest `storage` at boot before
+  checking the write floor or writing anything (raising a readable older bucket instead of refusing
+  it), and logs the old and new `storage` when it
   does. It then spreads the gates to every other bucket of its registry, each checked to be the
   bucket recorded, as `cladefsctl ratchet` does, in the background: a member out of reach delays
   no boot and is retried until reached. Concurrent boots and `cladefsctl ratchet` race safely

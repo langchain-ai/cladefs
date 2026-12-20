@@ -86,8 +86,10 @@ impl<D: Dir> Framer<D> {
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
             drop(state);
-            let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
-            let framed = whole.and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format));
+            let framed = whole.and_then(|()| {
+                let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
+                unframed.frame_as(&*self.dir, ahead, bucket_format)
+            });
             state = self.lock();
             if framed.is_ok() {
                 eio_attempts = 0;
@@ -357,12 +359,10 @@ impl<D: Dir> Framer<D> {
             };
             let number = unframed.number();
             let ahead = state.segments.take_seen(number);
-            let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage);
-            match state
-                .standing
-                .whole()
-                .and_then(|()| unframed.frame_as(&*self.dir, ahead, bucket_format))
-            {
+            match state.standing.whole().and_then(|()| {
+                let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
+                unframed.frame_as(&*self.dir, ahead, bucket_format)
+            }) {
                 Ok(framed) => {
                     state.framing.clear_frame_requeued();
                     state.segments.written(number, framed.clone());

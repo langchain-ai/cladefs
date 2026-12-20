@@ -239,7 +239,7 @@ impl Recording {
             Some(format) => format,
             None => {
                 let storage = bucket.storage_for_once(self.of.origin.parent).await?;
-                *self.format.insert(layout::format_for_storage(storage))
+                *self.format.insert(layout::format_for_storage(storage)?)
             }
         };
         let units = &units[..units.len().min(MOST_UNITS)];

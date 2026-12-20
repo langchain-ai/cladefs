@@ -148,7 +148,7 @@ impl StartFile {
                 .context("writing the WAL's start"))
         });
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
-        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)), 0);
+        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)?), 0);
         assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
@@ -875,7 +875,7 @@ impl Recovered {
             let storage = crate::layout::storage_for(|| dir.host(), bucket_storage);
             let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
                 &footer,
-                bucket_cell::layout::format_for_storage(storage),
+                bucket_cell::layout::format_for_storage(storage)?,
             );
             if sectors {
                 let mut packer = extent_frame::Packer::in_place(encryption.sectors().clone());

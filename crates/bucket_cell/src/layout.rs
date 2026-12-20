@@ -99,16 +99,16 @@ pub struct Child {
 /// nothing reads 26's, whose entries were by incarnation alone, in the bucket of the daemon that
 /// Frozen bucket layout format family (doc-28, doc-33; floor raised to 39 by hotbed question 738):
 ///
-/// - 39 (doc-33, board 16319), ungated at `storage` v6 ([`STORAGE_EPOCH_STATES`]): the head object
-///   is the cell's taking record ([`Record`]), written on take, deletion, shred, key rotation,
-///   promotion cutover, and WAL attach/detach; a writer's progress is recorded in immutable
-///   per-epoch states ([`EpochState`], [`state`]), each counted once a GET of the record after it
-///   still finds the writer's taking ([`crate::states`]).
-/// - 40 (board 16717), ungated at `storage` v7 ([`STORAGE_WAL`]): [`Fsync::Wal`] (POSIX WAL, local
-///   NVMe or attached zonal block storage) and [`Record::wal`] (`Option<[u8; 16]>` RFC 9562 UUIDv7
-///   naming the WAL volume holding un-uploaded commits for this cell); version 39 records decode
-///   through frozen [`v39::Record`] (`wal: None`).
-/// - 41 (board 16957), ungated at `storage` v8 ([`STORAGE_READER_PINS`]): [`Kind::ReaderPin`]
+/// - 39 (doc-33, board 16319), ungated at `storage` v6: the head object is the cell's taking
+///   record ([`Record`]), written on take, deletion, shred, key rotation, promotion cutover, and
+///   WAL attach/detach; a writer's progress is recorded in immutable per-epoch states
+///   ([`EpochState`], [`state`]), each counted once a GET of the record after it still finds the
+///   writer's taking ([`crate::states`]).
+/// - 40 (board 16717), ungated at `storage` v7: [`Fsync::Wal`] (POSIX WAL, local NVMe or attached
+///   zonal block storage) and [`Record::wal`] (`Option<[u8; 16]>` RFC 9562 UUIDv7 naming the WAL
+///   volume holding un-uploaded commits for this cell); version 39 records decode through frozen
+///   [`v39::Record`] (`wal: None`).
+/// - 41 (board 16957), ungated at `storage` v8: [`Kind::ReaderPin`]
 ///   (`<C>refs/<at>/reader-pins/<run>`), expiring per-reader GC pins that keep a read-only open's
 ///   snapshot alive in the bucket without modifying the cell's head.
 /// - 42, ungated at `storage` v10 ([`STORAGE_TRANSFER`]), records a pending hand-over
@@ -124,19 +124,6 @@ pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 43
 /// migration to layout 39+ (hotbed question 738).
 pub const DATA_FOOTER_FORMAT: formats::Format =
     formats::Format { name: FORMAT.name, oldest: 31, current: FORMAT.current };
-
-/// Bucket `storage` ratchet version for `bucket layout` v39: the taking [`Record`], the
-/// per-epoch [`EpochState`]s, and acknowledgements by a GET of the record (doc-33, board 16319).
-pub const STORAGE_EPOCH_STATES: u32 = 6;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v40 ([`Fsync::Wal`] and
-/// [`Record::wal`] UUIDv7) and `local wal` v1 (board 16717).
-pub const STORAGE_WAL: u32 = 7;
-
-/// Bucket `storage` ratchet version that ungates `bucket layout` v41 ([`Kind::ReaderPin`]
-/// expiring GC pins for read-only opens, board 16957).
-pub const STORAGE_READER_PINS: u32 = 8;
-
 /// Bucket `storage` ratchet version that ungates `cell directory` v21: in-place `Encryption::Sectors`
 /// local segments and authenticated local punch-tail journals (`FALLOC_FL_PUNCH_HOLE`) for
 /// bucket-backed cells' un-uploaded tails (board 17310).
@@ -149,27 +136,24 @@ pub const STORAGE_TRANSFER: u32 = 10;
 /// and ephemeral/promoting [`Transfer`] hand-overs).
 pub const STORAGE_EPHEMERAL_HEAD: u32 = 11;
 
-/// Bucket layout format written when a bucket's `storage` ratchet is at version 6 (doc-28): taking
-/// records of [`v39::Record`] and per-epoch [`v39::EpochState`]s without [`Record::wal`].
-pub const FORMAT_STORAGE_V6: u32 = 39;
-
-/// Bucket layout format written when a bucket's `storage` ratchet is at version 7 (doc-28):
-/// `Fsync::Wal` / `Record::wal`, without `Kind::ReaderPin`.
-pub const FORMAT_STORAGE_V7: u32 = 40;
-
-/// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28).
-pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= STORAGE_EPHEMERAL_HEAD {
-        FORMAT.current
-    } else if storage >= STORAGE_TRANSFER {
-        42
-    } else if storage >= STORAGE_READER_PINS {
-        41
-    } else if storage >= STORAGE_WAL {
-        FORMAT_STORAGE_V7
-    } else {
-        FORMAT_STORAGE_V6
-    }
+/// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28),
+/// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
+/// [`formats::gates::check_writable_storage`].
+///
+/// Writes bucket layout 43 (`FORMAT.current`) at `CURRENT_STORAGE` (`STORAGE_EPHEMERAL_HEAD` = 11)
+/// and layout 42 at `OLDEST_WRITABLE_STORAGE` (`STORAGE_TRANSFER` = 10). When a future storage
+/// version introduces a new bucket layout format, add the new arm for `CURRENT_STORAGE`, keep the
+/// previous arm for `OLDEST_WRITABLE_STORAGE`, drop any older arm, and update the `const`
+/// assertion below so a bump that forgets to drop the pre-floor arm does not compile.
+pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
+    const _: () = assert!(
+        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_TRANSFER
+            && formats::gates::CURRENT_STORAGE == STORAGE_EPHEMERAL_HEAD,
+        "storage ratchet floor/current moved: update bucket_cell::layout::format_for_storage arms \
+         and drop pre-floor encoders"
+    );
+    formats::gates::check_writable_storage(storage)?;
+    if storage >= STORAGE_EPHEMERAL_HEAD { Ok(FORMAT.current) } else { Ok(42) }
 }
 
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
@@ -532,7 +516,7 @@ pub enum Fsync {
 mod transfer;
 /// Frozen format 39 types (doc-28, board 16717): 3-variant [`Fsync`] (`Ordered`, `Replicated`,
 /// `FastWal`), [`Record`] without `wal: Option<[u8; 16]>`, and [`EpochState`], kept for decoding
-/// existing format 39 objects and encoding format 39 objects on buckets gated at `storage` v6.
+/// existing format 39 objects.
 pub(crate) mod v39;
 pub(crate) mod v41;
 pub(crate) mod v42;
@@ -827,11 +811,12 @@ impl Record {
         Ok(first.naming(level))
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 16717, board 16957): writes
-    /// format 43 when `storage >= STORAGE_EPHEMERAL_HEAD`, frozen format 42 when `storage ==
-    /// STORAGE_TRANSFER`, frozen format 40/41 when `storage >= STORAGE_WAL`, or frozen format 39
-    /// ([`v39::Record`]) when `storage == STORAGE_EPOCH_STATES`.
+    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], writes format 43 when
+    /// `storage >= STORAGE_EPHEMERAL_HEAD`, or frozen format 42 ([`v42::Record`]) at the write
+    /// floor (`storage == STORAGE_TRANSFER`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
+        let format = format_for_storage(storage)?;
         if self.ephemeral_owner.is_some() || (self.promoting.is_some() && self.transfer.is_some()) {
             if storage < STORAGE_EPHEMERAL_HEAD {
                 return Err(crate::Error::FormatGated {
@@ -860,38 +845,13 @@ impl Record {
             }
         }
         if let Some(transfer) = &self.transfer {
-            if storage < STORAGE_TRANSFER {
-                return Err(crate::Error::FormatGated {
-                    family: "storage",
-                    needed: STORAGE_TRANSFER,
-                    gated: storage,
-                });
-            }
             transfer.check(self)?;
         }
-        let format = format_for_storage(storage);
         if storage >= STORAGE_EPHEMERAL_HEAD {
-            return Ok((format, encode(&Self { format, ..self.clone() })));
+            Ok((format, encode(&Self { format, ..self.clone() })))
+        } else {
+            Ok((format, encode(&v42::Record::for_storage(self, format))))
         }
-        if storage >= STORAGE_TRANSFER {
-            return Ok((format, encode(&v42::Record::for_storage(self, format))));
-        }
-        if storage >= STORAGE_WAL {
-            return Ok((format, encode(&v41::Record::for_storage(self, format))));
-        }
-        if storage < STORAGE_EPOCH_STATES {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_EPOCH_STATES,
-                gated: storage,
-            });
-        }
-        let v39 = v39::Record::try_from_current(self).ok_or(crate::Error::FormatGated {
-            family: "storage",
-            needed: STORAGE_WAL,
-            gated: storage,
-        })?;
-        Ok((FORMAT_STORAGE_V6, encode(&v39)))
     }
 
     /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must
@@ -960,27 +920,11 @@ impl EpochState {
         Ok(state)
     }
 
-    /// Encodes `self` for a bucket gated at `storage` (doc-28): writes format 40 through 42 when
-    /// `storage >= STORAGE_WAL`, or frozen format 39 ([`v39::EpochState`]) when `storage ==
-    /// STORAGE_EPOCH_STATES`.
+    /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`] and encodes at [`format_for_storage`].
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
-        if storage >= STORAGE_WAL {
-            let format = format_for_storage(storage);
-            return Ok((format, encode(&Self { format, ..self.clone() })));
-        }
-        if storage < STORAGE_EPOCH_STATES {
-            return Err(crate::Error::FormatGated {
-                family: "storage",
-                needed: STORAGE_EPOCH_STATES,
-                gated: storage,
-            });
-        }
-        let v39 = v39::EpochState::try_from_current(self).ok_or(crate::Error::FormatGated {
-            family: "storage",
-            needed: STORAGE_WAL,
-            gated: storage,
-        })?;
-        Ok((FORMAT_STORAGE_V6, encode(&v39)))
+        let format = format_for_storage(storage)?;
+        Ok((format, encode(&Self { format, ..self.clone() })))
     }
 
     /// Encodes `self` at [`FORMAT.current`] (test/testing helper only; production writers must

@@ -2580,7 +2580,7 @@ pub(crate) fn create_log_file<D: Dir>(
     spare: Option<SegmentId>,
 ) -> Result<Arc<D::File>, Error> {
     let path = log_path(segment);
-    let format = crate::layout::format_for_dir(dir);
+    let format = crate::layout::format_for_dir(dir)?;
     let headed = |log: D::File| -> io::Result<D::File> {
         write_header(&log, salt, segment, encryption, format)?;
         Ok(log)

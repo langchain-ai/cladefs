@@ -117,7 +117,7 @@ pub(super) struct Rebuilt {
 impl Pages {
     /// A plan writing no new extents that commits the current tree root as-is: used by
     /// `BlockDevice::flush` when all changes were already written via `BlockDevice::stage`.
-    pub fn empty_plan(&self, format_version: u32) -> Plan {
+    pub fn empty_plan(&self) -> Plan {
         Plan {
             data: Vec::new(),
             owners: Vec::new(),
@@ -132,7 +132,6 @@ impl Pages {
             promoted_owners: Vec::new(),
             plan_sparse_ns: 0,
             sparse_chunks: 0,
-            format_version,
         }
     }
 
@@ -146,9 +145,8 @@ impl Pages {
         device: &dyn Device,
         mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        format_version: u32,
     ) -> Result<Plan, Error> {
-        self.plan_cancellable(device, mint, max_blocks, format_version, None).await
+        self.plan_cancellable(device, mint, max_blocks, None).await
     }
 
     /// Cancellable variant of [`Pages::plan`] that stops before committing if `cancel` is set
@@ -158,7 +156,6 @@ impl Pages {
         device: &dyn Device,
         mut mint: impl FnMut() -> Result<ExtentId, Error>,
         max_blocks: u32,
-        format_version: u32,
         cancel: Option<&AtomicBool>,
     ) -> Result<Plan, Error> {
         check_cancel(cancel)?;
@@ -198,7 +195,7 @@ impl Pages {
                 &rewritten_chunks,
             )?;
             let Rebuilt { nodes, top } =
-                self.rebuild(&shape, &mut scratch, &mut mint, &mut layout, format_version)?;
+                self.rebuild(&shape, &mut scratch, &mut mint, &mut layout)?;
             let Layout { data, owners, extents, changed_ranges, .. } = layout;
             let counts = shape.counts;
             Ok(Plan {
@@ -215,7 +212,6 @@ impl Pages {
                 promoted_owners,
                 plan_sparse_ns,
                 sparse_chunks,
-                format_version,
             })
         }
         .await;
@@ -488,7 +484,6 @@ impl Pages {
         scratch: &mut PlanScratch,
         mint: &mut impl FnMut() -> Result<ExtentId, Error>,
         layout: &mut Layout,
-        format_version: u32,
     ) -> Result<Rebuilt, Error> {
         let (block_size, fanout) = (self.block_size(), self.tree.fanout);
         let (height, old_height) = (shape.height, shape.old_height);
@@ -544,7 +539,7 @@ impl Pages {
                 Some((_, existing)) if shape.contained((level, index)) => {
                     existing.clone_pooled(node_pool)
                 }
-                _ => Node::empty(block_size, level, index, format_version, node_pool),
+                _ => Node::empty(block_size, level, index, node_pool),
             };
             if child_count < fanout as usize {
                 node.clear_range(child_count..fanout as usize);
@@ -642,7 +637,7 @@ impl Pages {
             for &(slot, child_pos) in &scratch.patches[patch_range] {
                 node.set(slot, Some(node_ref(child_pos)));
             }
-            format::set_node_version(&mut node.block, format_version);
+            format::stamp_node_version(&mut node.block);
             data.extend_from_slice(&node.block);
             owners.push(Owner::new(level, index));
             nodes.push(((level, index), Some(node)));
@@ -972,8 +967,6 @@ pub(crate) struct Plan {
     pub plan_sparse_ns: u64,
     /// Number of live chunks rewritten from sparse extents during planning.
     pub sparse_chunks: u64,
-    /// Block device format version to stamp on written owner trailers.
-    pub(super) format_version: u32,
 }
 
 impl Plan {
@@ -1021,7 +1014,7 @@ impl Plan {
                 let data = &self.data[first * block_size..][..blocks * block_size];
                 let owners = &self.owners[first..first + blocks];
                 first += blocks;
-                (extent, data, format::encode_owners_as(owners, block_size, self.format_version))
+                (extent, data, format::encode_owners(owners, block_size))
             })
             .collect();
         let writes: Vec<(usize, Range<usize>)> = (extents.iter().enumerate())

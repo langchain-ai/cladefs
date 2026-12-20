@@ -90,6 +90,10 @@ pub(super) struct AtVersion {
     /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
     /// fork; board 15702).
     pub(super) checkpointed: std::sync::atomic::AtomicBool,
+    /// Whether its cell's bucket, which takes its forks' references, was found at or above this
+    /// build's write floor ([`VersionSource::check_reference_writable`]): asked of the bucket
+    /// until it is, then no more, as a ratchet only rises.
+    pub(super) refers_writable: std::sync::atomic::AtomicBool,
 }
 
 /// Immutable state shared by a named reader and all forks of its cut. The holder
@@ -136,6 +140,7 @@ impl AtVersion {
             sealing: std::sync::Mutex::new(sealing),
             state,
             checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
+            refers_writable: std::sync::atomic::AtomicBool::new(false),
         };
 
         Ok((Arc::new(at_version), recovered, keys))
@@ -210,6 +215,22 @@ impl VersionSource {
         Ok(())
     }
 
+    /// Refuses a fork of the version, before anything of it is made on its host, if the version's
+    /// bucket is below this build's write floor: every fork's reference goes there, an ephemeral
+    /// one's first ([`lifecycle::fork_ephemeral_with`]), and a bucket refusing it refuses its
+    /// retiring too. Its bucket is asked until it is found writable and never after, as a ratchet
+    /// only rises: no fork after the first waits on it.
+    pub async fn check_reference_writable(&self) -> Result<(), Failure> {
+        use std::sync::atomic::Ordering;
+        if self.at.refers_writable.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let storage = self.bucket.storage_for(self.at.origin.parent).await?;
+        formats::gates::check_writable_storage(storage).map_err(bucket_cell::Error::from)?;
+        self.at.refers_writable.store(true, Ordering::Release);
+        Ok(())
+    }
+
     pub async fn forked_ephemeral(
         &self,
         child: Child,
@@ -256,7 +277,8 @@ impl VersionSource {
             at: at.origin.at,
             epoch: at.origin.epoch,
         };
-        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
+        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage())
+            .map_err(bucket_cell::Error::from)?;
         let checkpoint = crate::LocalCheckpoint::fork(
             parent,
             &at.state,
