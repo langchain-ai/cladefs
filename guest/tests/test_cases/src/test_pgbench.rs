@@ -153,7 +153,8 @@ mod host {
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
     use anyhow::Context;
     use cladefs::cladefsd::control::proto::{
-        CellKind, CreateCellRequest, ForkCellRequest, FsyncLevel, StatCellRequest,
+        CellKind, CreateCellRequest, ForkCellRequest, FsyncLevel, MakeVersionRequest,
+        StatCellRequest,
     };
     use std::ffi::{CString, OsStr};
     use std::path::{Path, PathBuf};
@@ -539,6 +540,9 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
         /// Its stats file (CLADEFSD_STATS).
         stats: PathBuf,
         base: cladefs::CellId,
+        /// The version of the base every VM's fork is of, made once its VM has ended: a fork is
+        /// of a made version, never of the live cell (ForkCell, #292).
+        base_version: u64,
         /// The DAX window of the VMs on forks of the base, if not 0.
         window: u64,
     }
@@ -682,6 +686,19 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                 machine.env(c"CLADEFS_PGBENCH_BASE_DATABASE=1");
             }
             wait(boot(test_setup, root, "base", machine)?)?;
+            // Made before a cold host's daemon drains, so that its uploads carry the version.
+            let base_version = crate::common::control(&socket)?
+                .call(async |client| {
+                    client
+                        .make_version(MakeVersionRequest {
+                            tenant: base.tenant,
+                            cell: base.id,
+                            keep_last: 0,
+                        })
+                        .await
+                })
+                .context("making the base's version for its forks")?
+                .version;
             if cold() {
                 // cladefs: a host that holds none of the base's data, as one forking another host's
                 // base: the base's daemon drains, its uploads done, and stops (SIGTERM, doc-11);
@@ -717,7 +734,8 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                     )?,
                 );
             }
-            let served = Served { test_setup, root, socket, stats, base, window: disk_window };
+            let served =
+                Served { test_setup, root, socket, stats, base, base_version, window: disk_window };
             if self.database == Database::Density {
                 let host = crate::measure::HostMemory::new(daemon.id(), metrics);
                 return self.run_held(&served, &host);
@@ -775,6 +793,7 @@ RUN apk add --no-cache postgresql postgresql-contrib perf e2fsprogs xfsprogs
                         .fork_cell(ForkCellRequest {
                             tenant: served.base.tenant,
                             cell: served.base.id,
+                            version: served.base_version,
                             ..Default::default()
                         })
                         .await
