@@ -17,11 +17,12 @@ use cladefs_core::memory::{PageRun, runs_of_zeros};
 use proptest::prelude::*;
 
 use super::super::{
-    HOLE, MAX_PATH, XATTR_NAME_MAX, data_runs, join, normalize, parse_pax, split, tar_padding,
-    validate_xattr_name,
+    BoundedReader, HOLE, MAX_PATH, MAX_XATTRS_PER_INODE, XATTR_NAME_MAX, XATTR_VALUE_MAX,
+    data_runs, join, normalize, parse_pax, split, tar_padding, validate_xattr_name,
 };
 use super::{
-    DiskFs, DiskImporter, FileData, InodeKind, MIN_EXT4_BYTES, MIN_XFS_BYTES, validate_disk_size,
+    DiskFs, DiskImporter, FileData, InodeKind, MAX_TOTAL_XATTR_BYTES, MAX_TOTAL_XATTR_COUNT,
+    MIN_EXT4_BYTES, MIN_XFS_BYTES, validate_disk_size,
 };
 
 const LONG_DIR: &str = "d/long_dir_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
@@ -552,6 +553,23 @@ fn assert_importer_matches_model(importer: &DiskImporter, model: &ModelTree) {
         live_imp_inos.len(),
         model.nodes.len(),
         "distinct live inode count differs from reference model"
+    );
+
+    // 2b. Cumulative live xattr accounting matches live inodes exactly with zero drift.
+    let expected_xattr_count: usize = importer.inodes.values().map(|n| n.xattrs.len()).sum();
+    let expected_xattr_bytes: usize = importer
+        .inodes
+        .values()
+        .flat_map(|n| n.xattrs.iter())
+        .map(|(k, v)| k.len() + v.len())
+        .sum();
+    assert_eq!(
+        importer.total_xattr_count, expected_xattr_count,
+        "DiskImporter total_xattr_count drifted from live inodes"
+    );
+    assert_eq!(
+        importer.total_xattr_bytes, expected_xattr_bytes,
+        "DiskImporter total_xattr_bytes drifted from live inodes"
     );
 
     // 3. Bijection between `DiskImporter` inode IDs and reference model node IDs (proves exact
@@ -1293,5 +1311,612 @@ proptest! {
             let err = imp.apply_layer(tar_bytes.as_slice()).unwrap_err();
             prop_assert_eq!(err.errno(), Some(Errno::EINVAL));
         }
+    }
+}
+
+/// Appends a raw PAX header (`XHeader` or `XGlobalHeader`) with the given encoded PAX records.
+fn append_raw_pax_header(out: &mut Vec<u8>, entry_type: tar::EntryType, pax_body: &[u8]) {
+    let mut pax_header = tar::Header::new_ustar();
+    pax_header.set_entry_type(entry_type);
+    let name = b"PaxHeaders/raw";
+    pax_header.as_ustar_mut().unwrap().name[..name.len()].copy_from_slice(name);
+    pax_header.set_mode(0o644);
+    pax_header.set_uid(0);
+    pax_header.set_gid(0);
+    pax_header.set_mtime(0);
+    pax_header.set_size(pax_body.len() as u64);
+    pax_header.set_cksum();
+    out.extend_from_slice(pax_header.as_bytes());
+    out.extend_from_slice(pax_body);
+    let pad = tar_padding(pax_body.len() as u64) as usize;
+    out.resize(out.len() + pad, 0);
+}
+
+/// Appends a raw tar entry with an explicit header `size` or PAX `size` override and optional
+/// raw payload bytes (padded to 512 bytes).
+#[allow(clippy::too_many_arguments)]
+fn append_raw_sized_entry(
+    out: &mut Vec<u8>,
+    path: &[u8],
+    entry_type: tar::EntryType,
+    header_size: u64,
+    pax_size: Option<u64>,
+    link_name: Option<&[u8]>,
+    device: Option<(u32, u32)>,
+    payload: &[u8],
+) {
+    if let Some(sz) = pax_size {
+        let mut pax = Vec::new();
+        pax_record("size", sz.to_string().as_bytes(), &mut pax);
+        append_raw_pax_header(out, tar::EntryType::XHeader, &pax);
+    }
+    let mut header = tar::Header::new_ustar();
+    header.set_entry_type(entry_type);
+    header.as_ustar_mut().unwrap().name[..path.len()].copy_from_slice(path);
+    if let Some(link) = link_name {
+        header.as_ustar_mut().unwrap().linkname[..link.len()].copy_from_slice(link);
+    }
+    if let Some((major, minor)) = device {
+        header.set_device_major(major).unwrap();
+        header.set_device_minor(minor).unwrap();
+    }
+    header.set_mode(0o644);
+    header.set_uid(0);
+    header.set_gid(0);
+    header.set_mtime(0);
+    header.set_size(header_size);
+    header.set_cksum();
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(payload);
+    let pad = tar_padding(payload.len() as u64) as usize;
+    out.resize(out.len() + pad, 0);
+}
+
+/// Board #19201: `XGlobalHeader` must refuse `SCHILY.xattr.*` (both non-empty and empty values),
+/// and per-inode xattr value length (`65_536`) and count (`1024`) limits must be enforced.
+#[test]
+fn hostile_global_pax_xattr_and_per_inode_xattr_limits() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let meta = OpMeta::implicit();
+
+    // 1. Non-empty global PAX xattr is refused with EINVAL before amplifying across entries.
+    for value in [b"amplified-xattr".as_slice(), b"".as_slice()] {
+        let mut tar_bytes = Vec::new();
+        let mut pax = Vec::new();
+        pax_record("SCHILY.xattr.user.global", value, &mut pax);
+        append_raw_pax_header(&mut tar_bytes, tar::EntryType::XGlobalHeader, &pax);
+        append_tar_member(&mut tar_bytes, b"f", tar::EntryType::Regular, &meta, b"", None, None);
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let mut imp =
+            DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+        let err = imp.apply_layer(tar_bytes.as_slice()).unwrap_err();
+        assert_eq!(err.errno(), Some(Errno::EINVAL), "global PAX xattr must fail EINVAL: {err:#}");
+        assert!(
+            format!("{err:#}").contains("global PAX xattrs are not supported"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    // 2. Per-inode xattr value size boundary: XATTR_VALUE_MAX accepted, +1 refused with EINVAL.
+    for (len, expect_ok) in [(XATTR_VALUE_MAX, true), (XATTR_VALUE_MAX + 1, false)] {
+        let mut m = meta.clone();
+        m.xattrs.insert(b"user.big".to_vec(), vec![b'x'; len]);
+        let mut tar_bytes = Vec::new();
+        append_tar_member(&mut tar_bytes, b"f", tar::EntryType::Regular, &m, b"", None, None);
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let mut imp =
+            DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+        let res = imp.apply_layer(tar_bytes.as_slice());
+        if expect_ok {
+            res.unwrap_or_else(|e| panic!("xattr value len {len} should succeed: {e:#}"));
+        } else {
+            let err = res.unwrap_err();
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "xattr value len {len}: {err:#}");
+        }
+    }
+
+    // 3. Per-inode xattr count boundary: MAX_XATTRS_PER_INODE accepted, +1 refused with EINVAL.
+    for (count, expect_ok) in [(MAX_XATTRS_PER_INODE, true), (MAX_XATTRS_PER_INODE + 1, false)] {
+        let mut m = meta.clone();
+        for i in 0..count {
+            m.xattrs.insert(format!("user.k{i:04}").into_bytes(), Vec::new());
+        }
+        let mut tar_bytes = Vec::new();
+        append_tar_member(&mut tar_bytes, b"f", tar::EntryType::Regular, &m, b"", None, None);
+        tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+        let mut imp =
+            DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+        let res = imp.apply_layer(tar_bytes.as_slice());
+        if expect_ok {
+            res.unwrap_or_else(|e| panic!("xattr count {count} should succeed: {e:#}"));
+        } else {
+            let err = res.unwrap_err();
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "xattr count {count}: {err:#}");
+        }
+    }
+}
+
+/// Board #19201: cumulative xattr bytes (`32 MiB`) and count (`65_536`) budgets are enforced
+/// across all live inodes, succeeding at exact cap, failing at cap + 1, and reclaiming accurately
+/// on overwrites and whiteouts.
+#[test]
+fn hostile_cumulative_xattr_byte_and_count_budgets() {
+    assert_eq!(MAX_TOTAL_XATTR_BYTES, 32 << 20);
+    assert_eq!(MAX_TOTAL_XATTR_COUNT, 65_536);
+
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let meta = OpMeta::implicit();
+
+    // 1. Cumulative bytes: exact BYTE_CAP succeeds, BYTE_CAP + 1 fails with ENOSPC, and
+    //    whiting out a file reclaims its bytes so a subsequent layer up to BYTE_CAP succeeds.
+    {
+        let mut imp =
+            DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+        let mut layer1 = Vec::new();
+        let key = b"user.a".to_vec(); // 6 bytes
+        // 511 files * (6 + 65_530 = 65_536) = 33_488_896 bytes.
+        let full_val = vec![b'v'; 65_530];
+        for i in 0..511usize {
+            let mut m = meta.clone();
+            m.xattrs.insert(key.clone(), full_val.clone());
+            let name = format!("f{i:04}");
+            append_tar_member(
+                &mut layer1,
+                name.as_bytes(),
+                tar::EntryType::Regular,
+                &m,
+                b"",
+                None,
+                None,
+            );
+        }
+        // 512th file brings total to BYTE_CAP - 10 bytes: 65_536 - 10 = 65_526 = 6 + 65_520.
+        let mut m511 = meta.clone();
+        m511.xattrs.insert(key.clone(), vec![b'v'; 65_520]);
+        append_tar_member(&mut layer1, b"f0511", tar::EntryType::Regular, &m511, b"", None, None);
+        // 513th file adds exactly 10 bytes (`user.b` = 6 + 4 = 10) -> exact BYTE_CAP.
+        let mut m_exact = meta.clone();
+        m_exact.xattrs.insert(b"user.b".to_vec(), vec![b'z'; 4]);
+        append_tar_member(
+            &mut layer1,
+            b"f_tail",
+            tar::EntryType::Regular,
+            &m_exact,
+            b"",
+            None,
+            None,
+        );
+        layer1.resize(layer1.len() + 1024, 0);
+
+        imp.apply_layer(layer1.as_slice())
+            .expect("exact cumulative xattr byte cap (32 MiB) must succeed");
+
+        // Growing `f_tail` by +1 byte (overwriting via a new file or dir attr update) must fail.
+        let mut layer_over = Vec::new();
+        let mut m_over = meta.clone();
+        m_over.xattrs.insert(b"user.c".to_vec(), vec![b'z'; 5]); // +11 vs freed 10 -> BYTE_CAP + 1
+        append_tar_member(
+            &mut layer_over,
+            b"f_tail",
+            tar::EntryType::Regular,
+            &m_over,
+            b"",
+            None,
+            None,
+        );
+        layer_over.resize(layer_over.len() + 1024, 0);
+        let err = imp.apply_layer(layer_over.as_slice()).expect_err("BYTE_CAP + 1 must be refused");
+        assert_eq!(err.errno(), Some(Errno::ENOSPC), "expected ENOSPC at BYTE_CAP + 1: {err:#}");
+
+        // Whiteout `f0000` (frees 65_536 bytes) and add a new file with 65_536 bytes -> succeeds.
+        // Note: `f_tail` was removed before `alloc_inode` failed in `layer_over`, so also verify
+        // a clean importer with whiteout reclaiming exact capacity.
+        let mut imp2 =
+            DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+        imp2.apply_layer(layer1.as_slice()).unwrap();
+        let mut layer_reclaim = Vec::new();
+        append_tar_member(
+            &mut layer_reclaim,
+            b".wh.f0000",
+            tar::EntryType::Regular,
+            &meta,
+            b"",
+            None,
+            None,
+        );
+        let mut m_reused = meta.clone();
+        m_reused.xattrs.insert(key.clone(), full_val);
+        append_tar_member(
+            &mut layer_reclaim,
+            b"f_reused",
+            tar::EntryType::Regular,
+            &m_reused,
+            b"",
+            None,
+            None,
+        );
+        layer_reclaim.resize(layer_reclaim.len() + 1024, 0);
+        imp2.apply_layer(layer_reclaim.as_slice())
+            .expect("whiteout must reclaim xattr bytes for subsequent entries");
+
+        // Now adding 1 more minimal xattr on root dir exceeds BYTE_CAP -> ENOSPC.
+        let mut layer_root_over = Vec::new();
+        let mut m_root = meta.clone();
+        m_root.xattrs.insert(b"user.x".to_vec(), Vec::new());
+        append_tar_member(
+            &mut layer_root_over,
+            b".",
+            tar::EntryType::Directory,
+            &m_root,
+            b"",
+            None,
+            None,
+        );
+        layer_root_over.resize(layer_root_over.len() + 1024, 0);
+        let err = imp2
+            .apply_layer(layer_root_over.as_slice())
+            .expect_err("root dir xattr past MAX_TOTAL_XATTR_BYTES must fail");
+        assert_eq!(err.errno(), Some(Errno::ENOSPC), "{err:#}");
+        assert_eq!(imp2.total_xattr_bytes, MAX_TOTAL_XATTR_BYTES);
+    }
+
+    // 2. Cumulative count: exact MAX_TOTAL_XATTR_COUNT (65_536) succeeds, +1 fails with ENOSPC,
+    //    and whiteout reclaims exact count.
+    {
+        let mut imp =
+            DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+        let mut template_meta = meta.clone();
+        for j in 0..1024usize {
+            template_meta.xattrs.insert(format!("user.a{j:04}").into_bytes(), Vec::new());
+        }
+        let mut layer1 = Vec::new();
+        for i in 0..64usize {
+            let name = format!("c{i:02}");
+            append_tar_member(
+                &mut layer1,
+                name.as_bytes(),
+                tar::EntryType::Regular,
+                &template_meta,
+                b"",
+                None,
+                None,
+            );
+        }
+        layer1.resize(layer1.len() + 1024, 0);
+        imp.apply_layer(layer1.as_slice())
+            .expect("exact cumulative xattr count cap (65_536) must succeed");
+        assert_eq!(imp.total_xattr_count, MAX_TOTAL_XATTR_COUNT);
+
+        // Adding 1 more xattr (65_537 total) must fail with ENOSPC.
+        let mut layer_plus_one = Vec::new();
+        let mut m1 = meta.clone();
+        m1.xattrs.insert(b"user.extra".to_vec(), Vec::new());
+        append_tar_member(
+            &mut layer_plus_one,
+            b"extra",
+            tar::EntryType::Regular,
+            &m1,
+            b"",
+            None,
+            None,
+        );
+        layer_plus_one.resize(layer_plus_one.len() + 1024, 0);
+        let err = imp
+            .apply_layer(layer_plus_one.as_slice())
+            .expect_err("MAX_TOTAL_XATTR_COUNT + 1 must be refused");
+        assert_eq!(err.errno(), Some(Errno::ENOSPC), "expected ENOSPC at COUNT_CAP + 1: {err:#}");
+
+        // Whiteout c00 (frees 1024 xattrs), then add replacement with 1024 xattrs -> succeeds.
+        let mut layer_replace = Vec::new();
+        append_tar_member(
+            &mut layer_replace,
+            b".wh.c00",
+            tar::EntryType::Regular,
+            &meta,
+            b"",
+            None,
+            None,
+        );
+        append_tar_member(
+            &mut layer_replace,
+            b"c_new",
+            tar::EntryType::Regular,
+            &template_meta,
+            b"",
+            None,
+            None,
+        );
+        layer_replace.resize(layer_replace.len() + 1024, 0);
+        imp.apply_layer(layer_replace.as_slice())
+            .expect("whiteout must reclaim xattr count for replacement entry");
+        assert_eq!(imp.total_xattr_count, MAX_TOTAL_XATTR_COUNT);
+    }
+}
+
+/// Board #19201: non-regular tar entries (directory, root, symlink, hardlink, char/block device,
+/// FIFO) with non-zero size (`1` or `u64::MAX`, via header or PAX) must be refused at the decode
+/// boundary before draining payload bytes.
+#[test]
+fn hostile_nonzero_size_on_non_regular_tar_entries() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let meta = OpMeta::implicit();
+
+    let cases: Vec<(&str, &[u8], tar::EntryType, Option<&[u8]>, Option<(u32, u32)>)> = vec![
+        ("root", b".", tar::EntryType::Directory, None, None),
+        ("dir", b"d", tar::EntryType::Directory, None, None),
+        ("symlink", b"s", tar::EntryType::Symlink, Some(b"target"), None),
+        ("hardlink", b"h", tar::EntryType::Link, Some(b"base"), None),
+        ("char", b"c", tar::EntryType::Char, None, Some((1, 3))),
+        ("block", b"b", tar::EntryType::Block, None, Some((8, 0))),
+        ("fifo", b"p", tar::EntryType::Fifo, None, None),
+    ];
+
+    for (label, path, entry_type, link_name, device) in cases {
+        // Case A: header size = 1 with 512 bytes of payload (would silently succeed if unfixed).
+        {
+            let mut tar_bytes = Vec::new();
+            append_tar_member(
+                &mut tar_bytes,
+                b"base",
+                tar::EntryType::Regular,
+                &meta,
+                b"",
+                None,
+                None,
+            );
+            append_raw_sized_entry(
+                &mut tar_bytes,
+                path,
+                entry_type,
+                1,
+                None,
+                link_name,
+                device,
+                &[0u8; 1],
+            );
+            tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+            let mut imp =
+                DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+            let err = imp
+                .apply_layer(tar_bytes.as_slice())
+                .expect_err(&format!("{label} with header size=1 must be refused"));
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "{label} header size=1: {err:#}");
+        }
+
+        // Case B: PAX size = 1 with 512 bytes of payload.
+        {
+            let mut tar_bytes = Vec::new();
+            append_tar_member(
+                &mut tar_bytes,
+                b"base",
+                tar::EntryType::Regular,
+                &meta,
+                b"",
+                None,
+                None,
+            );
+            append_raw_sized_entry(
+                &mut tar_bytes,
+                path,
+                entry_type,
+                0,
+                Some(1),
+                link_name,
+                device,
+                &[0u8; 1],
+            );
+            tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+            let mut imp =
+                DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+            let err = imp
+                .apply_layer(tar_bytes.as_slice())
+                .expect_err(&format!("{label} with PAX size=1 must be refused"));
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "{label} PAX size=1: {err:#}");
+        }
+
+        // Case C: PAX size = u64::MAX must be refused immediately at decode boundary before
+        // reading/draining any payload bytes.
+        {
+            let mut tar_bytes = Vec::new();
+            append_tar_member(
+                &mut tar_bytes,
+                b"base",
+                tar::EntryType::Regular,
+                &meta,
+                b"",
+                None,
+                None,
+            );
+            append_raw_sized_entry(
+                &mut tar_bytes,
+                path,
+                entry_type,
+                0,
+                Some(u64::MAX),
+                link_name,
+                device,
+                &[],
+            );
+            // Append a tiny compressed tail; unfixed code would drain it and report truncation
+            // ("the layer ends in the entry") instead of rejecting the non-regular entry size.
+            tar_bytes.resize(tar_bytes.len() + 4096, 0);
+
+            let mut imp =
+                DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+            let err = imp
+                .apply_layer(tar_bytes.as_slice())
+                .expect_err(&format!("{label} with PAX size=u64::MAX must be refused"));
+            let msg = format!("{err:#}");
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "{label} PAX size=u64::MAX: {msg}");
+            assert!(
+                msg.contains("non-regular tar entry"),
+                "{label} PAX size=u64::MAX must fail at decode boundary, got: {msg}"
+            );
+        }
+    }
+}
+
+/// Board #19201: OCI whiteout entries (`.wh.*` and `.wh..wh..opq`) with non-zero size (`1`,
+/// `4096`, `u64::MAX`) must be refused with `EINVAL` before returning early into `skip_remaining`.
+#[test]
+fn hostile_nonzero_size_on_whiteouts() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let meta = OpMeta::implicit();
+
+    for (label, wh_path) in [
+        ("single whiteout", b".wh.victim".as_slice()),
+        ("opaque whiteout", b".wh..wh..opq".as_slice()),
+        ("nested single whiteout", b"dir/.wh.victim".as_slice()),
+        ("nested opaque whiteout", b"dir/.wh..wh..opq".as_slice()),
+    ] {
+        // 1. Valid whiteout with size = 0 succeeds.
+        {
+            let mut tar_bytes = Vec::new();
+            append_tar_member(
+                &mut tar_bytes,
+                wh_path,
+                tar::EntryType::Regular,
+                &meta,
+                b"",
+                None,
+                None,
+            );
+            tar_bytes.resize(tar_bytes.len() + 1024, 0);
+            let mut imp =
+                DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+            imp.apply_layer(tar_bytes.as_slice())
+                .unwrap_or_else(|e| panic!("{label} with size=0 must succeed: {e:#}"));
+        }
+
+        // 2. Whiteout with size = 1 and size = 4096 (with matching payload so unfixed code
+        //    would drain and return Ok) must fail with EINVAL.
+        for size in [1usize, 4096usize] {
+            let mut tar_bytes = Vec::new();
+            let payload = vec![0u8; size];
+            append_raw_sized_entry(
+                &mut tar_bytes,
+                wh_path,
+                tar::EntryType::Regular,
+                size as u64,
+                None,
+                None,
+                None,
+                &payload,
+            );
+            tar_bytes.resize(tar_bytes.len() + 1024, 0);
+
+            let mut imp =
+                DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+            let err = imp
+                .apply_layer(tar_bytes.as_slice())
+                .expect_err(&format!("{label} with size={size} must be refused"));
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "{label} size={size}: {err:#}");
+        }
+
+        // 3. Whiteout with PAX size = u64::MAX must be refused immediately without draining.
+        {
+            let mut tar_bytes = Vec::new();
+            append_raw_sized_entry(
+                &mut tar_bytes,
+                wh_path,
+                tar::EntryType::Regular,
+                0,
+                Some(u64::MAX),
+                None,
+                None,
+                &[],
+            );
+            tar_bytes.resize(tar_bytes.len() + 4096, 0);
+
+            let mut imp =
+                DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+            let err = imp
+                .apply_layer(tar_bytes.as_slice())
+                .expect_err(&format!("{label} with PAX size=u64::MAX must be refused"));
+            let msg = format!("{err:#}");
+            assert_eq!(err.errno(), Some(Errno::EINVAL), "{label} PAX size=u64::MAX: {msg}");
+            assert!(
+                msg.contains("whiteout entry has non-zero size"),
+                "{label} PAX size=u64::MAX must fail at whiteout boundary, got: {msg}"
+            );
+        }
+    }
+}
+
+/// Board #19201: a tiny gzip bomb decompressing past the decompressed byte budget
+/// (`max_spill_bytes * 2 + 64 MiB` = 192 MiB for `MIN_EXT4_BYTES`) using valid 0-byte files with
+/// ignored 1 MiB PAX headers (bypassing `logical_bytes` and `MAX_ENTRIES`) must be refused with
+/// `EINVAL` by `BoundedReader`.
+#[test]
+fn hostile_gzip_bomb_exceeding_decompressed_budget() {
+    let scratch = tempfile::tempdir().expect("tempdir");
+    let meta = OpMeta::implicit();
+
+    // Build one valid ~1 MiB tar chunk: a 1 MiB ignored PAX `comment` record followed by a
+    // 0-byte regular file `"a"` (overwriting `"a"` each time so `inodes.len()` stays 2 and
+    // `logical_bytes` stays 0).
+    let mut one_mib_member = Vec::new();
+    let mut pax = Vec::new();
+    // Keep total PAX payload <= MAX_EXTENSION (1 MiB): ~1_040_000 bytes of ignored `comment`.
+    let comment_val = vec![b'a'; 1_040_000];
+    pax_record("comment", &comment_val, &mut pax);
+    append_raw_pax_header(&mut one_mib_member, tar::EntryType::XHeader, &pax);
+    append_tar_member(&mut one_mib_member, b"a", tar::EntryType::Regular, &meta, b"", None, None);
+
+    // Gzip this 1 MiB member once (~1 KiB compressed) and concatenate 200 gzip members so the
+    // entire compressed bomb is ~220 KiB while decompressing to > 200 MiB (> 192 MiB budget).
+    let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+    enc.write_all(&one_mib_member).unwrap();
+    let gz_chunk = enc.finish().unwrap();
+
+    let mut enc_eof = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    enc_eof.write_all(&[0u8; 1024]).unwrap();
+    let gz_eof = enc_eof.finish().unwrap();
+
+    let mut gzip_bomb = Vec::with_capacity(gz_chunk.len() * 200 + gz_eof.len());
+    for _ in 0..200 {
+        gzip_bomb.extend_from_slice(&gz_chunk);
+    }
+    gzip_bomb.extend_from_slice(&gz_eof);
+    assert!(
+        gzip_bomb.len() < (512 << 10),
+        "test bomb should be tiny compressed, got {} bytes",
+        gzip_bomb.len()
+    );
+
+    let mut imp = DiskImporter::new_in(MIN_EXT4_BYTES, DiskFs::Ext4, Some(scratch.path())).unwrap();
+    let err = imp
+        .apply_layer(gzip_bomb.as_slice())
+        .expect_err("tiny gzip bomb exceeding decompressed budget must be refused");
+    let msg = format!("{err:#}");
+    assert_eq!(err.errno(), Some(Errno::EINVAL), "gzip bomb must return EINVAL: {msg}");
+    assert!(
+        msg.contains("decompressed layer exceeds limit"),
+        "expected BoundedReader limit refusal, got: {msg}"
+    );
+
+    // Also verify `BoundedReader` exact boundary behavior for limit = 0, 1, 512 at len = limit
+    // vs len = limit + 1.
+    use std::io::Read as _;
+    for limit in [0u64, 1, 512] {
+        let exact = vec![0xABu8; limit as usize];
+        let mut r = BoundedReader::new(exact.as_slice(), limit);
+        let mut out = Vec::new();
+        r.read_to_end(&mut out).expect("exact limit must reach EOF cleanly");
+        assert_eq!(out.len() as u64, limit);
+        assert_eq!(r.bytes_read(), limit);
+
+        let over = vec![0xABu8; limit as usize + 1];
+        let mut r_over = BoundedReader::new(over.as_slice(), limit);
+        let mut out_over = Vec::new();
+        let io_err =
+            r_over.read_to_end(&mut out_over).expect_err("limit + 1 must fail with InvalidData");
+        assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(r_over.bytes_read(), limit);
     }
 }
