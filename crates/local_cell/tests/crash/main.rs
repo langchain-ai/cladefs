@@ -19,7 +19,11 @@ mod host_runtime;
 mod kept;
 mod rounds;
 
-use kept::{CUT_ROUNDS, KEPT_ROUNDS, cut, kept, kept_crashing};
+use kept::{
+    CUT_ROUNDS, KEPT_ROUNDS, cut, kept, kept_crashing,
+    reused_segment_number_after_unsynced_unlink_survives_power_loss,
+    stale_acknowledged_framed_segment_does_not_shadow_newer_log,
+};
 use local_cell::MemDir;
 use rounds::{First, ROUNDS, recovering, recovering_after, same, twice, versioning};
 
@@ -139,4 +143,14 @@ async fn recovers_from_its_bucket_with_and_without_its_torn_disk() {
     for round in 0..KEPT_ROUNDS {
         kept_crashing(round, true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reused_segment_number_survives_power_loss() {
+    reused_segment_number_after_unsynced_unlink_survives_power_loss().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_acknowledged_framed_segment_does_not_shadow_log() {
+    stale_acknowledged_framed_segment_does_not_shadow_newer_log().await;
 }

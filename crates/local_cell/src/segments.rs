@@ -488,7 +488,20 @@ impl<F: File> Segments<F> {
         let salt = new_salt(lifetime, open);
         let (dek, key) = keys.try_encrypting()?;
         let (phase, encryption) = create_open(dir, open, (&dek, key))?;
-        dir.sync_dir(&cell_dir(OPEN_SEGMENTS, cell))?;
+        // Make all prior directory removals/renames in `segments/`, `open-segments/`, and `logs/`
+        // durable alongside the new open segment before this opening can write or commit (board
+        // 19208): `wal::recover` derives `next` from the filenames visible in those directories,
+        // so after earlier unsynced unlinks (`leave_async`, `remove_leaving`, `remove_raw`,
+        // `wal::recover`) empty them in memory, `next` can reuse a previous segment number.
+        // Without syncing `SEGMENTS` and `LOGS` here, a power loss can resurrect an older
+        // acknowledged `segments/<cell>/<n>` or `logs/<cell>/<n>` beside this opening's files for
+        // the same number, causing `wal::recover` to discard durable commits.
+        let mut syncs = Syncs::<F>::default();
+        for kind in [SEGMENTS, OPEN_SEGMENTS, LOGS] {
+            syncs.dir(cell_dir(kind, cell));
+        }
+        syncs.sync_dirs(dir)?;
+        dir.barrier()?;
         segments.insert(open, Segment::new_in(phase, ephemeral, salt, encryption));
         // cladefs: a kept one no extent is in, reaping lets go of (TASK-698.2).
         let empty = segments.iter().filter(|(_, segment)| segment.is_empty());

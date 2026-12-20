@@ -1053,10 +1053,13 @@ fn recover_mode<D: Dir>(
     let mut refusing = BTreeSet::new();
     let mut ending = BTreeSet::new();
     let mut past_start = start.is_none();
+    // cladefs: whether the start acknowledged a segment's commits, its whole.
+    let acknowledged =
+        |footer: &Footer| start.is_some_and(|start| footer_last(footer) <= epoch_of(start));
     for number in numbers {
         let segment = SegmentId { cell: cell.id, number };
         let again = broken && raw.contains(&number) && own.contains(&number);
-        let footer = match framed.contains(&number) && !again {
+        let mut footer = match framed.contains(&number) && !again {
             true => whole_footer(dir, segment, left(number), read_only_keys)?,
             false => None,
         };
@@ -1067,6 +1070,24 @@ fn recover_mode<D: Dir>(
                     refusing.insert(number);
                 }
                 records
+            }
+            // Defense-in-depth (board 19208): an acknowledged framed segment (`<= start`) can
+            // never belong to the same generation as a segment log holding commits past `start`.
+            // If a crash on an older binary resurrected an unsynced-unlinked acknowledged
+            // `segments/<n>` beside a reused segment `<n>`'s `open-segments/<n>` + `logs/<n>`,
+            // prefer the newer log over the stale framed file instead of discarding durable
+            // commits.
+            (Some(found_footer), true) if acknowledged(found_footer) && own.contains(&number) => {
+                let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
+                if after_start(&records) {
+                    footer = None;
+                    if refused {
+                        refusing.insert(number);
+                    }
+                    records
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         };
@@ -1088,9 +1109,6 @@ fn recover_mode<D: Dir>(
             None => (number, Found::Nothing),
         });
     }
-    // cladefs: whether the start acknowledged a segment's commits, its whole.
-    let acknowledged =
-        |footer: &Footer| start.is_some_and(|start| footer_last(footer) <= epoch_of(start));
     // cladefs: whether the commit the segment found at `at` goes on with past it, `commit`, ends:
     // the segments after it, one after another, each going on with it, to one ending it
     // (TASK-92.41). A flush appends a commit's records to its segments' logs in their order, the
