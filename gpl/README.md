@@ -36,7 +36,7 @@ git submodule update --init gpl/unkernel gpl/wabt
 
 ## Rebuilding from Source
 
-The file barrier test needs only `gpl/unkernel`. Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall.
+The file barrier test needs only `gpl/unkernel`. Run `bazel test //gpl:fd_disk_test` on Linux or macOS to check interrupted barriers, writeback failures and the host’s sync syscall. Run `bazel test //gpl:fiber_stack_depth_test` (needs `gpl/unkernel` and `gpl/wabt`) to check per-fiber `wasm_rt_call_stack_depth` isolation under `WASM_RT_STACK_DEPTH_COUNT`.
 
 From the repository root on Linux (canonical pinned, Bazel-cached targets — downloads and caches pinned Linux 7.3.8, LLVM 22.1.8, Zig 0.16.0, CMake 3.31.6, Ninja 1.12.1, and patched `wasm-ld` inside Bazel's cache; zero Node.js and zero V8):
 
