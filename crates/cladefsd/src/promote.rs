@@ -1444,7 +1444,7 @@ async fn promote_live_memory_inner(
                         Ok(embedded) => {
                             if let Err(err) = paused.resume(embedded).await {
                                 return Err(saying(
-                                    Errno::EIO,
+                                    err.errno().unwrap_or(Errno::EIO),
                                     format!("reattaching promoted memory cell {}: {err}", meta.cell),
                                 ));
                             }

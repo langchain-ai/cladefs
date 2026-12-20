@@ -159,27 +159,27 @@ pub(super) fn verify_disk_dax_incremental(
     lazy_ranges: &[Range<u64>],
     pending_discards: &[Range<u64>],
     abort: &AtomicBool,
-) -> Result<window::DaxVerifyReport, String> {
+) -> Result<window::DaxVerifyReport, Error> {
     let ps = page_size();
-    let pagemap = guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
+    let pagemap = guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
     let mut report = window::DaxVerifyReport { disk_size, ..Default::default() };
     let mut live_buf = Vec::new();
     let mut committed_buf = Vec::new();
     let mut cursor = 0u64;
     while cursor < disk_size {
         if abort.load(Ordering::Acquire) {
-            return Err("DAX verification aborted".to_owned());
+            return Err(Error::cancelled("DAX verification aborted"));
         }
         let (spans, next_cursor) =
             materialized_spans_step(lazy_ranges, cursor, disk_size, VERIFY_DAX_SCAN_BUDGET);
         cursor = next_cursor;
         for span in spans {
             if abort.load(Ordering::Acquire) {
-                return Err("DAX verification aborted".to_owned());
+                return Err(Error::cancelled("DAX verification aborted"));
             }
             let found = pagemap
                 .runs(base + span.start, base + span.end)
-                .map_err(|err| format!("scanning disk private pages: {err}"))?;
+                .map_err(|err| Error::io("scanning disk private pages", err))?;
             for r in found {
                 let start = (r.start - base).min(disk_size);
                 let end = (r.end - base).min(disk_size);
@@ -191,7 +191,7 @@ pub(super) fn verify_disk_dax_incremental(
                 let mut off = start;
                 while off < end {
                     if abort.load(Ordering::Acquire) {
-                        return Err("DAX verification aborted".to_owned());
+                        return Err(Error::cancelled("DAX verification aborted"));
                     }
                     let len = (end - off).min(RECLAIM_VERIFY_CHUNK) as usize;
                     if live_buf.len() < len {
@@ -200,17 +200,20 @@ pub(super) fn verify_disk_dax_incremental(
                     if committed_buf.len() < len {
                         committed_buf.resize(len, 0);
                     }
-                    guest
-                        .read(base + off, &mut live_buf[..len])
-                        .map_err(|err| format!("reading live DAX window at {off:#x}: {err}"))?;
-                    let read = blocks
-                        .read_no_fill(off, &mut committed_buf[..len])
-                        .map_err(|err| format!("reading committed disk at {off:#x}: {err:#}"))?;
+                    guest.read(base + off, &mut live_buf[..len]).map_err(|err| {
+                        Error::io(format!("reading live DAX window at {off:#x}"), err)
+                    })?;
+                    let read =
+                        blocks.read_no_fill(off, &mut committed_buf[..len]).map_err(|err| {
+                            Error::Storage(
+                                err.context(format!("reading committed disk at {off:#x}")),
+                            )
+                        })?;
                     if read != len {
-                        return Err(format!(
+                        return Err(Error::internal(format!(
                             "short committed disk read ({read} of {len} bytes) at {off:#x} \
                              (disk_size={disk_size:#x})"
-                        ));
+                        )));
                     }
                     zero_discarded_bytes(off, &mut committed_buf[..len], pending_discards);
                     diff_disk_chunk(off, &live_buf[..len], &committed_buf[..len], ps, &mut report);
@@ -231,7 +234,7 @@ impl Vm {
         _device: &str,
         _cell: &Arc<OpenCell>,
         _allow_mismatch: bool,
-    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, Error> {
         Ok(Err(Errno::ENOTSUP))
     }
 
@@ -241,7 +244,7 @@ impl Vm {
         device: &str,
         cell: &Arc<OpenCell>,
         allow_mismatch: bool,
-    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, Error> {
         // The scan takes over userfaultfd and can only resolve RAM from
         // the local image. It must not serve zeros for still-remote pages.
         if self.incoming.is_some() {
@@ -253,13 +256,13 @@ impl Vm {
         };
         // Settle active reclaim only when it targets this disk (matching `discard_disk`) so
         // replaying a parked verification never drains unrelated later deferred operations.
-        if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+        if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
             self.settle_active_reclaim()?;
         }
         // Complete commit-VQ fence: pause the fast path, then drain any in-flight `pending_slow`
         // request, the full avail ring, and pending Fast WAL durability completions in one step
         // so no racing fast-path or slow-path commit can remain outstanding during the scan.
-        let paused = self.commit_queues.iter().any(|q| q.region_index == index);
+        let paused = self.commit_vq.queues.iter().any(|q| q.region_index == index);
         if let Err(err) = self.pause_and_drain_commit_queue(index) {
             log::error!(
                 "cladefsd: DAX VERIFY ERROR draining commit queue on device {device}: {err}"
@@ -281,28 +284,33 @@ impl Vm {
     pub(super) fn pause_and_drain_commit_queue(
         &mut self,
         region_index: usize,
-    ) -> Result<(), String> {
-        let Some(q_idx) = self.commit_queues.iter().position(|q| q.region_index == region_index)
+    ) -> Result<(), Error> {
+        let Some(q_idx) = self.commit_vq.queues.iter().position(|q| q.region_index == region_index)
         else {
             return Ok(());
         };
         {
-            let mut fp =
-                self.commit_queues[q_idx].fast_path.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut fp = self.commit_vq.queues[q_idx]
+                .fast_path
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             fp.pause();
         }
         let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let reply_bell = self.commit_queues[q_idx].reply_bell.clone();
-        if self.commit_queues[q_idx].ctrl_tx.send(VqWorkerCtrl::Drain { reply: reply_tx }).is_err()
+        let reply_bell = self.commit_vq.queues[q_idx].reply_bell.clone();
+        if self.commit_vq.queues[q_idx]
+            .ctrl_tx
+            .send(VqWorkerCtrl::Drain { reply: reply_tx })
+            .is_err()
         {
-            return Err("commit virtqueue worker is no longer running".to_owned());
+            return Err(Error::internal("commit virtqueue worker is no longer running"));
         }
-        self.commit_queues[q_idx].ctrl_bell.ring();
+        self.commit_vq.queues[q_idx].ctrl_bell.ring();
         let deadline = Instant::now() + ANSWER;
         match self.wait_for_vq_reply(&reply_rx, &reply_bell, deadline, true) {
             Ok(Ok(())) => Ok(()),
             Ok(Err(err)) | Err(err) => {
-                self.vq_broken.store(true, Ordering::Release);
+                self.commit_vq.broken.store(true, Ordering::Release);
                 Err(err)
             }
         }
@@ -314,7 +322,7 @@ impl Vm {
         index: usize,
         device: &str,
         allow_mismatch: bool,
-    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, Error> {
         if !self.drain_inflight_faults()? {
             return Ok(Err(Errno::EIO));
         }
@@ -334,7 +342,7 @@ impl Vm {
         index: usize,
         device: &str,
         allow_mismatch: bool,
-    ) -> Result<Result<window::DaxVerifyReport, Errno>, String> {
+    ) -> Result<Result<window::DaxVerifyReport, Errno>, Error> {
         let (blocks, disk_size, lazy_ranges, pending_discards, cell_id) = {
             let Some(disk) = self.regions[index].disk() else {
                 return Ok(Err(Errno::EINVAL));
@@ -353,7 +361,7 @@ impl Vm {
         let base = self.regions[index].described.base_host_virt_addr;
         let ps = page_size();
         let abort = AtomicBool::new(false);
-        let worker_result: Result<window::DaxVerifyReport, String> =
+        let worker_result: Result<window::DaxVerifyReport, Error> =
             if matches!(self.filling, Filling::Faults(_)) {
                 let mut uffd = match std::mem::replace(&mut self.filling, Filling::Closed) {
                     Filling::Faults(uffd) => Some(uffd),
@@ -363,7 +371,7 @@ impl Vm {
                 };
                 let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
                 let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
-                let mut fatal: Option<String> = None;
+                let mut fatal: Option<Error> = None;
                 let scanned = std::thread::scope(|scope| {
                     let guest = &*self.guest;
                     let blocks_ref = &blocks;
@@ -415,7 +423,7 @@ impl Vm {
                             Ok(Next::Fault(fault)) => fault,
                             Ok(Next::Nothing | Next::Also) => continue,
                             Err(err) => {
-                                fatal.get_or_insert_with(|| format!("its faults: {err}"));
+                                fatal.get_or_insert_with(|| Error::io("its faults", err));
                                 abort_scan(&mut uffd, None);
                                 break;
                             }
@@ -429,14 +437,16 @@ impl Vm {
                             &mut disk_dirty,
                         ) {
                             fatal.get_or_insert_with(|| {
-                                format!("unresolvable fault at {address:#x} during verify: {err}")
+                                err.with_context(format!(
+                                    "unresolvable fault at {address:#x} during verify"
+                                ))
                             });
                             abort_scan(&mut uffd, Some(address));
                             break;
                         }
                     }
                     verifying.join().unwrap_or_else(|_| {
-                        Err("verify_disk_dax worker thread panicked".to_owned())
+                        Err(Error::internal("verify_disk_dax worker thread panicked"))
                     })
                 });
                 if let Some(active_uffd) = uffd {

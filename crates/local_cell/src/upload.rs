@@ -44,11 +44,6 @@
 //! writer's segment landed late where its next went, took the cell again, TASK-204: no segment
 //! lands where another's goes now, each at a key of its writer's epoch; doc-7, The head.)
 
-#[cfg(test)]
-mod encrypted;
-#[cfg(all(test, feature = "shuttle"))]
-mod shuttle_tests;
-
 use crate::takings::Kept;
 use crate::{Dir, DirHold, HeldParts, LocalCell, Opening, Recovering, relocations};
 use bucket_cell::cache::Cache;
@@ -62,7 +57,6 @@ use bucket_cell::object_bucket::RoutedBucket;
 use bucket_cell::wal::TakenCell;
 use bucket_cell::{Bucket as _, Recovered, Writer, head, lifecycle};
 use event_listener::Event;
-use formats::TypeFingerprint;
 use futures::StreamExt as _;
 use futures::future::{BoxFuture, FutureExt as _};
 use futures::stream::FuturesUnordered;
@@ -70,6 +64,58 @@ use std::collections::{BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::{Duration, SystemTime};
+
+/// A step of the uploader's, which the failpoint of its name fails (the `fail` crate's): the
+/// function it is in returns a [`Failure`] there, or whatever a test set the failpoint to do
+/// happens.
+macro_rules! failing {
+    // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
+    // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
+    ("upload::bucket_runtime") => {
+        fail::fail_point!("upload::bucket_runtime", |_| Err(Failure::msg(
+            "failpoint upload::bucket_runtime"
+        )))
+    };
+    ($name:literal) => {{
+        fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
+        #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+        if bucket_cell::buggify::fires_named($name, 0.10) {
+            return Err(Failure::msg(concat!("buggify failpoint ", $name)));
+        }
+    }};
+}
+
+#[cfg(test)]
+mod encrypted;
+mod open;
+mod runtime;
+#[cfg(all(test, feature = "shuttle"))]
+mod shuttle_tests;
+mod version;
+mod wal_attach;
+
+use open::{Cancel, EphemeralKeys};
+use version::AtVersion;
+
+#[cfg(any(test, feature = "testing"))]
+pub use open::encode_ephemeral_keys_for_test;
+pub use open::{
+    First, Forked, InspectedDurability, create_standalone_ephemeral, ephemeral_promote_keys,
+    inspect_cancellable, inspect_cancellable_on, inspect_for_read_on, open,
+    open_ephemeral_cancellable, open_ephemeral_ring, open_first_cancellable, open_with_head,
+    open_with_head_cancellable, promote_take_writer,
+};
+#[cfg(test)]
+pub(crate) use open::{golden_keys, keys_fingerprint, keys_said};
+pub(crate) use runtime::BucketRuntime;
+pub use runtime::{
+    MAX_DEFAULT_UPLOAD_BYTES, Runtime, UPLOAD_BYTES, block_on, block_on_host, bucket_runtime_on,
+    bucket_runtime_threads, bucket_runtime_threads_for, bucket_runtime_threads_on,
+    default_upload_memory_for, uploaders_on, wait_on_host,
+};
+#[cfg(not(madsim))]
+pub use runtime::{bucket_runtime, wait_on};
+pub use version::{VersionHold, VersionSource};
 
 /// How many of a cell's segments upload at once. Compressed segments average ~7.5 MiB on build
 /// workloads (~5x smaller than the 32 MiB raw `segment_size`), so 32 concurrent PUTs per cell
@@ -135,244 +181,6 @@ fn logged(mirrored: Result<Option<Mirrored>, bucket_cell::Error>, parent: CellId
         Ok(None) => {}
         Ok(Some(mirrored)) => log::info!("cladefs: {parent}'s version at {at:x}: {mirrored:?}"),
         Err(err) => log::warn!("cladefs: mirroring {parent}'s version at {at:x}: {err}"),
-    }
-}
-
-/// Minimum / baseline bytes of objects a host's uploads hold at once: its budget's
-/// ([`Runtime::uploads`]).
-pub const UPLOAD_BYTES: u64 = 512 << 20;
-
-/// Maximum automatic default upload memory budget on large hosts when `[bucket].upload_memory` is
-/// not explicitly configured (board 17253): 4 GiB lets a 128–768 GiB host keep tens of large
-/// segments uploading concurrently while staying <= 0.5–3% of host RAM under the single memory
-/// budget.
-pub const MAX_DEFAULT_UPLOAD_BYTES: u64 = 4 << 30;
-
-/// Computes the default host-wide upload memory budget from available host/daemon memory
-/// (board 17253): `host_memory / 32`, clamped to [`UPLOAD_BYTES`]..=[`MAX_DEFAULT_UPLOAD_BYTES`].
-/// Preserves the legacy 512 MiB default on hosts <= 16 GiB RAM (and small-RAM tests) while scaling
-/// up to 4 GiB on 128+ GiB hosts.
-pub fn default_upload_memory_for(host_memory: u64) -> u64 {
-    (host_memory / 32).clamp(UPLOAD_BYTES, MAX_DEFAULT_UPLOAD_BYTES)
-}
-
-/// A step of the uploader's, which the failpoint of its name fails (the `fail` crate's): the
-/// function it is in returns a [`Failure`] there, or whatever a test set the failpoint to do
-/// happens.
-macro_rules! failing {
-    // `upload::bucket_runtime` is unwrapped by `wait_on_host().expect("the bucket runtime")`:
-    // keep it under explicit `fail` control only so RewindVM BUGGIFY never panics daemon startup.
-    ("upload::bucket_runtime") => {
-        fail::fail_point!("upload::bucket_runtime", |_| Err(Failure::msg(
-            "failpoint upload::bucket_runtime"
-        )))
-    };
-    ($name:literal) => {{
-        fail::fail_point!($name, |_| Err(Failure::msg(concat!("failpoint ", $name))));
-        #[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
-        if bucket_cell::buggify::fires_named($name, 0.10) {
-            return Err(Failure::msg(concat!("buggify failpoint ", $name)));
-        }
-    }};
-}
-
-/// What a host gives its cells' uploaders: the runtime they run on, sized by the host, not by
-/// how many cells it serves, as each waits on object storage mostly, and does its disk work in
-/// `block_in_place`, which leaves the runtime's threads to the others (TASK-34); and the budget of
-/// the PUTs of objects they upload, each holding its object's bytes while it goes, bounded in
-/// bytes, [`UPLOAD_BYTES`], so that a host whose cells are far behind holds no more than these
-/// at once, whatever their number (TASK-79.19), and in number.
-///
-/// cladefs: and the keys it encrypts and reads under (TASK-411.3): its KMS, if it has one, and the
-/// keys its fetchers share, which each cell's are held in while it is open.
-#[derive(Clone)]
-pub struct Runtime {
-    pub handle: tokio::runtime::Handle,
-    pub uploads: Arc<Budget>,
-    pub keys: keys::Host,
-}
-
-/// How many cells' uploaders run on `host`, as it changes: what an extent daemon's drain
-/// waits to see none of (cladefs TASK-141.4).
-pub fn uploaders_on(host: &crate::Host) -> tokio::sync::watch::Receiver<usize> {
-    host.uploaders.subscribe()
-}
-
-/// Runs `future` to its end on the calling thread in the context of `host`'s bucket runtime
-/// ([`bucket_runtime_on`]).
-#[allow(clippy::disallowed_methods, reason = "an outermost entry's wait, as above")]
-pub fn block_on_host<F: std::future::Future>(
-    host: &crate::Host,
-    future: F,
-) -> Result<F::Output, Failure> {
-    crate::blocks!("upload::block_on");
-    let runtime = bucket_runtime_on(host)?;
-    // Never reached under madsim, whose one thread `blocks!` refuses to block.
-    #[cfg(madsim)]
-    return Ok(runtime.block_on(future));
-    #[cfg(not(madsim))]
-    match tokio::runtime::Handle::try_current().map(|current| current.runtime_flavor()) {
-        Ok(tokio::runtime::RuntimeFlavor::MultiThread) => {
-            Ok(tokio::task::block_in_place(|| runtime.block_on(future)))
-        }
-        _ => Ok(runtime.block_on(future)),
-    }
-}
-
-/// Runs `future` to its end on the process's default host's bucket runtime outside `madsim`
-/// ([`block_on_host`]).
-#[cfg(not(madsim))]
-pub fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, Failure> {
-    block_on_host(crate::Host::process(), future)
-}
-
-/// Under `madsim`, [`block_on`] panics immediately via `crate::blocks!` (tested by
-/// `local_cell/tests/madsim.rs`).
-#[cfg(madsim)]
-pub fn block_on<F: std::future::Future>(future: F) -> Result<F::Output, Failure> {
-    drop(future);
-    crate::blocks!("upload::block_on");
-    unreachable!()
-}
-
-/// cladefs: runs `future` to its end as [`block_on_host`] does, panicking if the runtime can't be
-/// made.
-pub fn wait_on_host<F: std::future::Future>(host: &crate::Host, future: F) -> F::Output {
-    block_on_host(host, future).expect("the bucket runtime")
-}
-
-/// cladefs: runs `future` to its end on the process's default host's bucket runtime outside
-/// `madsim` ([`wait_on_host`]).
-#[cfg(not(madsim))]
-pub fn wait_on<F: std::future::Future>(future: F) -> F::Output {
-    wait_on_host(crate::Host::process(), future)
-}
-
-/// Owns the bucket runtime so it can shut down outside an async worker.
-struct BuiltRuntime {
-    runtime: Option<tokio::runtime::Runtime>,
-}
-
-impl BuiltRuntime {
-    fn runtime(&self) -> &tokio::runtime::Runtime {
-        self.runtime.as_ref().expect("bucket runtime alive until drop")
-    }
-}
-
-#[cfg(not(madsim))]
-impl Drop for BuiltRuntime {
-    fn drop(&mut self) {
-        // Dropping a `Host` inside an async context (for example an embedded daemon dropped inside
-        // a Tokio runtime or `#[tokio::test]`, board 15907 / review 503 #3187) must not panic in
-        // `tokio::runtime::Runtime::drop`; outside a runtime, keep blocking shutdown.
-        if tokio::runtime::Handle::try_current().is_ok()
-            && let Some(runtime) = self.runtime.take()
-        {
-            runtime.shutdown_background();
-        }
-    }
-}
-
-/// Per-host bucket Tokio runtime holder, owned by [`crate::Host`].
-pub(crate) struct BucketRuntime(Retried<BuiltRuntime>);
-
-impl BucketRuntime {
-    pub(crate) const fn new() -> Self {
-        Self(Retried::new())
-    }
-}
-
-/// Computes the worker thread count for the `cladefs bucket` Tokio runtime from host CPU count and
-/// an optional `CLADEFSD_BUCKET_THREADS` override (board 15560).
-///
-/// Preserves the legacy `cpus.clamp(2, 8)` sizing on small hosts (<= 8 cores) so idle RSS and
-/// thread budgets stay unchanged, and scales sublinearly (`8 + (cpus - 8) / 2`, capped at 32) on
-/// larger multi-core hosts so parallel AEAD decryption, zstd decompression, and `block_in_place`
-/// `PartCache` I/O do not starve async bucket/peer networking.
-pub fn bucket_runtime_threads_for(cpus: usize, env_override: Option<&str>) -> usize {
-    if let Some(raw) = env_override {
-        match raw.trim().parse::<usize>() {
-            Ok(n) if n >= 1 => return n.clamp(1, 64),
-            _ => {
-                log::warn!(
-                    "cladefs: ignoring invalid CLADEFSD_BUCKET_THREADS={raw:?} (expected integer 1..=64)"
-                );
-            }
-        }
-    }
-    if cpus <= 8 { cpus.clamp(2, 8) } else { (8 + (cpus - 8) / 2).clamp(2, 32) }
-}
-
-/// Worker thread count chosen for the `cladefs bucket` Tokio runtime on `host` (board 15560).
-pub fn bucket_runtime_threads_on(host: &crate::Host) -> usize {
-    let configured = host.bucket_threads.load(std::sync::atomic::Ordering::Relaxed);
-    if configured > 0 {
-        return configured.clamp(1, 64);
-    }
-    bucket_runtime_threads()
-}
-
-/// Worker thread count chosen for the `cladefs bucket` Tokio runtime on this host (board 15560).
-pub fn bucket_runtime_threads() -> usize {
-    let cpus = std::thread::available_parallelism().map_or(2, std::num::NonZeroUsize::get);
-    bucket_runtime_threads_for(cpus, None)
-}
-
-/// cladefs: `host`'s bucket runtime (TASK-34, TASK-449's review, board 15560): every cell's
-/// uploader and fetches on `host`, so that one runtime serves every connection to `host`'s
-/// buckets. Made at its first need; a making that fails, a thread not spawned, is made anew at the
-/// next.
-fn built_bucket_runtime_on(host: &crate::Host) -> Result<&BuiltRuntime, Failure> {
-    host.bucket_runtime.0.get_or_make(|| {
-        failing!("upload::bucket_runtime");
-        let threads = bucket_runtime_threads_on(host);
-        let mut building = tokio::runtime::Builder::new_multi_thread();
-        building.worker_threads(threads).thread_name("cladefs bucket");
-        // TASK-685.1: madsim's runtime starts no threads of its own.
-        #[cfg(not(madsim))]
-        building
-            .max_blocking_threads(crate::host::FLUSH_TURNS.max(threads.saturating_mul(2)))
-            .on_thread_start(crate::shared::prepare_thread);
-        let runtime = building
-            .enable_all()
-            .build()
-            .map_err(|err| Failure::local(err, "the bucket runtime"))?;
-        Ok(BuiltRuntime { runtime: Some(runtime) })
-    })
-}
-
-pub fn bucket_runtime_on(host: &crate::Host) -> Result<&tokio::runtime::Runtime, Failure> {
-    Ok(built_bucket_runtime_on(host)?.runtime())
-}
-
-/// cladefs: the process's default host's bucket runtime outside `madsim` ([`bucket_runtime_on`]).
-#[cfg(not(madsim))]
-pub fn bucket_runtime() -> Result<&'static tokio::runtime::Runtime, Failure> {
-    bucket_runtime_on(crate::Host::process())
-}
-
-/// cladefs: a value made at its first need and kept once made, a making that fails keeping
-/// nothing: the next need makes it anew (TASK-449's review), one making at a time.
-struct Retried<T> {
-    made: std::sync::OnceLock<T>,
-    making: Mutex<()>,
-}
-
-impl<T> Retried<T> {
-    const fn new() -> Self {
-        Self { made: std::sync::OnceLock::new(), making: Mutex::new(()) }
-    }
-
-    fn get_or_make<E>(&self, make: impl FnOnce() -> Result<T, E>) -> Result<&T, E> {
-        if let Some(made) = self.made.get() {
-            return Ok(made);
-        }
-        let _making = self.making.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(made) = self.made.get() {
-            return Ok(made);
-        }
-        let made = make()?;
-        Ok(self.made.get_or_init(|| made))
     }
 }
 
@@ -594,760 +402,6 @@ impl Default for Options {
             require_wal: None,
         }
     }
-}
-
-/// Opens the cell `recovering` recovered, keeping its cell in `bucket` (see the module's
-/// docs): as `holder` of the cell's head, which must differ from every other taking's, with
-/// `cell_options`, its uploader uploading as `options` say, on `runtime`. Returns the cell and
-/// its uploader; or why it can't be opened: its log diverged, its cell deleted, a later
-/// placement's, or out of reach. cladefs: once its uploader, a task, opened it, holding no thread
-/// meanwhile (TASK-685.3); dropped before, the uploader stops, as the opener is gone.
-pub async fn open<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    (holder, options): (u64, Options),
-    runtime: &Runtime,
-) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
-    open_with_head(recovering, cell_options, bucket, (holder, options), runtime, None).await
-}
-
-/// Optional caller-cancellation signal threaded into pre-open network steps so an abandoned
-/// control call stops retrying unreachable object storage without leaking the uploader task or
-/// local directory claim (board 14867).
-struct Cancel(Option<BoxFuture<'static, ()>>);
-
-impl Cancel {
-    #[cfg(test)]
-    fn none() -> Self {
-        Self(None)
-    }
-
-    fn new(cancel: Option<BoxFuture<'static, ()>>) -> Self {
-        Self(cancel)
-    }
-
-    fn check(&mut self) -> Result<(), Failure> {
-        let Some(cancel) = self.0.as_mut() else {
-            return Ok(());
-        };
-        if cancel.as_mut().now_or_never().is_some() {
-            self.0 = None;
-            return Err(Failure::Cancelled);
-        }
-        Ok(())
-    }
-
-    fn take(&mut self) -> Option<BoxFuture<'static, ()>> {
-        self.0.take()
-    }
-
-    async fn run<T, E>(
-        &mut self,
-        future: impl std::future::Future<Output = Result<T, E>>,
-    ) -> Result<T, Failure>
-    where
-        E: Into<Failure>,
-    {
-        let Some(cancel) = self.0.as_mut() else {
-            return future.await.map_err(Into::into);
-        };
-        let future = std::pin::pin!(future);
-        match futures::future::select(future, cancel).await {
-            futures::future::Either::Left((result, _)) => result.map_err(Into::into),
-            futures::future::Either::Right(((), _)) => {
-                self.0 = None;
-                Err(Failure::Cancelled)
-            }
-        }
-    }
-}
-
-/// Like [`open`], reusing an already-fetched [`head::Read`] from the caller (e.g. a pre-open
-/// existence check) so taking a cell costs one head GET instead of two (board 6017).
-pub async fn open_with_head<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    (holder, options): (u64, Options),
-    runtime: &Runtime,
-    initial_head: Option<head::Read>,
-) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
-    open_with_head_cancellable(
-        recovering,
-        cell_options,
-        bucket,
-        (holder, options),
-        runtime,
-        initial_head,
-        None,
-    )
-    .await
-}
-
-/// Like [`open_with_head`], stopping pre-open object-storage waits with [`Failure::Cancelled`] if
-/// `cancel` resolves before the cell opens, and awaiting full uploader teardown (releasing the
-/// directory claim and uploader count) before returning (board 14867).
-pub async fn open_with_head_cancellable<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    (holder, options): (u64, Options),
-    runtime: &Runtime,
-    initial_head: Option<head::Read>,
-    cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
-    let first = First::Read(initial_head);
-    open_first_cancellable(
-        recovering,
-        cell_options,
-        bucket,
-        (holder, options),
-        runtime,
-        first,
-        cancel,
-    )
-    .await
-}
-
-/// cladefs: how an opening finds its cell's head first.
-pub enum First {
-    /// Read in the bucket, unless a read made before is given (board 6017).
-    Read(Option<head::Read>),
-    /// A newly allocated root cell whose head is created already claimed synchronously before
-    /// opening (`lifecycle::create_taken`).
-    Root { owner: u64 },
-}
-
-/// Proof that a bucket keeper (`<C>refs/<at>/...`) holds a version's origin alive while this
-/// handle stays live.
-///
-/// Every [`VersionSource`] and at-version [`Uploader`] requires one rather than an `Option`, so
-/// unheld version opens cannot be constructed silently.
-#[derive(Clone)]
-pub struct VersionHold {
-    guard: VersionHoldGuard,
-}
-
-#[derive(Clone)]
-enum VersionHoldGuard {
-    /// External keeper (used by tests measuring recovery without a `ReaderPin`).
-    External(
-        #[allow(dead_code, reason = "held for its Drop to release the external keeper")]
-        Arc<dyn Send + Sync>,
-    ),
-    /// Expiring per-open [`bucket_cell::reader_pin::PinKeeper`] refreshed in the background.
-    Pin(Arc<bucket_cell::reader_pin::PinKeeper>),
-}
-
-impl VersionHold {
-    /// Wraps an already-published, post-checked external keeper.
-    pub fn external(keeper: Arc<dyn Send + Sync>) -> Self {
-        Self { guard: VersionHoldGuard::External(keeper) }
-    }
-
-    /// Wraps an already-acquired, post-checked expiring reader pin keeper.
-    pub fn pin(keeper: Arc<bucket_cell::reader_pin::PinKeeper>) -> Self {
-        Self { guard: VersionHoldGuard::Pin(keeper) }
-    }
-
-    /// Shared liveness state of this hold's expiring [`bucket_cell::reader_pin::PinKeeper`], if
-    /// backed by a `ReaderPin`.
-    pub fn pin_status(&self) -> Option<&Arc<bucket_cell::reader_pin::PinStatus>> {
-        match &self.guard {
-            VersionHoldGuard::External(_) => None,
-            VersionHoldGuard::Pin(keeper) => Some(keeper.status()),
-        }
-    }
-
-    /// Whether this hold is an expiring reader pin whose lease has expired or been reaped.
-    pub fn is_lost(&self) -> bool {
-        match &self.guard {
-            VersionHoldGuard::External(_) => false,
-            VersionHoldGuard::Pin(keeper) => !keeper.status().is_live(),
-        }
-    }
-
-    /// Bucket key of the held reader pin, if this hold is backed by a `ReaderPin`.
-    pub fn pin_key(&self) -> Option<&str> {
-        match &self.guard {
-            VersionHoldGuard::External(_) => None,
-            VersionHoldGuard::Pin(keeper) => Some(keeper.key()),
-        }
-    }
-
-    /// Releases this hold cleanly, awaiting bucket pin deletion if this was the last handle to an
-    /// expiring [`bucket_cell::reader_pin::PinKeeper`].
-    pub async fn release(self) {
-        if let VersionHoldGuard::Pin(keeper) = self.guard {
-            bucket_cell::reader_pin::PinKeeper::release_arc(keeper).await;
-        }
-    }
-}
-
-/// Like [`open_with_head_cancellable`], the cell's head found as `first` says (board 16305).
-pub async fn open_first_cancellable<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    (holder, options): (u64, Options),
-    runtime: &Runtime,
-    first: First,
-    cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<(Arc<LocalCell<D>>, Uploader<D>), Failure> {
-    let sleep: Clock = Arc::new(|interval| tokio::time::sleep(interval).boxed());
-    let handle = runtime.handle.clone();
-    let spawn: Spawn = Arc::new(move |task| drop(handle.spawn(task)));
-    let uploads = runtime.uploads.clone();
-    let host = recovering.host().cloned().or_else(|| {
-        #[cfg(not(madsim))]
-        {
-            Some(Arc::clone(crate::Host::process()))
-        }
-        #[cfg(madsim)]
-        {
-            None
-        }
-    });
-    let shared =
-        Shared::new_on(host.clone(), options, uploads, (sleep, spawn), runtime.keys.clone());
-    let (started, start) = futures::channel::oneshot::channel();
-    let stopped = Arc::new(Stopped::default());
-    let stop = stopped.clone();
-    let (uploader, uploads) = (shared.clone(), bucket.clone());
-    let cell = recovering.cell();
-    let running = Arc::new(RunningUploader::new(host, stop));
-    assert!(shared.stop_token.set(Arc::downgrade(&running)).is_ok(), "an uploader starts once");
-    let task = async move {
-        let ran = std::panic::AssertUnwindSafe(async {
-            let cancel = Cancel::new(cancel);
-            // Its conditional writes checked before any is relied on (doc-7, The head). Passed
-            // into `start` so taking an existing cell overlaps probing with its read-only head and
-            // checkpoint recovery while still completing before any conditional write.
-            let probe_bucket = uploads.clone();
-            let probe: BoxFuture<'static, Result<(), Failure>> =
-                Box::pin(async move { probe_bucket.probed(holder).await.map_err(Failure::msg) });
-            // Boxed (board 16379): the uploader's run is the largest future of a cell's opening;
-            // held inline, this task, made on the opener's stack before it is spawned, overflowed
-            // the 2 MiB stacks of cladefsd's runtime threads.
-            let running = uploader.run_cancellable(
-                recovering,
-                cell_options,
-                uploads,
-                holder,
-                started,
-                first,
-                cancel,
-                Some(probe),
-            );
-            Box::pin(running).await
-        })
-        .catch_unwind()
-        .await;
-        // cladefs: panicked, it fails, and stops, as it does failing (board 8507): before, what
-        // waited for its uploads waited for ever, and its stop, and it counted among the running.
-        if let Err(panic) = ran {
-            uploader.panicked("its uploader", &*panic);
-            uploader.wind_up().await;
-        }
-        // The cell let go of before the uploader says it stopped: so that dropping this returns
-        // with nothing of the uploader's holding the cell open, which the process may open again
-        // at once (`Dir::claim` refusing a second opening), as cladefsd does a cell an image it
-        // imported made (TASK-165.6).
-        drop(uploader);
-    };
-    // A task, not a thread of its own (TASK-34).
-    // Board 16434: guard `shared` from before spawning the uploader task until `Uploader` takes
-    // ownership so cancelling `open_cancellable` after `started.send(Ok(...))` succeeds (or an
-    // early error from `opened.hold_dir()`) stops the spawned task instead of stranding it and
-    // leaking the cell directory claim.
-    struct StopOnDrop<D: Dir> {
-        shared: Option<Arc<Shared<D, RoutedBucket>>>,
-    }
-    impl<D: Dir> Drop for StopOnDrop<D> {
-        fn drop(&mut self) {
-            if let Some(shared) = self.shared.take() {
-                shared.stop();
-            }
-        }
-    }
-    let mut stop_guard = StopOnDrop { shared: Some(shared.clone()) };
-    runtime.handle.spawn(Guarded {
-        future: Some(task.boxed()),
-        shared: Arc::downgrade(&shared),
-        completed: false,
-        _running: running,
-    });
-    let opened = match start.await {
-        Ok(Ok(open_cell)) => open_cell,
-        Ok(Err(err)) => {
-            stop_guard.shared.take();
-            stopped.stopped().await;
-            return Err(err);
-        }
-        // Its sender dropped without sending (uploader task panicked or aborted): await full
-        // teardown so the directory claim and uploader count are released before returning.
-        Err(_) => {
-            stop_guard.shared.take();
-            stopped.stopped().await;
-            return Err(Failure::msg("the uploader stopped"));
-        }
-    };
-    let dir = match opened.hold_dir() {
-        Ok(dir) => dir,
-        Err(err) => {
-            if let Some(shared) = stop_guard.shared.take() {
-                shared.stop();
-            }
-            drop(opened);
-            stopped.stopped().await;
-            return Err(err.into());
-        }
-    };
-    mirror_for(&bucket, cell, &runtime.handle);
-    let incarnation = node_local::Incarnation::now();
-    let shared = stop_guard.shared.take().expect("stop_guard still holds shared");
-    let uploader = Uploader { shared, bucket, stopped: Some(stopped), incarnation, _dir: dir };
-    Ok((opened, uploader))
-}
-
-/// cladefs: an ephemeral cell's keys, as its local checkpoint keeps them (doc-25, TASK-698.3): its
-/// owner, and what its fork gave it, wrapped, as a fork's head holds them: its cell's KEK under its
-/// tenant's, its first DEK and the keys it inherits under its cell's KEK. cladefs: they say the
-/// cell directory's version, of their own (doc-28, hotbed review 87).
-#[derive(Debug, serde::Serialize, serde::Deserialize, TypeFingerprint)]
-struct EphemeralKeys {
-    owner: u64,
-    kek: Option<keys::Kek>,
-    deks: Vec<keys::Dek>,
-    inherited: Vec<keys::InheritedDek>,
-}
-
-/// cladefs: the corpus's ephemeral keys (doc-28): a KEK, a DEK and a DEK inherited, wrapped bytes
-/// of no key's.
-#[cfg(test)]
-pub(crate) fn golden_keys() -> Vec<u8> {
-    let wrapped = |byte: u8| extent_keys::Wrapped(vec![byte; 40]);
-    let dek = keys::Dek { generation: 1, kek: 1, wrapped: wrapped(0xd1) };
-    let keys = EphemeralKeys {
-        owner: 0xfedc_ba98,
-        kek: Some(keys::Kek { generation: 1, wrapped: wrapped(0xc1) }),
-        deks: vec![dek.clone()],
-        inherited: vec![keys::InheritedDek { cell: CellId { tenant: 0x2f, id: 3 }, dek }],
-    };
-    crate::layout::versioned(&keys)
-}
-
-/// cladefs: an ephemeral cell's keys, `bytes`, as this build reads them, as their `{:#?}`.
-#[cfg(test)]
-pub(crate) fn keys_said(bytes: &[u8]) -> Result<String, anyhow::Error> {
-    crate::layout::read_versioned::<EphemeralKeys>(bytes).map(|keys| format!("{keys:#?}"))
-}
-
-/// cladefs: the layout of an ephemeral cell's keys' types.
-#[cfg(test)]
-pub(crate) fn keys_fingerprint() -> String {
-    <EphemeralKeys as TypeFingerprint>::fingerprint()
-}
-
-/// cladefs: creates the initial bucket head (`ephemeral_owner: Some(incarnation)`), local
-/// checkpoint, encryption ring, and ring hold for a new standalone (parentless) ephemeral cell of
-/// `capacity` bytes (storage v11 / bucket layout 43).
-pub async fn create_standalone_ephemeral(
-    bucket: &RoutedBucket,
-    runtime: &Runtime,
-    cell: CellId,
-    capacity: u64,
-    owner: u64,
-    kind: bucket_cell::cell::Kind,
-    incarnation: u64,
-) -> Result<(crate::LocalCheckpoint, Arc<Ring>, RingHold), Failure> {
-    let (kek_secret, kek) = keys::new_cell_kek(&runtime.keys.kms, cell).await?;
-    let dek =
-        keys::wrap_dek((&kek_secret, kek.generation), cell, 1, &extent_frame::Secret::random());
-    let given = bucket_cell::head::Given {
-        kek: Some(kek.clone()),
-        deks: Some((vec![dek.clone()], Vec::new())),
-    };
-    lifecycle::create_ephemeral(bucket, cell, owner, kind, incarnation, Some(given)).await?;
-    let ephemeral_keys = EphemeralKeys {
-        owner,
-        kek: Some(kek.clone()),
-        deks: vec![dek.clone()],
-        inherited: Vec::new(),
-    };
-    let mut head = Head::of(bucket_cell::record::Made::Root, owner);
-    head.epoch = 1;
-    head.holder = bucket_cell::Bucket::random_u64(bucket);
-    head.keks.push(kek);
-    head.deks.push(dek);
-    let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
-    let ring = keys::ring(bucket, &cell_keys, cell, &head, true).await?;
-    let holding = runtime.keys.ring.hold(ring.clone());
-    let dir_format = crate::layout::format_for_storage(bucket.ratchet().storage());
-    let checkpoint = crate::LocalCheckpoint::root(
-        capacity,
-        crate::layout::versioned_as(&ephemeral_keys, dir_format),
-    );
-    Ok((checkpoint, ring, holding))
-}
-
-/// Read-only durability metadata observed on a closed bucket-backed cell without starting a live
-/// uploader or taking the bucket head (board 16190, review 719 #4430).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct InspectedDurability {
-    /// Whether this state has a published head, as opposed to a local creation plan.
-    pub published: bool,
-    /// Last commit epoch acknowledged in the cold bucket (0 if none).
-    pub uploaded: u64,
-    /// Pending local WAL bytes not yet acknowledged in the cold bucket.
-    pub pending_bytes: u64,
-    /// Fsync durability level recorded in the cell's bucket head (`Fsync::Ordered` or `Fsync::Wal`).
-    pub fsync: bucket_cell::layout::Fsync,
-    /// POSIX WAL UUIDv7 currently recorded in `<C>head.wal`, if any (board 16717).
-    pub wal: Option<[u8; 16]>,
-}
-
-impl InspectedDurability {
-    /// Does the published bucket state include everything committed locally?
-    pub fn current_in_bucket(&self, committed: u64) -> bool {
-        self.published
-            && self.pending_bytes == 0
-            && self.wal.is_none()
-            && self.uploaded >= committed
-    }
-}
-
-/// Inspects a closed bucket-backed cell directory strictly read-only without taking its bucket
-/// head, mutating local disk, or fencing an active writer (board 16190, review 719 #4428–#4431,
-/// review 724 #4453–#4460).
-pub async fn inspect_cancellable<D: Dir>(
-    claimed: crate::ClaimedReadOnly<D>,
-    bucket: Arc<RoutedBucket>,
-    options: Options,
-    runtime: &Runtime,
-    cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<crate::InspectedMetadata, Failure> {
-    inspect_cancellable_on(claimed, None, bucket, options, runtime, cancel).await
-}
-
-/// Like [`inspect_cancellable`].
-pub async fn inspect_cancellable_on<D: Dir>(
-    claimed: crate::ClaimedReadOnly<D>,
-    host: Option<&crate::Host>,
-    bucket: Arc<RoutedBucket>,
-    options: Options,
-    runtime: &Runtime,
-    cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<crate::InspectedMetadata, Failure> {
-    inspect_for_read_on(claimed, host, bucket, options, runtime, cancel)
-        .await?
-        .ok_or_else(|| bucket_cell::Error::Stale.into())
-}
-
-/// As [`inspect_cancellable_on`], distinguishing a take still mid-way after the retries
-/// (None) from a stale placement or diverged log. Only the former needs recovery.
-pub async fn inspect_for_read_on<D: Dir>(
-    claimed: crate::ClaimedReadOnly<D>,
-    _host: Option<&crate::Host>,
-    bucket: Arc<RoutedBucket>,
-    options: Options,
-    runtime: &Runtime,
-    cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<Option<crate::InspectedMetadata>, Failure> {
-    const MAX_INSPECT_RETRIES: usize = 8;
-    let mut cancel = Cancel::new(cancel);
-    let cell = claimed.cell();
-    let placement = claimed.token().unwrap_or(options.token);
-    let kms = &runtime.keys.kms;
-
-    if let Some(id) = claimed.version() {
-        let found = match cancel.run(bucket_cell::states::trusted_waiting(&*bucket, cell)).await? {
-            Some(found) if found.deleted() => return Err(Failure::VersionDropped),
-            Some(found) if found.forking().is_some() => {
-                return Err(bucket_cell::Error::NoCell.into());
-            }
-            Some(found) if found.shredded => return Err(bucket_cell::keys::shredded(cell).into()),
-            Some(found) => found,
-            None => return Err(Failure::VersionDropped),
-        };
-        let Some(version) = found.version(id).copied() else {
-            return Err(Failure::VersionDropped);
-        };
-        let cell_keys = CellKeys::of(cell, &found, kms.clone());
-        let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, false)).await?;
-        let recovered = cancel
-            .run(bucket_cell::recovery::recover_version_with_head(
-                &*bucket,
-                cell,
-                Some(&found),
-                version.at,
-                &ring,
-            ))
-            .await;
-        let (Recovered { state, .. }, _) = match recovered {
-            Ok(ok) => ok,
-            Err(
-                err @ Failure::Bucket(bucket_cell::Error::Lost(_) | bucket_cell::Error::NoCell),
-            ) => {
-                // Read-only inspection writes no keeper: if the version was dropped and cleaned
-                // up between reading the head and recovering its state, recheck the trusted head
-                // and report `VersionDropped` rather than a spurious lost-recovery error (review
-                // 1478 #6353).
-                match cancel.run(bucket_cell::states::trusted_waiting(&*bucket, cell)).await? {
-                    Some(after) if after.shredded => {
-                        return Err(bucket_cell::keys::shredded(cell).into());
-                    }
-                    Some(after)
-                        if !after.deleted()
-                            && after.version(id).is_some_and(|named| {
-                                named.at == version.at && named.epoch == version.epoch
-                            }) =>
-                    {
-                        return Err(err);
-                    }
-                    _ => return Err(Failure::VersionDropped),
-                }
-            }
-            Err(err) => return Err(err),
-        };
-        cancel.check()?;
-        return Ok(Some(host_fs::blocking_async(|| claimed.inspect_remote(state, None)).await?));
-    }
-
-    for attempt in 0..MAX_INSPECT_RETRIES {
-        let read = cancel.run(head::read(&*bucket, cell)).await?;
-        let Some(found) = read.head()? else {
-            return Err(bucket_cell::Error::NoCell.into());
-        };
-        if !found.deleted() && found.forking().is_some() {
-            return Err(bucket_cell::Error::NoCell.into());
-        }
-        head::check_takeable_for(
-            cell,
-            &found,
-            placement,
-            claimed.kind(),
-            false,
-            options.volume.as_ref().map(|v| v.id()),
-            true,
-        )?;
-        // Reject untrusted mid-take heads (`record.epoch > record.opened`): while a take has not
-        // yet published its first state, `head::read` can join the new record to a late uncounted
-        // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker
-        // froze at N; board 16784, review 928 #5380). Wait briefly for the first state to land and
-        // retry. A cold placement can leave the head here until a writer recovers it.
-        if found.mid_take() {
-            if attempt + 1 < MAX_INSPECT_RETRIES {
-                cancel
-                    .run(async {
-                        bucket.pause(attempt as u32 + 1).await;
-                        Ok::<(), Failure>(())
-                    })
-                    .await?;
-            } else {
-                return Ok(None);
-            }
-            continue;
-        }
-        let has_deks = !found.deks.is_empty();
-        let cell_keys = CellKeys::fresh(cell, &found, kms.clone());
-        let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &found, has_deks)).await?;
-        let recovered = cancel
-            .run(bucket_cell::recovery::recover_under_from(
-                &*bucket,
-                cell,
-                found.origin(),
-                Some(found.clone()),
-                &ring,
-            ))
-            .await?;
-        // Confirm the head record's object version is unchanged after BOTH the state listing in
-        // `head::read` and the segment walk in `recover_under_from` (doc-33 trusted read; board
-        // 16784, review 928 #5381). If a take claimed the cell in between, retry.
-        let still_same = match read.version() {
-            Some(version) => {
-                cancel.run(bucket_cell::states::unchanged(&*bucket, cell, version)).await?
-            }
-            None => false,
-        };
-        if !still_same {
-            continue;
-        }
-        // If `recover_under_from` restarted from a newer cold head, restart from that head so the
-        // cold state shares a consistent head (review 724 #4456). Of a record of 39, the head it
-        // recovered is the one read walked past its newest state's end, the same head still while
-        // its taking and newest state are (`head::unchanged`): never equal to the read whenever
-        // segments past that end are uploaded, which every stat of the closed cell then refused,
-        // `ESTALE` (board 16428).
-        if !head::unchanged(Some(&found), recovered.head.as_ref()) {
-            continue;
-        }
-        let cold_uploaded = recovered.state.last_commit.map_or(0, extent_frame::segment::epoch_of);
-        let chain = Chain::new(cell, found.epoch, recovered.end(), 0);
-        let head_state = recovered.head.clone().unwrap_or_default();
-        let taken_cell = TakenCell::of(head_state, &recovered.state, chain);
-        cancel.check()?;
-        let ring = if has_deks { ring } else { ring.for_version(cell) };
-        return host_fs::blocking_async(|| {
-            claimed
-                .inspect_local(recovered.state, &taken_cell, &ring, cold_uploaded, true)
-                .map(Some)
-        })
-        .await;
-    }
-    Err(bucket_cell::Error::Stale.into())
-}
-
-/// cladefs: opens the ephemeral cell `recovering` recovered (doc-25, TASK-698.3), with
-/// `cell_options`: its keys, as its local checkpoint keeps them, unwrapped through the host's KMS
-/// as its fork's head would give them; for a forked ephemeral cell, its parent's state at its
-/// version recovered from `bucket`, its parent's, under them; for a standalone (parentless)
-/// ephemeral cell, zero bucket I/O and an empty lower layer. No uploader: nothing of it goes to a
-/// bucket. Its parent's extents are read through `cache`, the host's, if it has one. Its keys are
-/// held among the host's while what it returns with the cell is, so that the host's fetchers read
-/// what it inherits, and forgetting its tenant or cell drops them (TASK-698.7).
-/// Stops pre-open KMS/bucket waits with [`Failure::Cancelled`] if
-/// `cancel` resolves before opening the local cell (board 14867).
-pub async fn open_ephemeral_cancellable<D: Dir>(
-    recovering: Recovering<D>,
-    cell_options: crate::Options,
-    bucket: Arc<RoutedBucket>,
-    runtime: &Runtime,
-    (cache, held): (Option<Arc<Cache>>, Option<Arc<HeldParts>>),
-    cancel: Option<BoxFuture<'static, ()>>,
-) -> Result<(Arc<LocalCell<D>>, RingHold, Option<Forked>), Failure> {
-    let mut cancel = Cancel::new(cancel);
-    let checkpoint = host_fs::blocking_async(|| recovering.local_checkpoint()).await?;
-    let (parent, cell) = (checkpoint.parent(), recovering.cell());
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
-            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
-    let origin =
-        parent.map(|parent| Origin { parent: parent.cell, at: parent.at, epoch: parent.epoch });
-    let made = match origin {
-        Some(origin) => bucket_cell::record::Made::Clone(origin),
-        None => bucket_cell::record::Made::Root,
-    };
-    let mut head = Head::of(made, owner);
-    // cladefs: use a fresh non-zero taking `(epoch, holder)` on every ephemeral reopen so
-    // `CachingKms::kek` unwraps afresh instead of reusing a cached `(0, 0)` unwrap from an
-    // earlier open (board 5410).
-    head.epoch = 1;
-    head.holder = bucket_cell::Bucket::random_u64(&*bucket);
-    head.keks.extend(kek);
-    (head.deks, head.inherited) = (deks, inherited);
-    // cladefs: every ephemeral open gets a fresh taking so reopening after a tenant KEK is
-    // destroyed unwraps through the KMS instead of reusing a cached `(0, 0)` taking (board 5410,
-    // board 2704).
-    let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
-    let ring = cancel.run(keys::ring(&*bucket, &cell_keys, cell, &head, true)).await?;
-    let (parent_state, forked) = match origin {
-        Some(origin) => {
-            let recovering_parent =
-                bucket_cell::recovery::recover_ephemeral_origin(&*bucket, cell, origin, &ring);
-            let state = cancel.run(recovering_parent).await?;
-            (Some(state), Some(Forked { origin, ring: ring.clone() }))
-        }
-        None => (None, None),
-    };
-    cancel.check()?;
-    let storage = bucket_cell::Bucket::storage_for(&*bucket, cell).await?;
-    let mut recovering = recovering;
-    recovering.with_bucket_storage(storage);
-    let holding = runtime.keys.ring.hold(ring.clone());
-    let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
-    let open_cell =
-        host_fs::blocking_async(|| recovering.open_ephemeral(cell_options, opening)).await?;
-    Ok((Arc::new(open_cell), holding, forked))
-}
-
-/// cladefs: decodes the wrapped encryption keys (`owner`, `kek`, `deks`, `inherited`) stored in an
-/// ephemeral cell's [`crate::LocalCheckpoint`] for promotion into its home bucket (board 14975).
-pub fn ephemeral_promote_keys(
-    checkpoint: &crate::LocalCheckpoint,
-) -> Result<lifecycle::PromoteKeys, Failure> {
-    let EphemeralKeys { owner, kek, deks, inherited } =
-        crate::layout::read_versioned(checkpoint.keys())
-            .map_err(|err| Failure::msg(format!("an ephemeral cell's keys: {err:#}")))?;
-    Ok(lifecycle::PromoteKeys { owner, kek, deks, inherited })
-}
-
-/// Encodes `keys` in the versioned `EphemeralKeys` format stored in [`crate::LocalCheckpoint::keys`]
-/// for unit tests constructing authenticated ephemeral checkpoints.
-#[cfg(any(test, feature = "testing"))]
-pub fn encode_ephemeral_keys_for_test(keys: &lifecycle::PromoteKeys) -> Vec<u8> {
-    let ephemeral_keys = EphemeralKeys {
-        owner: keys.owner,
-        kek: keys.kek.clone(),
-        deks: keys.deks.clone(),
-        inherited: keys.inherited.clone(),
-    };
-    crate::layout::versioned_as(&ephemeral_keys, crate::layout::FORMAT.current)
-}
-
-/// cladefs: unwraps an ephemeral cell's [`lifecycle::PromoteKeys`] through `runtime.keys.kms` into
-/// a [`Ring`] (using a fresh non-zero taking so a shredded tenant fails immediately), without
-/// reading the parent version's state from the bucket (board 14975).
-pub async fn open_ephemeral_ring(
-    bucket: &RoutedBucket,
-    runtime: &Runtime,
-    cell: CellId,
-    origin: Option<Origin>,
-    promote_keys: &lifecycle::PromoteKeys,
-) -> Result<Arc<Ring>, Failure> {
-    let made = match origin {
-        Some(origin) => bucket_cell::record::Made::Clone(origin),
-        None => bucket_cell::record::Made::Root,
-    };
-    let mut head = Head::of(made, promote_keys.owner);
-    head.epoch = 1;
-    head.holder = bucket_cell::Bucket::random_u64(bucket);
-    head.keks.extend(promote_keys.kek.clone());
-    head.deks = promote_keys.deks.clone();
-    head.inherited = promote_keys.inherited.clone();
-    let cell_keys = CellKeys::fresh(cell, &head, runtime.keys.kms.clone());
-    Ok(keys::ring(bucket, &cell_keys, cell, &head, true).await?)
-}
-
-/// cladefs: takes a freshly-prepared promoted cell's `Head` in `bucket` at `token` (creating a
-/// [`Writer`] bounded by `runtime.uploads` and holding its ring in `runtime.keys.ring`) so live
-/// extents can be uploaded and acknowledged atomically (board 14975).
-pub async fn promote_take_writer(
-    bucket: Arc<RoutedBucket>,
-    runtime: &Runtime,
-    cell: CellId,
-    kind: bucket_cell::cell::Kind,
-) -> Result<(Writer<RoutedBucket>, RingHold), Failure> {
-    let holder = bucket_cell::Bucket::random_u64(&*bucket);
-    let read = head::read(&*bucket, cell).await?;
-    // cladefs: pre-cutover heads are fenced by `Head::promoting: Some(incarnation)` (board 15005,
-    // review 236 finding 1220) rather than overloading `token == u64::MAX`, so promotion
-    // writers take at `token: 0` until `acknowledge_with_checkpoint` atomically clears `promoting`
-    // and publishes the caller's final placement token.
-    let taking = head::Taking {
-        holder,
-        token: 0,
-        kind: Some(kind),
-        for_promotion: true,
-        ..head::Taking::default()
-    };
-    let (held, cell_keys) = keys::taking(&*bucket, &runtime.keys.kms, cell, read, taking).await?;
-    let ring = keys::ring(&*bucket, &cell_keys, cell, &held.head, true).await?;
-    let ring_hold = runtime.keys.ring.hold(ring.clone());
-    // Promotion writers never run checkpoint cleanup rounds; skip tracking keys up front.
-    let writer = Writer::holding_with_cleanup(bucket, cell, held, None, ring, false)
-        .await?
-        .uploading_within(runtime.uploads.clone());
-    Ok((writer, ring_hold))
-}
-
-/// cladefs: a cell of a fork of a version, as its read evidence needs it (TASK-702.2): the
-/// version, by its origin, and the cell's keys, which hold the version's cell's DEKs, inherited.
-#[derive(Clone, Debug)]
-pub struct Forked {
-    pub origin: Origin,
-    pub ring: Arc<Ring>,
 }
 
 /// cladefs: what says an uploader stopped (TASK-685.3): awaited by [`Uploader::close`], and by its
@@ -1588,210 +642,6 @@ pub(crate) type Spawn = Arc<dyn Fn(BoxFuture<'static, ()>) + Send + Sync>;
 
 // sync host_fs: synchronous Dir and Body callers use this adapter to yield the runtime worker.
 pub use host_fs::blocking;
-
-/// cladefs: a version of its cell a cell is at, and the segment its cell's head names
-/// it at (TASK-476): its forks fork the version, which its cell's head must name still.
-struct AtVersion {
-    origin: Origin,
-    version: u64,
-    /// cladefs: its cell's state at the version, decoded: what an ephemeral cell forked from it
-    /// starts from (doc-25, TASK-698.3).
-    state: Arc<bucket_cell::State>,
-    /// The ring its forks' checkpoints at the version are sealed under, its cell's newest DEK,
-    /// which the forks inherit. Stored behind a mutex so a kept version whose ring was zeroized
-    /// during a transient KMS refusal can refresh it from the head once the KMS recovers (review
-    /// 272 #1522).
-    sealing: std::sync::Mutex<Arc<Ring>>,
-    /// Whether `layout::checkpoint(origin.parent, origin.at, origin.epoch)` is confirmed present
-    /// in the bucket (either loaded directly during `version()` recovery or ensured by an earlier
-    /// fork; board 15702).
-    checkpointed: std::sync::atomic::AtomicBool,
-}
-
-/// Immutable state shared by a named reader and all forks of its cut. The holder
-/// protects the origin independently of the name while a fork is provisional.
-pub struct VersionSource {
-    at: Arc<AtVersion>,
-    bucket: Arc<RoutedBucket>,
-    keys: keys::Host,
-    spawn: Spawn,
-    hold: VersionHold,
-}
-
-impl AtVersion {
-    async fn recover<B: bucket_cell::Bucket>(
-        bucket: &Arc<B>,
-        cell: CellId,
-        head: Head,
-        id: u64,
-        host: &keys::Host,
-        _hold: &VersionHold,
-    ) -> Result<(Arc<Self>, Recovered, Arc<Ring>), Failure> {
-        let Some(version) = head.version(id).copied() else {
-            return Err(Failure::VersionDropped);
-        };
-        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
-        let cell_keys = CellKeys::of(cell, &head, host.kms.clone());
-        let keys = keys::ring(&**bucket, &cell_keys, cell, &head, true).await?;
-        let recovering = bucket_cell::recovery::recover_version_with_head(
-            &**bucket,
-            cell,
-            Some(&head),
-            version.at,
-            &keys,
-        );
-        let (recovered, exact_checkpoint) = recovering.await?;
-        // cladefs: its cell's open segment, which nothing writes, encrypted as every cell's is
-        // (TASK-411.28); its forks' checkpoints sealed under its cell's.
-        let sealing = keys.clone();
-        let keys = keys.for_version(cell);
-        let state = (recovered.layer.clone()).unwrap_or_else(|| Arc::new(recovered.state.clone()));
-        let at_version = AtVersion {
-            origin,
-            version: id,
-            sealing: std::sync::Mutex::new(sealing),
-            state,
-            checkpointed: std::sync::atomic::AtomicBool::new(exact_checkpoint),
-        };
-
-        Ok((Arc::new(at_version), recovered, keys))
-    }
-}
-
-impl VersionSource {
-    pub async fn recover(
-        bucket: Arc<RoutedBucket>,
-        cell: CellId,
-        head: Head,
-        id: u64,
-        runtime: &Runtime,
-        hold: VersionHold,
-    ) -> Result<(Self, Arc<Ring>), Failure> {
-        let (at, _, ring) =
-            AtVersion::recover(&bucket, cell, head, id, &runtime.keys, &hold).await?;
-        let handle = runtime.handle.clone();
-        let spawn: Spawn = Arc::new(move |future| {
-            handle.spawn(future);
-        });
-        Ok((Self { at, bucket, keys: runtime.keys.clone(), spawn, hold }, ring))
-    }
-
-    pub fn state(&self) -> &Arc<bucket_cell::State> {
-        &self.at.state
-    }
-    pub fn origin(&self) -> Origin {
-        self.at.origin
-    }
-    pub fn version(&self) -> u64 {
-        self.at.version
-    }
-    pub fn bucket(&self) -> &Arc<RoutedBucket> {
-        &self.bucket
-    }
-    pub fn pin_key(&self) -> Option<&str> {
-        self.hold.pin_key()
-    }
-
-    pub async fn forked(
-        &self,
-        child: Child,
-        mut inheriting: keys::Inheriting,
-    ) -> Result<(), Failure> {
-        failing!("upload::forked");
-        let at = &self.at;
-        let sealing = at.sealing.lock().unwrap().clone();
-        let keys = keys::Parents::Held(&sealing);
-        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
-            lifecycle::CheckpointHint::Confirmed
-        } else {
-            lifecycle::CheckpointHint::State(&at.state)
-        };
-        let forking = lifecycle::fork_version_keyed_with(
-            &*self.bucket,
-            child.cell,
-            at.version,
-            at.origin,
-            (child.owner, Some(&mut inheriting)),
-            keys,
-            hint,
-        );
-        match forking.await {
-            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
-            Err(err) => return Err(err.into()),
-            Ok(()) => {}
-        }
-        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-        inheriting.made();
-        mirror_wanted(&self.spawn, &self.bucket, child.cell, at.origin);
-        Ok(())
-    }
-
-    pub async fn forked_ephemeral(
-        &self,
-        child: Child,
-        kind: bucket_cell::cell::Kind,
-        mut inheriting: keys::Inheriting,
-        incarnation: u64,
-    ) -> Result<(crate::LocalCheckpoint, Arc<Ring>), Failure> {
-        failing!("upload::forked_ephemeral");
-        let at = &self.at;
-        let sealing = at.sealing.lock().unwrap().clone();
-        let hint = if at.checkpointed.load(std::sync::atomic::Ordering::Acquire) {
-            lifecycle::CheckpointHint::Confirmed
-        } else {
-            lifecycle::CheckpointHint::State(&at.state)
-        };
-        let forking = lifecycle::fork_ephemeral_with(
-            &*self.bucket,
-            child.cell,
-            at.version,
-            at.origin,
-            (child.owner, Some(&mut inheriting)),
-            kind,
-            (incarnation, keys::Parents::Held(&sealing)),
-            hint,
-        );
-        let head = match forking.await {
-            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
-            Err(err) => return Err(err.into()),
-            Ok(head) => head,
-        };
-        at.checkpointed.store(true, std::sync::atomic::Ordering::Release);
-        let keys = EphemeralKeys {
-            owner: child.owner,
-            kek: head.keks.first().cloned(),
-            deks: head.deks.clone(),
-            inherited: head.inherited.clone(),
-        };
-        inheriting.made();
-        let cell_keys = CellKeys::fresh(child.cell, &head, self.keys.kms.clone());
-        let ring = keys::ring(&*self.bucket, &cell_keys, child.cell, &head, true).await?;
-        let parent = crate::Parent {
-            cell: at.origin.parent,
-            version: at.version,
-            at: at.origin.at,
-            epoch: at.origin.epoch,
-        };
-        let dir_format = crate::layout::format_for_storage(self.bucket.ratchet().storage());
-        let checkpoint = crate::LocalCheckpoint::fork(
-            parent,
-            &at.state,
-            crate::layout::versioned_as(&keys, dir_format),
-        );
-        Ok((checkpoint, ring))
-    }
-
-    pub async fn inheriting(&self, child: Child) -> Result<keys::Inheriting, Failure> {
-        let source = self.at.sealing.lock().unwrap().clone();
-        let (inherited, fresh) =
-            keys::inheriting_from_bucket(&*self.bucket, &self.keys.kms, &source, child).await?;
-        let mut sealing = self.at.sealing.lock().unwrap();
-        if Arc::ptr_eq(&source, &sealing) {
-            *sealing = fresh;
-        }
-        Ok(inherited)
-    }
-}
 
 /// cladefs: what a commit stalled behind object storage waits for, said as it stalls: the bytes not
 /// uploaded, and of them those past the lag bound, which a stall over the bound waits on alone,
@@ -2652,6 +1502,90 @@ impl Slots {
     }
 }
 
+/// Mutable state threaded through each turn of [`Shared::upload`]'s event loop.
+struct UploadLoop {
+    /// The segments uploaded, acknowledged (`slots.acknowledged_segments`), and as many
+    /// acknowledged segments as were when the last checkpoint was begun (`slots.checkpointed`,
+    /// board 16813).
+    segments: u64,
+    /// The newest segment taken that freed extents, which a clean close checkpoints unless the
+    /// head's checkpoint covers it (hotbed question 535): by its number, not a flag a periodic
+    /// checkpoint clears, as one begun before that segment was acknowledged covers it not
+    /// (board 13938).
+    freed: Option<u64>,
+    in_flight: InFlight,
+    /// cladefs: acknowledgements (`Writer::acknowledge`) and periodic checkpoint uploads
+    /// (`Writer::checkpoint`) run in separate slots beside segment uploads: checkpoint PUTs
+    /// hold no head lock while uploading and piggyback on the next state publication
+    /// (`Writer::write_checkpoint`), so multi-second checkpoint uploads never stall
+    /// acknowledgements or WAL release (TASK-690).
+    slots: Slots,
+    /// Subscribe to host-level `DrainMode::Wal` shutdown transitions so already-closing or
+    /// bucket-stalled uploaders wake immediately when `SIGTERM` begins (board 17273).
+    wal_drain_rx: Option<tokio::sync::watch::Receiver<bool>>,
+    /// Persistent open-segment close interval timer: survives upload/ack completions so steady
+    /// upload traffic never starves or resets the open-segment close cadence.
+    interval_wait: Option<BoxFuture<'static, ()>>,
+    /// cladefs: the relocation round under way, if one is, with what it was allowed; what the
+    /// next may copy; and the keys the states the cell keeps read (doc-27, board 6214).
+    relocating: Option<(u64, Round)>,
+    relocate_wanted: bool,
+    cleanup_wanted: bool,
+    take_leftovers_wanted: bool,
+    credit: relocations::Credit,
+    pins: Arc<relocations::Pins>,
+    /// Whether the next gather closes the cell's open segment: for a commit waiting for its
+    /// upload, or a fork, or as the interval is up, or the uploader stops; and whether the cell
+    /// may hold closed segments ready to upload without closing the open segment (TASK-92.15).
+    /// cladefs: and whether a commit waits for it, or a fork, or the uploader stops: closing
+    /// whatever it holds, not only once the guest is filling it no more (TASK-92.41).
+    close: bool,
+    more: bool,
+    urgent: bool,
+    waiting_for_framing: bool,
+    waiting_for_ack_framing: bool,
+    gather_eio_attempts: u32,
+    gather_retry_wait: Option<BoxFuture<'static, ()>>,
+    ack_retry_wait: Option<BoxFuture<'static, ()>>,
+}
+
+impl UploadLoop {
+    fn new<D: Dir, B: bucket_cell::Bucket>(shared: &Shared<D, B>, writer: &Writer<B>) -> Self {
+        Self {
+            segments: 0,
+            // Seed `freed` from any uncheckpointed segment with frees replayed during takeover so
+            // a clean close below `checkpoint_min_on_close` still checkpoints frees uploaded by an
+            // earlier uncleanly stopped opening (board 14284).
+            freed: writer.recovered_freed(),
+            in_flight: InFlight::new(writer.chain().next_segment()),
+            slots: Slots::default(),
+            wal_drain_rx: shared.host.as_ref().map(|h| h.wal_drain_rx()),
+            interval_wait: None,
+            relocating: None,
+            relocate_wanted: false,
+            cleanup_wanted: false,
+            take_leftovers_wanted: writer.has_take_leftovers(),
+            credit: relocations::Credit::default(),
+            pins: Arc::new(relocations::Pins::default()),
+            close: false,
+            more: shared.options.upload_closed,
+            urgent: false,
+            waiting_for_framing: false,
+            waiting_for_ack_framing: false,
+            gather_eio_attempts: 0,
+            gather_retry_wait: None,
+            ack_retry_wait: None,
+        }
+    }
+}
+
+enum GatherStep {
+    Proceed,
+    Continue,
+    WindDownClean,
+    Failed(Failure),
+}
+
 impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// An uploader that uploads as `options` say, within `uploads`, its interval running out on
     /// `clock`: started by [`Shared::run`]. cladefs: encrypting and reading under `keys`, the
@@ -2690,134 +1624,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             wal_active: std::sync::atomic::AtomicBool::new(false),
             wal_detach_idle: Mutex::new(wal_detach_idle),
         })
-    }
-
-    /// Makes all local commits up through `through` durable directly in `cell_dir` on the
-    /// cell's durable EBS/PVC volume (`1x` write-amp) and guarantees `<C>head.wal == Some(vol_id)`
-    /// via CAS before returning (boards 16717, 17272, 17308).
-    async fn make_wal_durable_inner(&self, through: u64) -> Result<(), Failure> {
-        let Some(volume) = self.options.volume.clone() else {
-            return Err(Failure::WalUnavailable);
-        };
-        if let Some(err) = self.failed() {
-            return Err(err);
-        }
-        let local_epoch = self.cell().last_commit().map_err(|err| Failure::Local(Arc::new(err)))?;
-        if through > local_epoch {
-            return Err(Failure::msg(format!(
-                "cannot make uncommitted epoch {through} WAL-durable (local commit is {local_epoch})"
-            )));
-        }
-        // No commit is durable before its cell directory is (board 7420).
-        self.cell().settle_deferred().await.map_err(|err| Failure::Local(Arc::new(err)))?;
-        if self.progress().head_acknowledged >= through {
-            return Ok(());
-        }
-        let writer = self.writer_or_failed()?.ok_or_else(|| {
-            Failure::msg("cannot write durable WAL commit on a read-only version cell")
-        })?;
-        let volume_head = self
-            .volume_head
-            .get_or_init(|| {
-                let cold = self.progress().head_acknowledged;
-                Arc::new(crate::wal_volume::VolumeHeadAttachment::new(writer.wal(), cold, 0))
-            })
-            .clone();
-        let _commit_guard = volume_head.begin_commit().await;
-        if let Some(err) = self.failed() {
-            return Err(err);
-        }
-        if self.progress().head_acknowledged >= through {
-            return Ok(());
-        }
-        // Make commits through `through` durable directly in `cell_dir` on EBS/PVC.
-        if self.cell().local_durable() < through {
-            self.cell().flush().await.map_err(|err| Failure::Local(Arc::new(err)))?;
-            if self.cell().local_durable() < through {
-                return Err(Failure::msg(format!(
-                    "local flush did not reach commit {through} (durable is {})",
-                    self.cell().local_durable()
-                )));
-            }
-        }
-        // Attach `<C>head.wal = Some(volume.id())` once on first write (0 RTTs thereafter).
-        // Persist the `wal-attached` marker strictly inside `ensure_attached`'s exclusive
-        // `Attaching` state BEFORE `set_wal(Some)` so it can never race with marker removal in
-        // `Detaching` (Critical #2, #5; WalPresenceInvariant).
-        if bucket_cell::rules().wal_cas_before_ack {
-            let cell = self.cell().clone();
-            let attached = volume_head
-                .ensure_attached(&writer, volume.id(), through, || async move {
-                    host_fs::blocking_async(move || cell.mark_wal_attached()).await
-                })
-                .await;
-            if let Err(err) = attached {
-                let failure = match err {
-                    Ok(bucket_err) => Failure::from(bucket_err),
-                    Err(local_err) => Failure::Local(Arc::new(local_err)),
-                };
-                if matches!(
-                    &failure,
-                    Failure::Bucket(
-                        bucket_cell::Error::Fenced
-                            | bucket_cell::Error::Stale
-                            | bucket_cell::Error::Deleted
-                            | bucket_cell::Error::NoCell
-                            | bucket_cell::Error::Lost(_)
-                            | bucket_cell::Error::Corrupt(_)
-                    )
-                ) {
-                    self.fail(&writer, failure.clone());
-                    self.wake.notify_one();
-                }
-                return Err(failure);
-            }
-        }
-        // Wake the uploader loop without setting `wanted = true`: commits are already durable in
-        // `cell_dir` on the WAL volume, so we must NOT force-close a tiny 1-commit segment on
-        // every fsync. Waking without `wanted` cancels any idle `wal_detach_wait` while letting
-        // commits batch and coalesce inside the open segment until `segment_size` or `interval`
-        // (boards 17308, 17309).
-        if self.progress().head_acknowledged < through {
-            self.wake.notify_one();
-        }
-        Ok(())
-    }
-
-    /// Synchronously clears `<C>head.wal = None` after an explicit `Uploader::uploaded` /
-    /// `SyncCell` barrier once cold storage has acknowledged all durable local commits, so another
-    /// host can immediately take the cell without waiting for `Options::wal_detach_idle` (board
-    /// 16921).
-    pub(crate) async fn detach_wal_if_caught_up(&self) -> Result<(), Failure> {
-        let Some(volume_head) = self.volume_head.get().cloned() else {
-            return Ok(());
-        };
-        let Some(writer) = self.writer() else {
-            return Ok(());
-        };
-        let cold_acked = self.progress().head_acknowledged;
-        let cell = self.cell().clone();
-        match Self::detach_volume(&volume_head, &writer, cold_acked, cell).await {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                let failure = Failure::from(err);
-                if matches!(
-                    &failure,
-                    Failure::Bucket(
-                        bucket_cell::Error::Fenced
-                            | bucket_cell::Error::Stale
-                            | bucket_cell::Error::Deleted
-                            | bucket_cell::Error::NoCell
-                            | bucket_cell::Error::Lost(_)
-                            | bucket_cell::Error::Corrupt(_)
-                    )
-                ) {
-                    self.fail(&writer, failure.clone());
-                    self.wake.notify_one();
-                }
-                Err(failure)
-            }
-        }
     }
 
     /// cladefs: holds `ring`, the cell's keys, among the host's, which its fetchers read under,
@@ -3224,27 +2030,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         cancel: Cancel,
         probe: Option<BoxFuture<'static, Result<(), Failure>>>,
     ) {
-        let interval = self.options.interval;
-        self.holders.lock().unwrap().0 = holder;
-        // Set once: the first start's holder is the initial one; a later start's is not.
-        let _ = self.initial_holder.set(holder);
-        let start = self.start(recovering, options, &bucket, holder, first, cancel, probe);
-        let writer = match Box::pin(start).await {
-            Ok(writer) => {
-                // cladefs: urged by its disk as it comes under pressure (doc-22, TASK-539.9).
-                if let Some(disk) = crate::dir::Dir::disk(self.cell().dir()) {
-                    let urged: std::sync::Weak<dyn bucket_cell::host_disk::Urge> =
-                        Arc::downgrade(self) as _;
-                    disk.on_pressure(urged);
-                }
-                // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
-                // cell: it stops, as it would were it dropped (TASK-685.3).
-                if started.send(Ok(self.cell().clone())).is_err() {
-                    return;
-                }
-                writer
-            }
-            Err(err) => return drop(started.send(Err(err))),
+        let Some(writer) = self
+            .start_upload(recovering, options, &bucket, holder, started, first, cancel, probe)
+            .await
+        else {
+            return;
         };
         // A version's cell has nothing to upload.
         let Some(writer) = writer else {
@@ -3253,79 +2043,17 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             }
             return;
         };
-        // The segments uploaded (`segments`), acknowledged (`acknowledged_segments`), and as many
-        // acknowledged segments as were when the last checkpoint was begun (`checkpointed`,
-        // board 16813); and the newest segment taken that freed extents, which a clean close
-        // checkpoints unless the head's checkpoint covers it (hotbed question 535): by its number,
-        // not a flag a periodic checkpoint clears, as one begun before that segment was
-        // acknowledged covers it not (board 13938).
-        let mut segments = 0u64;
-        // Seed `freed` from any uncheckpointed segment with frees replayed during takeover so a
-        // clean close below `checkpoint_min_on_close` still checkpoints frees uploaded by an
-        // earlier uncleanly stopped opening (board 14284).
-        let mut freed: Option<u64> = writer.recovered_freed();
-        let mut in_flight = InFlight::new(writer.chain().next_segment());
-        // cladefs: acknowledgements (`Writer::acknowledge`) and periodic checkpoint uploads
-        // (`Writer::checkpoint`) run in separate slots beside segment uploads: checkpoint PUTs
-        // hold no head lock while uploading and piggyback on the next state publication
-        // (`Writer::write_checkpoint`), so multi-second checkpoint uploads never stall
-        // acknowledgements or WAL release (TASK-690).
-        let mut slots = Slots::default();
-        // Subscribe to host-level `DrainMode::Wal` shutdown transitions so already-closing or
-        // bucket-stalled uploaders wake immediately when `SIGTERM` begins (board 17273).
-        let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
-        // Persistent open-segment close interval timer: survives upload/ack completions so steady
-        // upload traffic never starves or resets the open-segment close cadence.
-        let mut interval_wait: Option<BoxFuture<'static, ()>> = None;
-        // cladefs: the relocation round under way, if one is, with what it was allowed; what the
-        // next may copy; and the keys the states the cell keeps read (doc-27, board 6214).
-        let mut relocating: Option<(u64, Round)> = None;
-        let mut relocate_wanted = false;
-        let mut cleanup_wanted = false;
-        let mut take_leftovers_wanted = writer.has_take_leftovers();
-        let mut credit = relocations::Credit::default();
-        let pins = Arc::new(relocations::Pins::default());
-        // Whether the next gather closes the cell's open segment: for a commit waiting for its
-        // upload, or a fork, or as the interval is up, or the uploader stops; and whether the cell
-        // may hold closed segments ready to upload without closing the open segment (TASK-92.15).
-        // cladefs: and whether a commit waits for it, or a fork, or the uploader stops: closing
-        // whatever it holds, not only once the guest is filling it no more (TASK-92.41).
-        let (mut close, mut more, mut urgent) = (false, self.options.upload_closed, false);
-        let mut waiting_for_framing = false;
-        let mut waiting_for_ack_framing = false;
-        let mut gather_eio_attempts: u32 = 0;
-        let mut gather_retry_wait: Option<BoxFuture<'static, ()>> = None;
-        let mut ack_retry_wait: Option<BoxFuture<'static, ()>> = None;
+        let mut state = UploadLoop::new(self, &writer);
         loop {
             // cladefs: a test's uploader panicking (board 8507).
             fail::fail_point!("upload::turn");
             if let Err(err) = self.observe() {
                 return self.fail(&writer, err);
             }
-            // cladefs: acknowledgements the cell's disk refused before, tried again once the
-            // dedicated retry deadline elapses or local framing durability completes
-            // (board 15015, review 245, review 255 #1391).
-            if !in_flight.acknowledging.is_empty()
-                && ack_retry_wait.is_none()
-                && !waiting_for_ack_framing
-            {
-                match self.acknowledge_pending(&mut in_flight).await {
-                    Ok(AckOutcome::Done) => {}
-                    Ok(AckOutcome::WaitingForFraming) => waiting_for_ack_framing = true,
-                    Ok(AckOutcome::RetryLater) => {
-                        ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                    }
-                    Err(err) => return self.fail(&writer, err),
-                }
+            if let Err(err) = self.retry_pending_acks(&mut state).await {
+                return self.fail(&writer, err);
             }
-            let (stop, cut, failed) = {
-                let mut progress = self.progress();
-                let wanted = std::mem::take(&mut progress.wanted);
-                urgent |= wanted;
-                slots.ack_urgent |= wanted;
-                close |= urgent;
-                (progress.stop, progress.cut, progress.failed.is_some())
-            };
+            let (stop, cut, failed) = self.poll_control_flags(&mut state);
             // cladefs: failed beside it, its keeper having panicked (board 8507): it stops, as cut
             // short, what it has in flight left to the cell's log.
             if failed {
@@ -3344,424 +2072,495 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // detaching `Record::wal`, leaving un-uploaded commits durable directly in `cell_dir`
             // on EBS/PVC for the next opening.
             if stop && (cut || wal_drain) {
-                drop(slots.wal_detach_work);
-                if wal_drain && !cut && self.cell().flush_pending() {
-                    if let Err(err) = self.cell().flush().await {
-                        log::warn!(
-                            "cladefs: WAL-drain final local flush for cell {} failed: {err:#}",
-                            writer.cell()
-                        );
-                        if let Some(host) = &self.host {
-                            host.record_wal_drain_failure(format!(
-                                "final local flush for cell {} failed: {err:#}",
-                                writer.cell()
-                            ));
-                        }
-                    }
-                }
-                return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
+                return self.finish_cut_or_wal_drain(&writer, &mut state, cut, wal_drain).await;
             }
-            if (close || more || stop)
-                && !waiting_for_framing
-                && in_flight.room() > 0
-                && (gather_retry_wait.is_none() || stop)
-            {
-                let closing = (close || stop, urgent || stop);
-                let gathered = self.gather(&writer, &mut in_flight, closing).await;
-                let gathered = match gathered {
-                    Ok(gathered) => {
-                        gather_eio_attempts = 0;
-                        gather_retry_wait = None;
-                        Some(gathered)
-                    }
-                    Err(Failure::Local(ref err)) if !stop && transient_resource(err) => {
-                        log::warn!(
-                            "cladefs: gathering cell {}: {err:#}: trying again",
-                            writer.cell()
-                        );
-                        // Arm a non-blocking backoff timer and fall through to poll in-flight
-                        // uploads and acknowledgements that may free disk space (review 245).
-                        gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                        None
-                    }
-                    Err(Failure::Local(ref err))
-                        if !stop && is_eio(err) && gather_eio_attempts < MAX_LOCAL_EIO_RETRIES =>
-                    {
-                        gather_eio_attempts += 1;
-                        log::warn!(
-                            "cladefs: gathering cell {} (attempt {gather_eio_attempts}): \
-                             {err:#}: trying again",
-                            writer.cell()
-                        );
-                        gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                        None
-                    }
-                    Err(err) => return self.fail(&writer, err),
-                };
-                if let Some(gathered) = gathered {
-                    // Done with once closed; the segments the cell had closed taking the room, it
-                    // closes the next time.
-                    if gathered.closed {
-                        interval_wait = None;
-                    }
-                    // An urgent close stays wanted until done. An interval's is tried once, by this
-                    // gather, and the interval armed again: one that found nothing to close (no
-                    // commit since the segment opened) or the guest filling it waits for the next,
-                    // rather than leave the interval unarmed for good (board 14752).
-                    close &= urgent && !gathered.closed;
-                    urgent &= !gathered.closed;
-                    more = gathered.took || gathered.deferred_retry;
-                    waiting_for_framing = gathered.waiting_for_framing;
-                    if gathered.deferred_retry {
-                        gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                    }
-                    freed = freed.max(gathered.freed);
-                    credit.uploaded(gathered.data);
-                    if gathered.took && !gathered.deferred_retry {
-                        continue;
-                    }
-                    if stop
-                        && !waiting_for_framing
-                        && !waiting_for_ack_framing
-                        && !gathered.deferred_retry
-                        && in_flight.is_empty()
-                        && (in_flight.acknowledging.is_empty() || ack_retry_wait.is_some())
-                        && slots.ack_work.is_none()
-                        && slots.checkpoint_work.is_none()
-                        && slots.state_work.is_none()
-                        && !writer.periodic_state_due()
-                        && slots.wal_detach_work.is_none()
-                        && !slots.ack_wanted
-                        && relocating.is_none()
-                    {
-                        return self
-                            .wind_down_clean(
-                                &writer,
-                                segments,
-                                slots.acknowledged_segments,
-                                slots.checkpointed,
-                                freed,
-                            )
-                            .await;
-                    }
+            match self.gather_step(&writer, &mut state, stop).await {
+                GatherStep::Proceed => {}
+                GatherStep::Continue => continue,
+                GatherStep::WindDownClean => {
+                    return self
+                        .wind_down_clean(
+                            &writer,
+                            state.segments,
+                            state.slots.acknowledged_segments,
+                            state.slots.checkpointed,
+                            state.freed,
+                        )
+                        .await;
                 }
+                GatherStep::Failed(err) => return self.fail(&writer, err),
             }
-            let ack_due = slots.ack_urgent
-                || urgent
-                || stop
-                || self.options.ack_coalesce.is_zero()
-                || slots.ack_wait.is_none();
-            if slots.ack_wanted && slots.ack_work.is_none() && ack_due {
-                slots.ack_wanted = false;
-                slots.ack_wait = None;
-                if in_flight.is_empty() {
-                    slots.ack_urgent = false;
-                }
-                let writer = writer.clone();
-                slots.ack_work = Some(async move { writer.acknowledge().await }.boxed());
-            }
-            // Write periodic layout-39 states (every `STATE_EVERY` segments) asynchronously off
-            // the commit acknowledgement reply path, serialized one at a time under `writer.held`
-            // (board 16672). Runs on clean stop too (`stop && cut` already exited above) so a
-            // closing cell with >= `STATE_EVERY` unstated segments still publishes its state.
-            if slots.state_work.is_none() && writer.periodic_state_due() {
-                let writer = writer.clone();
-                slots.state_work = Some(async move { writer.write_periodic_state().await }.boxed());
-            }
-            if let Some(volume_head) = self.volume_head.get().cloned() {
-                let detach_idle =
-                    *self.wal_detach_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                if detach_idle.is_none() && !stop {
-                    // Foreground adoption restored "stay attached while writable": cancel any
-                    // already-scheduled background detach work from the startup drainer (M20).
-                    slots.wal_detach_work = None;
-                    slots.wal_detach_wait = None;
-                    slots.wal_detach_ready = false;
-                } else if !volume_head.can_detach() {
-                    slots.wal_detach_wait = None;
-                    slots.wal_detach_ready = false;
-                } else if slots.wal_detach_work.is_none() && !stop && !wal_drain {
-                    let immediate =
-                        slots.wal_detach_ready || detach_idle.is_some_and(|idle| idle.is_zero());
-                    if immediate {
-                        slots.wal_detach_wait = None;
-                        slots.wal_detach_ready = false;
-                        let writer = writer.clone();
-                        let cell = self.cell().clone();
-                        let cold_acked = self.progress().head_acknowledged;
-                        slots.wal_detach_work = Some(
-                            async move {
-                                Self::detach_volume(&volume_head, &writer, cold_acked, cell).await
-                            }
-                            .boxed(),
-                        );
-                    } else if let Some(idle) = detach_idle
-                        && slots.wal_detach_wait.is_none()
-                    {
-                        slots.wal_detach_wait = Some((self.clock)(idle));
-                    }
-                }
-            }
-            // cladefs: a relocation and/or inline cleanup round after a checkpoint (or once a take's
-            // first state counts with predecessor leftovers), once any earlier round is done and
-            // the uploader isn't stopping (doc-27, board 10918, board 18874).
-            let take_leftovers = self.options.inline_cleanup && take_leftovers_wanted;
-            let do_relocate = relocate_wanted && self.options.relocate;
-            let do_cleanup = self.options.inline_cleanup && (cleanup_wanted || take_leftovers);
-            if (do_relocate || do_cleanup) && relocating.is_none() && !stop {
-                relocate_wanted = false;
-                if do_cleanup {
-                    cleanup_wanted = false;
-                }
-                if take_leftovers {
-                    take_leftovers_wanted = false;
-                }
-                let pressed = crate::dir::Dir::disk(self.cell().dir())
-                    .is_some_and(|disk| disk.under_pressure());
-                let run_relocate = do_relocate && !pressed;
-                if run_relocate || do_cleanup {
-                    let allowance = if run_relocate { credit.take() } else { 0 };
-                    let mode = relocations::RoundMode {
-                        relocate: run_relocate,
-                        inline_cleanup: do_cleanup,
-                        take_leftovers,
-                    };
-                    let round = self.relocating(
-                        writer.clone(),
-                        (bucket.clone(), pins.clone()),
-                        allowance,
-                        mode,
-                    );
-                    relocating = Some((allowance, round));
-                }
-            }
-            if interval_wait.is_none() && !close && !stop {
-                interval_wait = Some(self.interval_sleep(interval));
-            }
-            let watch_closed = waiting_for_ack_framing
-                || (!stop && self.cell().local_punch_enabled())
-                || ((waiting_for_framing || (self.options.upload_closed && !more))
-                    && gather_retry_wait.is_none());
-            // Armed whatever the drain says now: `changed` is ready at once for a drain begun
-            // since it was last seen (as this turn gathered, say), and never again after.
-            let mut wal_drain_wait = wal_drain_rx.as_mut().map(|rx| {
-                Box::pin(async move {
-                    // Sender lives as long as `local_cell::Host`; closed means host is gone.
-                    let _ = rx.changed().await;
-                })
-            });
-            let mut wake = std::pin::pin!(self.wake.notified());
-            let mut segment_ready = std::pin::pin!(self.segment_ready.notified());
-            let happened = futures::future::poll_fn(|cx| {
-                if let Some(wait) = wal_drain_wait.as_mut()
-                    && let Poll::Ready(()) = wait.as_mut().poll(cx)
-                {
-                    return Poll::Ready(Happened::Woken);
-                }
-                if let Poll::Ready(event) = slots.poll(cx, &mut in_flight) {
-                    return Poll::Ready(event);
-                }
-                if let Some(wait) = ack_retry_wait.as_mut()
-                    && let Poll::Ready(()) = wait.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::AckRetry);
-                }
-                if let Some(wait) = gather_retry_wait.as_mut()
-                    && let Poll::Ready(()) = wait.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::GatherRetry);
-                }
-                if let Some((allowance, round)) = relocating.as_mut()
-                    && let Poll::Ready(ended) = round.poll_unpin(cx)
-                {
-                    let ended = ended.unwrap_or_else(|_| Err(anyhow::anyhow!("its task dropped")));
-                    return Poll::Ready(Happened::Relocated(*allowance, ended));
-                }
-                if watch_closed && let Poll::Ready(()) = segment_ready.as_mut().poll(cx) {
-                    return Poll::Ready(Happened::SegmentReady);
-                }
-                if let Poll::Ready(()) = wake.as_mut().poll(cx) {
-                    return Poll::Ready(Happened::Woken);
-                }
-                if let Some(wait) = interval_wait.as_mut()
-                    && let Poll::Ready(()) = wait.poll_unpin(cx)
-                {
-                    return Poll::Ready(Happened::Interval);
-                }
-                Poll::Pending
-            })
-            .await;
-            let done = match happened {
-                Happened::Woken => {
-                    // When `Framer` finishes framing a newly rotated segment before `flush()`
-                    // advances `local_durable` (the flush then wakes `self.wake`), re-run local
-                    // hole-punching here so newly durable freeing commits punch dead runs promptly
-                    // without waiting for another segment rotation (board 17310).
-                    if !stop && self.cell().local_punch_enabled() {
-                        self.punch_logged(&writer).await;
-                    }
-                    Ok(())
-                }
-                Happened::SegmentReady => {
-                    let was_waiting = std::mem::replace(&mut waiting_for_framing, false);
-                    waiting_for_ack_framing = false;
-                    // On v21 (`storage >= 9`) cells, reclaim dead 4 KiB sectors in closed
-                    // untaken segments off the guest `fsync` reply path whenever new segments
-                    // finish framing during lag or outage (board 17310).
-                    if !stop {
-                        self.punch_logged(&writer).await;
-                    }
-                    if (self.options.upload_closed || was_waiting) && gather_retry_wait.is_none() {
-                        more = true;
-                    }
-                    Ok(())
-                }
-                Happened::Interval => {
-                    interval_wait = None;
-                    close = true;
-                    if !stop && self.cell().local_punch_enabled() {
-                        self.punch_logged(&writer).await;
-                    }
-                    Ok(())
-                }
-                Happened::AckDue => {
-                    slots.ack_wait = None;
-                    Ok(())
-                }
-                Happened::AckRetry => {
-                    ack_retry_wait = None;
-                    Ok(())
-                }
-                Happened::GatherRetry => {
-                    gather_retry_wait = None;
-                    Ok(())
-                }
-                Happened::Uploaded(uploaded) => uploaded.map_err(Failure::from).map(|()| {
-                    segments += 1;
-                    slots.schedule_ack(
-                        &in_flight,
-                        &self.clock,
-                        self.options.ack_coalesce,
-                        urgent,
-                        stop,
-                    );
-                }),
-                Happened::Acknowledged(done) => {
-                    slots.ack_work = None;
-                    match done {
-                        Ok(through) => {
-                            let acked = match self
-                                .acknowledged(
-                                    through,
-                                    &mut in_flight,
-                                    ack_retry_wait.is_some() || waiting_for_ack_framing,
-                                )
-                                .await
-                            {
-                                Ok((count, AckOutcome::Done)) => {
-                                    slots.acknowledged_segments += count as u64;
-                                    Ok(())
-                                }
-                                Ok((count, AckOutcome::WaitingForFraming)) => {
-                                    slots.acknowledged_segments += count as u64;
-                                    waiting_for_ack_framing = true;
-                                    Ok(())
-                                }
-                                Ok((count, AckOutcome::RetryLater)) => {
-                                    slots.acknowledged_segments += count as u64;
-                                    ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
-                                    Ok(())
-                                }
-                                Err(err) => Err(err),
-                            };
-                            // Advance the `VolumeHeadAttachment` cold watermark so the loop's
-                            // detach slot (or clean close / `SyncCell`) can clear
-                            // `Record::wal = None` once cold uploads catch up.
-                            if acked.is_ok()
-                                && let Some(volume_head) = self.volume_head.get()
-                            {
-                                volume_head.note_cold_acked(self.progress().head_acknowledged);
-                            }
-                            slots.maybe_checkpoint(
-                                self.options.checkpoint_every,
-                                4223,
-                                stop,
-                                || Self::checkpointing(writer.clone()),
-                            );
-                            slots.schedule_ack(
-                                &in_flight,
-                                &self.clock,
-                                self.options.ack_coalesce,
-                                urgent,
-                                stop,
-                            );
-                            acked
-                        }
-                        Err(err) => Err(err.into()),
-                    }
-                }
-                Happened::Checkpointed => {
-                    slots.checkpoint_work = None;
-                    // cladefs: queue a relocation + inline cleanup round for after this checkpoint
-                    // (started at the top of the loop once any earlier round has ended, doc-27,
-                    // board 10918, board 18874).
-                    relocate_wanted = true;
-                    cleanup_wanted = true;
-                    // cladefs: if enough segments were acknowledged while this checkpoint was in
-                    // flight, start the next checkpoint now instead of waiting for another
-                    // acknowledgement (board 16813). Require `slots.acknowledged_segments > slots.checkpointed`
-                    // so `checkpoint_every == 0` never re-schedules with no fresh acknowledgements
-                    // (review 947 #5455).
-                    slots.maybe_checkpoint(self.options.checkpoint_every, 4260, stop, || {
-                        Self::checkpointing(writer.clone())
-                    });
-                    Ok(())
-                }
-                Happened::StateWritten(done) => {
-                    slots.state_work = None;
-                    done.map_err(Failure::from)
-                }
-                Happened::WalDetachDue => {
-                    slots.wal_detach_wait = None;
-                    slots.wal_detach_ready = true;
-                    Ok(())
-                }
-                Happened::WalDetached(done) => {
-                    slots.wal_detach_work = None;
-                    slots.wal_detach_ready = false;
-                    match done {
-                        Ok(_) => Ok(()),
-                        Err(err) => Err(writer.stopped().unwrap_or(err).into()),
-                    }
-                }
-                Happened::Relocated(allowance, ended) => {
-                    relocating = None;
-                    self.relocation.lock().unwrap().take();
-                    if let Err(err) = &ended {
-                        log::warn!("cladefs: relocating cell {}: {err:#}", writer.cell());
-                    }
-                    // What it committed counts, failing after or not.
-                    credit.spent(allowance, relocations::relocated(&ended).bytes);
-                    Ok(())
-                }
-            };
-            if let Err(err) = done {
+            self.schedule_work(&writer, &bucket, &mut state, stop, wal_drain);
+            let happened = self.poll_next_event(&mut state, stop).await;
+            if let Err(err) = self.handle_event(&writer, &mut state, happened, stop).await {
                 return self.fail(&writer, err);
             }
         }
     }
 
-    async fn detach_volume(
-        volume_head: &crate::wal_volume::VolumeHeadAttachment,
+    #[allow(clippy::too_many_arguments)]
+    async fn start_upload(
+        self: &Arc<Self>,
+        recovering: Recovering<D>,
+        options: crate::Options,
+        bucket: &Arc<B>,
+        holder: u64,
+        started: futures::channel::oneshot::Sender<Result<Arc<LocalCell<D>>, Failure>>,
+        first: First,
+        cancel: Cancel,
+        probe: Option<BoxFuture<'static, Result<(), Failure>>>,
+    ) -> Option<Option<Arc<Writer<B>>>> {
+        self.holders.lock().unwrap().0 = holder;
+        // Set once: the first start's holder is the initial one; a later start's is not.
+        let _ = self.initial_holder.set(holder);
+        let start = self.start(recovering, options, bucket, holder, first, cancel, probe);
+        match Box::pin(start).await {
+            Ok(writer) => {
+                // cladefs: urged by its disk as it comes under pressure (doc-22, TASK-539.9).
+                if let Some(disk) = crate::dir::Dir::disk(self.cell().dir()) {
+                    let urged: std::sync::Weak<dyn bucket_cell::host_disk::Urge> =
+                        Arc::downgrade(self) as _;
+                    disk.on_pressure(urged);
+                }
+                // cladefs: its opener gone, as an opening's future dropped, nothing waits for the
+                // cell: it stops, as it would were it dropped (TASK-685.3).
+                if started.send(Ok(self.cell().clone())).is_err() {
+                    return None;
+                }
+                Some(writer)
+            }
+            Err(err) => {
+                drop(started.send(Err(err)));
+                None
+            }
+        }
+    }
+
+    async fn retry_pending_acks(&self, state: &mut UploadLoop) -> Result<(), Failure> {
+        // cladefs: acknowledgements the cell's disk refused before, tried again once the
+        // dedicated retry deadline elapses or local framing durability completes
+        // (board 15015, review 245, review 255 #1391).
+        if !state.in_flight.acknowledging.is_empty()
+            && state.ack_retry_wait.is_none()
+            && !state.waiting_for_ack_framing
+        {
+            match self.acknowledge_pending(&mut state.in_flight).await? {
+                AckOutcome::Done => {}
+                AckOutcome::WaitingForFraming => state.waiting_for_ack_framing = true,
+                AckOutcome::RetryLater => {
+                    state.ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn poll_control_flags(&self, state: &mut UploadLoop) -> (bool, bool, bool) {
+        let mut progress = self.progress();
+        let wanted = std::mem::take(&mut progress.wanted);
+        state.urgent |= wanted;
+        state.slots.ack_urgent |= wanted;
+        state.close |= state.urgent;
+        (progress.stop, progress.cut, progress.failed.is_some())
+    }
+
+    async fn finish_cut_or_wal_drain(
+        &self,
         writer: &Writer<B>,
-        cold_acked: u64,
-        cell: Arc<LocalCell<D>>,
-    ) -> Result<bool, bucket_cell::Error> {
-        volume_head
-            .detach_if_caught_up(writer, cold_acked, || async move {
-                host_fs::blocking_async(move || cell.clear_wal_attached()).await;
+        state: &mut UploadLoop,
+        cut: bool,
+        wal_drain: bool,
+    ) {
+        drop(state.slots.wal_detach_work.take());
+        if wal_drain && !cut && self.cell().flush_pending() {
+            if let Err(err) = self.cell().flush().await {
+                log::warn!(
+                    "cladefs: WAL-drain final local flush for cell {} failed: {err:#}",
+                    writer.cell()
+                );
+                if let Some(host) = &self.host {
+                    host.record_wal_drain_failure(format!(
+                        "final local flush for cell {} failed: {err:#}",
+                        writer.cell()
+                    ));
+                }
+            }
+        }
+        self.fail(writer, Failure::msg("the uploader stopped, cut short"));
+    }
+
+    async fn gather_step(
+        &self,
+        writer: &Arc<Writer<B>>,
+        state: &mut UploadLoop,
+        stop: bool,
+    ) -> GatherStep {
+        if !((state.close || state.more || stop)
+            && !state.waiting_for_framing
+            && state.in_flight.room() > 0
+            && (state.gather_retry_wait.is_none() || stop))
+        {
+            return GatherStep::Proceed;
+        }
+        let closing = (state.close || stop, state.urgent || stop);
+        let gathered = match self.gather(writer, &mut state.in_flight, closing).await {
+            Ok(gathered) => {
+                state.gather_eio_attempts = 0;
+                state.gather_retry_wait = None;
+                Some(gathered)
+            }
+            Err(Failure::Local(ref err)) if !stop && transient_resource(err) => {
+                log::warn!("cladefs: gathering cell {}: {err:#}: trying again", writer.cell());
+                // Arm a non-blocking backoff timer and fall through to poll in-flight
+                // uploads and acknowledgements that may free disk space (review 245).
+                state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                None
+            }
+            Err(Failure::Local(ref err))
+                if !stop && is_eio(err) && state.gather_eio_attempts < MAX_LOCAL_EIO_RETRIES =>
+            {
+                state.gather_eio_attempts += 1;
+                log::warn!(
+                    "cladefs: gathering cell {} (attempt {}): {err:#}: trying again",
+                    writer.cell(),
+                    state.gather_eio_attempts
+                );
+                state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                None
+            }
+            Err(err) => return GatherStep::Failed(err),
+        };
+        let Some(gathered) = gathered else {
+            return GatherStep::Proceed;
+        };
+        // Done with once closed; the segments the cell had closed taking the room, it
+        // closes the next time.
+        if gathered.closed {
+            state.interval_wait = None;
+        }
+        // An urgent close stays wanted until done. An interval's is tried once, by this
+        // gather, and the interval armed again: one that found nothing to close (no
+        // commit since the segment opened) or the guest filling it waits for the next,
+        // rather than leave the interval unarmed for good (board 14752).
+        state.close &= state.urgent && !gathered.closed;
+        state.urgent &= !gathered.closed;
+        state.more = gathered.took || gathered.deferred_retry;
+        state.waiting_for_framing = gathered.waiting_for_framing;
+        if gathered.deferred_retry {
+            state.gather_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+        }
+        state.freed = state.freed.max(gathered.freed);
+        state.credit.uploaded(gathered.data);
+        if gathered.took && !gathered.deferred_retry {
+            return GatherStep::Continue;
+        }
+        if stop
+            && !state.waiting_for_framing
+            && !state.waiting_for_ack_framing
+            && !gathered.deferred_retry
+            && state.in_flight.is_empty()
+            && (state.in_flight.acknowledging.is_empty() || state.ack_retry_wait.is_some())
+            && state.slots.ack_work.is_none()
+            && state.slots.checkpoint_work.is_none()
+            && state.slots.state_work.is_none()
+            && !writer.periodic_state_due()
+            && state.slots.wal_detach_work.is_none()
+            && !state.slots.ack_wanted
+            && state.relocating.is_none()
+        {
+            return GatherStep::WindDownClean;
+        }
+        GatherStep::Proceed
+    }
+
+    fn schedule_work(
+        &self,
+        writer: &Arc<Writer<B>>,
+        bucket: &Arc<B>,
+        state: &mut UploadLoop,
+        stop: bool,
+        wal_drain: bool,
+    ) {
+        let ack_due = state.slots.ack_urgent
+            || state.urgent
+            || stop
+            || self.options.ack_coalesce.is_zero()
+            || state.slots.ack_wait.is_none();
+        if state.slots.ack_wanted && state.slots.ack_work.is_none() && ack_due {
+            state.slots.ack_wanted = false;
+            state.slots.ack_wait = None;
+            if state.in_flight.is_empty() {
+                state.slots.ack_urgent = false;
+            }
+            let writer = writer.clone();
+            state.slots.ack_work = Some(async move { writer.acknowledge().await }.boxed());
+        }
+        // Write periodic layout-39 states (every `STATE_EVERY` segments) asynchronously off
+        // the commit acknowledgement reply path, serialized one at a time under `writer.held`
+        // (board 16672). Runs on clean stop too (`stop && cut` already exited above) so a
+        // closing cell with >= `STATE_EVERY` unstated segments still publishes its state.
+        if state.slots.state_work.is_none() && writer.periodic_state_due() {
+            let writer = writer.clone();
+            state.slots.state_work =
+                Some(async move { writer.write_periodic_state().await }.boxed());
+        }
+        self.schedule_wal_detach(writer, &mut state.slots, stop, wal_drain);
+        // cladefs: a relocation and/or inline cleanup round after a checkpoint (or once a take's
+        // first state counts with predecessor leftovers), once any earlier round is done and
+        // the uploader isn't stopping (doc-27, board 10918, board 18874).
+        let take_leftovers = self.options.inline_cleanup && state.take_leftovers_wanted;
+        let do_relocate = state.relocate_wanted && self.options.relocate;
+        let do_cleanup = self.options.inline_cleanup && (state.cleanup_wanted || take_leftovers);
+        if (do_relocate || do_cleanup) && state.relocating.is_none() && !stop {
+            state.relocate_wanted = false;
+            if do_cleanup {
+                state.cleanup_wanted = false;
+            }
+            if take_leftovers {
+                state.take_leftovers_wanted = false;
+            }
+            let pressed =
+                crate::dir::Dir::disk(self.cell().dir()).is_some_and(|disk| disk.under_pressure());
+            let run_relocate = do_relocate && !pressed;
+            if run_relocate || do_cleanup {
+                let allowance = if run_relocate { state.credit.take() } else { 0 };
+                let mode = relocations::RoundMode {
+                    relocate: run_relocate,
+                    inline_cleanup: do_cleanup,
+                    take_leftovers,
+                };
+                let round = self.relocating(
+                    writer.clone(),
+                    (bucket.clone(), state.pins.clone()),
+                    allowance,
+                    mode,
+                );
+                state.relocating = Some((allowance, round));
+            }
+        }
+        if state.interval_wait.is_none() && !state.close && !stop {
+            state.interval_wait = Some(self.interval_sleep(self.options.interval));
+        }
+    }
+
+    async fn poll_next_event(&self, state: &mut UploadLoop, stop: bool) -> Happened {
+        let watch_closed = state.waiting_for_ack_framing
+            || (!stop && self.cell().local_punch_enabled())
+            || ((state.waiting_for_framing || (self.options.upload_closed && !state.more))
+                && state.gather_retry_wait.is_none());
+        // Armed whatever the drain says now: `changed` is ready at once for a drain begun
+        // since it was last seen (as this turn gathered, say), and never again after.
+        let mut wal_drain_wait = state.wal_drain_rx.as_mut().map(|rx| {
+            Box::pin(async move {
+                // Sender lives as long as `local_cell::Host`; closed means host is gone.
+                let _ = rx.changed().await;
             })
-            .await
+        });
+        let mut wake = std::pin::pin!(self.wake.notified());
+        let mut segment_ready = std::pin::pin!(self.segment_ready.notified());
+        futures::future::poll_fn(|cx| {
+            if let Some(wait) = wal_drain_wait.as_mut()
+                && let Poll::Ready(()) = wait.as_mut().poll(cx)
+            {
+                return Poll::Ready(Happened::Woken);
+            }
+            if let Poll::Ready(event) = state.slots.poll(cx, &mut state.in_flight) {
+                return Poll::Ready(event);
+            }
+            if let Some(wait) = state.ack_retry_wait.as_mut()
+                && let Poll::Ready(()) = wait.poll_unpin(cx)
+            {
+                return Poll::Ready(Happened::AckRetry);
+            }
+            if let Some(wait) = state.gather_retry_wait.as_mut()
+                && let Poll::Ready(()) = wait.poll_unpin(cx)
+            {
+                return Poll::Ready(Happened::GatherRetry);
+            }
+            if let Some((allowance, round)) = state.relocating.as_mut()
+                && let Poll::Ready(ended) = round.poll_unpin(cx)
+            {
+                let ended = ended.unwrap_or_else(|_| Err(anyhow::anyhow!("its task dropped")));
+                return Poll::Ready(Happened::Relocated(*allowance, ended));
+            }
+            if watch_closed && let Poll::Ready(()) = segment_ready.as_mut().poll(cx) {
+                return Poll::Ready(Happened::SegmentReady);
+            }
+            if let Poll::Ready(()) = wake.as_mut().poll(cx) {
+                return Poll::Ready(Happened::Woken);
+            }
+            if let Some(wait) = state.interval_wait.as_mut()
+                && let Poll::Ready(()) = wait.poll_unpin(cx)
+            {
+                return Poll::Ready(Happened::Interval);
+            }
+            Poll::Pending
+        })
+        .await
+    }
+
+    async fn handle_event(
+        &self,
+        writer: &Arc<Writer<B>>,
+        state: &mut UploadLoop,
+        happened: Happened,
+        stop: bool,
+    ) -> Result<(), Failure> {
+        match happened {
+            Happened::Woken => {
+                // When `Framer` finishes framing a newly rotated segment before `flush()`
+                // advances `local_durable` (the flush then wakes `self.wake`), re-run local
+                // hole-punching here so newly durable freeing commits punch dead runs promptly
+                // without waiting for another segment rotation (board 17310).
+                if !stop && self.cell().local_punch_enabled() {
+                    self.punch_logged(writer).await;
+                }
+                Ok(())
+            }
+            Happened::SegmentReady => {
+                let was_waiting = std::mem::replace(&mut state.waiting_for_framing, false);
+                state.waiting_for_ack_framing = false;
+                // On v21 (`storage >= 9`) cells, reclaim dead 4 KiB sectors in closed
+                // untaken segments off the guest `fsync` reply path whenever new segments
+                // finish framing during lag or outage (board 17310).
+                if !stop {
+                    self.punch_logged(writer).await;
+                }
+                if (self.options.upload_closed || was_waiting) && state.gather_retry_wait.is_none()
+                {
+                    state.more = true;
+                }
+                Ok(())
+            }
+            Happened::Interval => {
+                state.interval_wait = None;
+                state.close = true;
+                if !stop && self.cell().local_punch_enabled() {
+                    self.punch_logged(writer).await;
+                }
+                Ok(())
+            }
+            Happened::AckDue => {
+                state.slots.ack_wait = None;
+                Ok(())
+            }
+            Happened::AckRetry => {
+                state.ack_retry_wait = None;
+                Ok(())
+            }
+            Happened::GatherRetry => {
+                state.gather_retry_wait = None;
+                Ok(())
+            }
+            Happened::Uploaded(uploaded) => uploaded.map_err(Failure::from).map(|()| {
+                state.segments += 1;
+                state.slots.schedule_ack(
+                    &state.in_flight,
+                    &self.clock,
+                    self.options.ack_coalesce,
+                    state.urgent,
+                    stop,
+                );
+            }),
+            Happened::Acknowledged(done) => {
+                state.slots.ack_work = None;
+                match done {
+                    Ok(through) => {
+                        let acked = match self
+                            .acknowledged(
+                                through,
+                                &mut state.in_flight,
+                                state.ack_retry_wait.is_some() || state.waiting_for_ack_framing,
+                            )
+                            .await
+                        {
+                            Ok((count, AckOutcome::Done)) => {
+                                state.slots.acknowledged_segments += count as u64;
+                                Ok(())
+                            }
+                            Ok((count, AckOutcome::WaitingForFraming)) => {
+                                state.slots.acknowledged_segments += count as u64;
+                                state.waiting_for_ack_framing = true;
+                                Ok(())
+                            }
+                            Ok((count, AckOutcome::RetryLater)) => {
+                                state.slots.acknowledged_segments += count as u64;
+                                state.ack_retry_wait = Some((self.clock)(LOCAL_RETRY_BACKOFF));
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        };
+                        // Advance the `VolumeHeadAttachment` cold watermark so the loop's
+                        // detach slot (or clean close / `SyncCell`) can clear
+                        // `Record::wal = None` once cold uploads catch up.
+                        if acked.is_ok()
+                            && let Some(volume_head) = self.volume_head.get()
+                        {
+                            volume_head.note_cold_acked(self.progress().head_acknowledged);
+                        }
+                        state.slots.maybe_checkpoint(
+                            self.options.checkpoint_every,
+                            4223,
+                            stop,
+                            || Self::checkpointing(writer.clone()),
+                        );
+                        state.slots.schedule_ack(
+                            &state.in_flight,
+                            &self.clock,
+                            self.options.ack_coalesce,
+                            state.urgent,
+                            stop,
+                        );
+                        acked
+                    }
+                    Err(err) => Err(err.into()),
+                }
+            }
+            Happened::Checkpointed => {
+                state.slots.checkpoint_work = None;
+                // cladefs: queue a relocation + inline cleanup round for after this checkpoint
+                // (started at the top of the loop once any earlier round has ended, doc-27,
+                // board 10918, board 18874).
+                state.relocate_wanted = true;
+                state.cleanup_wanted = true;
+                // cladefs: if enough segments were acknowledged while this checkpoint was in
+                // flight, start the next checkpoint now instead of waiting for another
+                // acknowledgement (board 16813). Require `slots.acknowledged_segments > slots.checkpointed`
+                // so `checkpoint_every == 0` never re-schedules with no fresh acknowledgements
+                // (review 947 #5455).
+                state.slots.maybe_checkpoint(self.options.checkpoint_every, 4260, stop, || {
+                    Self::checkpointing(writer.clone())
+                });
+                Ok(())
+            }
+            Happened::StateWritten(done) => {
+                state.slots.state_work = None;
+                done.map_err(Failure::from)
+            }
+            Happened::WalDetachDue => {
+                state.slots.wal_detach_wait = None;
+                state.slots.wal_detach_ready = true;
+                Ok(())
+            }
+            Happened::WalDetached(done) => {
+                state.slots.wal_detach_work = None;
+                state.slots.wal_detach_ready = false;
+                match done {
+                    Ok(_) => Ok(()),
+                    Err(err) => Err(writer.stopped().unwrap_or(err).into()),
+                }
+            }
+            Happened::Relocated(allowance, ended) => {
+                state.relocating = None;
+                self.relocation.lock().unwrap().take();
+                if let Err(err) = &ended {
+                    log::warn!("cladefs: relocating cell {}: {err:#}", writer.cell());
+                }
+                // What it committed counts, failing after or not.
+                state.credit.spent(allowance, relocations::relocated(&ended).bytes);
+                Ok(())
+            }
+        }
     }
 
     async fn punch_logged(&self, writer: &Writer<B>) {

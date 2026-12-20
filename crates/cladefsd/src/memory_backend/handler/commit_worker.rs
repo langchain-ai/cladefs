@@ -704,7 +704,7 @@ pub(super) struct CommitWorker<J = CopyTask, O = CopyOutcome, B = CellBlocks> {
 
 #[cfg(target_os = "linux")]
 impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
-    pub(super) fn spawn(guest: &Arc<dyn GuestMemory>) -> Result<Self, String> {
+    pub(super) fn spawn(guest: &Arc<dyn GuestMemory>) -> Result<Self, Error> {
         let guest = guest.clone();
         Self::spawn_with_handlers(
             move |scratch, task| match task {
@@ -714,7 +714,16 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
                 }
                 CopyTask::SyncCommit { blocks, base, runs, discards, wp_ns, cancel } => {
                     let res = commit_runs(
-                        &*guest, scratch, &blocks, base, &runs, &discards, wp_ns, &cancel,
+                        CommitRunsJob {
+                            guest: &*guest,
+                            blocks: &blocks,
+                            base,
+                            runs: &runs,
+                            discards: &discards,
+                            wp_ns,
+                            cancel: &cancel,
+                        },
+                        scratch,
                     );
                     (CopyOutcome::Sync(res), runs)
                 }
@@ -726,7 +735,7 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
 
 #[cfg(target_os = "linux")]
 impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B> {
-    pub(super) fn spawn_with_handlers<FC, FF>(run_copy: FC, run_flush: FF) -> Result<Self, String>
+    pub(super) fn spawn_with_handlers<FC, FF>(run_copy: FC, run_flush: FF) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
         FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
@@ -738,7 +747,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         run_copy: FC,
         run_flush: FF,
         coalesce_window: Duration,
-    ) -> Result<Self, String>
+    ) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
         FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
@@ -756,13 +765,13 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         run_flush: FF,
         coalesce_window: Duration,
         idle_shrink_delay: Duration,
-    ) -> Result<Self, String>
+    ) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
         FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
     {
-        let copy_bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
-        let flush_bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+        let copy_bell = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
+        let flush_bell = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
         let (done_tx, done_rx) = mpsc::channel::<(O, Vec<Range<u64>>)>();
         let done_tx = Arc::new(Mutex::new(Some(done_tx)));
         let copy_state = Arc::new((
@@ -893,7 +902,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
     /// `commit.bytes`) if `commit.disk_id` has already failed, or `Err` if the flush worker
     /// panicked, so `commit_disk` never acknowledges a snapshot that would be discarded (review
     /// 325).
-    pub(super) fn enqueue(&self, commit: QueuedCommit<B>) -> Result<bool, String> {
+    pub(super) fn enqueue(&self, commit: QueuedCommit<B>) -> Result<bool, Error> {
         self.enqueue_at(commit, Instant::now())
     }
 
@@ -901,14 +910,14 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         &self,
         commit: QueuedCommit<B>,
         enqueued_at: Instant,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Error> {
         let should_schedule = {
             let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
             if s.panicked {
                 let mut pool_cap = s.buf_pool_cap;
                 recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
                 s.buf_pool_cap = pool_cap;
-                return Err("disk commit worker panicked".into());
+                return Err(Error::internal("disk commit worker panicked"));
             }
             if s.failed_disks.contains(&commit.disk_id)
                 || s.reject_new_enqueues.contains(&commit.disk_id)
@@ -1009,10 +1018,10 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         }
     }
 
-    pub(super) fn take_outcome(&self, disk_id: u64) -> Result<Option<DiskOutcome>, String> {
+    pub(super) fn take_outcome(&self, disk_id: u64) -> Result<Option<DiskOutcome>, Error> {
         let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked {
-            return Err("disk commit worker panicked".into());
+            return Err(Error::internal("disk commit worker panicked"));
         }
         Ok(s.outcomes.remove(&disk_id))
     }

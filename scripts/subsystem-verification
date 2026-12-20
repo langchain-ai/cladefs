@@ -9,7 +9,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate block_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  block_device.rs format.rs lib.rs pages.rs testing.rs window.rs
+  block_device.rs format.rs lib.rs pages/journal.rs pages/mod.rs pages/owners.rs pages/plan.rs
+  pages/tree.rs testing.rs window.rs
 
 crate bucket_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -88,8 +89,9 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
   test_checkpoints.rs test_data.rs testing.rs thread.rs wal_drainer.rs window_slot.rs
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/shuttle_tests.rs faults_wait_for_the_pager_randomly
-  dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs dax/uffd.rs
-  dax/uffd/shuttle_tests.rs
+  dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs
+  dax/uffd/ioctl.rs dax/uffd/mod.rs dax/uffd/pages.rs dax/uffd/rules.rs dax/uffd/shuttle_tests.rs
+  dax/uffd/syscalls.rs
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/tracker/shuttle_tests.rs demand_fault_publication_races_revocation_random
   dax/tracker.rs dax/tracker/shuttle_tests.rs
 
@@ -151,7 +153,7 @@ e2e //crates/cladefsd:cladefsd_test cladefsd/src/tests.rs named_reader_survives_
 e2e //crates/cladefsd:version_exports_test cladefsd/src/tests/guest_exports.rs tests::guest_exports::read_after_drop
   tests/guest_exports.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
-  memory_backend.rs memory_backend/guest_memory.rs memory_backend/handler.rs
+  memory_backend.rs memory_backend/error.rs memory_backend/guest_memory.rs memory_backend/handler.rs
   memory_backend/handler/cold.rs
   memory_backend/handler/commit_queue.rs memory_backend/handler/commit_worker.rs
   memory_backend/handler/diff.rs memory_backend/handler/disk.rs memory_backend/handler/faults.rs
@@ -187,7 +189,9 @@ shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/export.rs a_waiting
 shuttle //crates/cladefsd:cladefsd_shuttle_test cladefsd/src/drain.rs drain_waits_for_admitted_calls_and_their_cleanup
   drain.rs
 transient //crates/cladefsd:cladefsd_test cladefsd/src/tests/transient.rs cells_upload_again_once_their_bucket_is_reached_again
-  boot.rs control.rs daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
+  boot.rs control/cells.rs control/disks_stats.rs control/exports.rs control/migration.rs
+  control/mod.rs control/status.rs control/tenants_kms.rs control/transport.rs
+  daemon.rs disk.rs disk_image.rs disks.rs doctor.rs embedded.rs
   events.rs external.rs fuse.rs fuse/kernel.rs governor.rs grants.rs grpc.rs guest.rs held.rs
   http.rs lib.rs logging.rs memory.rs metrics.rs otel.rs otel/batch.rs peers.rs pool.rs
   process.rs promote.rs quota.rs reads.rs rewind_faults.rs run.rs stats.rs storage.rs telemetry.rs
@@ -291,7 +295,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs posix_wal/format.rs
   posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs sim/mod.rs sim/world.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs upload/gather.rs
-  upload/shuttle_tests.rs uploads.rs wal.rs wal_volume.rs written.rs
+  upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
+  uploads.rs wal.rs wal_volume.rs written.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs wal_upgrade_checks_retained_commits_against_the_bucket
   wal_volume/legacy.rs
 hostile //crates/local_cell:local_cell_test local_cell/src/making_record.rs what_no_making_planned_is_refused

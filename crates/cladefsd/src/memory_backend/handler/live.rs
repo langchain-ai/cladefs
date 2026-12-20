@@ -42,7 +42,7 @@ impl LiveBackends {
         bell: Arc<Bell>,
         arena: Arc<cladefs_core::pages::Arena>,
         #[cfg(target_os = "linux")] endpoint: post_copy::Endpoint,
-    ) -> Result<LiveGuard, String> {
+    ) -> Result<LiveGuard, Error> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let handle = LiveBackendHandle {
             id,
@@ -55,7 +55,7 @@ impl LiveBackends {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         #[cfg(target_os = "linux")]
         if self.exports.retired() {
-            return Err("host retired".into());
+            return Err(Error::internal("host retired"));
         }
         if let Some(_previous) = entries.insert(path.clone(), handle) {
             #[cfg(target_os = "linux")]
@@ -165,8 +165,8 @@ impl Drop for SwapWaitGuard {
 }
 
 pub(super) struct ReopenCell {
-    pub(super) embedded: Result<Arc<EmbeddedCell>, String>,
-    pub(super) ack: tokio::sync::oneshot::Sender<Result<(), String>>,
+    pub(super) embedded: Result<Arc<EmbeddedCell>, Error>,
+    pub(super) ack: tokio::sync::oneshot::Sender<Result<(), Error>>,
 }
 
 /// Maximum time `PromoteEphemeralCell` waits for a live `ServeMemory` handler to park for a
@@ -250,7 +250,7 @@ impl PausedBackend {
 
     /// Hands `embedded` back to the parked `ServeMemory` handler and waits until it has reopened
     /// `BlockDevice` and rebound all cached memory extents.
-    pub(crate) async fn resume(mut self, embedded: Arc<EmbeddedCell>) -> Result<(), String> {
+    pub(crate) async fn resume(mut self, embedded: Arc<EmbeddedCell>) -> Result<(), Error> {
         let Some(reopen) = self.reopen.take() else {
             return Ok(());
         };
@@ -271,7 +271,7 @@ impl PausedBackend {
         if let Some(reopen) = self.reopen.take() {
             let (ack_tx, _ack_rx) = tokio::sync::oneshot::channel();
             // A closed channel means the receiver has gone.
-            let _ = reopen.send(ReopenCell { embedded: Err(reason), ack: ack_tx });
+            let _ = reopen.send(ReopenCell { embedded: Err(Error::internal(reason)), ack: ack_tx });
         }
     }
 }

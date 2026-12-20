@@ -6,6 +6,7 @@
 //! through its userfaultfd, or eagerly to a VM process with none. See the module docs
 //! ([`super`]).
 
+use super::error::Error;
 #[cfg(target_os = "linux")]
 use super::guest_memory::{GuestMemory, ProcessMemory};
 use super::peer::Peer;
@@ -88,6 +89,8 @@ use commit_queue::*;
 use commit_worker::*;
 use diff::*;
 use disk::*;
+#[cfg(target_os = "linux")]
+use faults::{InstallOptions, RefetchPolicy, WakePolicy};
 use flush::*;
 use live::*;
 use lookahead::*;
@@ -173,7 +176,7 @@ pub fn serve(
     tenant: Arc<Tenant>,
     cell: Arc<EmbeddedCell>,
     limits: Limits,
-) -> std::thread::JoinHandle<Result<(), String>> {
+) -> std::thread::JoinHandle<Result<(), Error>> {
     serve_with_diffs(listening, tenant, cell, limits, None)
 }
 
@@ -185,7 +188,7 @@ pub fn serve_with_diffs(
     cell: Arc<EmbeddedCell>,
     limits: Limits,
     diffs: Option<DiffOverlay>,
-) -> std::thread::JoinHandle<Result<(), String>> {
+) -> std::thread::JoinHandle<Result<(), Error>> {
     serve_with_diffs_cancellable(listening, tenant, cell, limits, diffs, None)
 }
 
@@ -199,7 +202,7 @@ pub fn serve_with_diffs_cancellable(
     limits: Limits,
     diffs: Option<DiffOverlay>,
     cancel: Option<Arc<AtomicBool>>,
-) -> std::thread::JoinHandle<Result<(), String>> {
+) -> std::thread::JoinHandle<Result<(), Error>> {
     serve_from(listening, tenant, cell, limits, diffs, cancel, None)
 }
 
@@ -211,7 +214,7 @@ pub(crate) fn serve_from(
     diffs: Option<DiffOverlay>,
     cancel: Option<Arc<AtomicBool>>,
     source: Option<(String, Vec<u8>)>,
-) -> std::thread::JoinHandle<Result<(), String>> {
+) -> std::thread::JoinHandle<Result<(), Error>> {
     // cladefs: outside the simulation: a VM's memory, served on threads of its own (doc-24).
     std::thread::Builder::new()
         .name("cladefsd memory".into())
@@ -226,6 +229,16 @@ pub(crate) fn serve_from(
             served
         })
         .expect("a thread for a VM's memory")
+}
+
+/// Parameters for listing one extent slice into a [`Listing`].
+struct ExtentSlice<'a> {
+    cell: &'a ImageSource,
+    extent: ExtentId,
+    at: u64,
+    len: u64,
+    offset: u64,
+    placed: Option<&'a Arc<Placed>>,
 }
 
 /// A piece of a region a file entry maps: of a placed part of an extent.
@@ -1027,7 +1040,7 @@ enum Filling {
 /// What the reader passes on of the VM process's frames.
 enum Event {
     /// Firecracker's answer to a map, by its ID.
-    Answer(u64, Result<(), String>),
+    Answer(u64, Result<(), Error>),
     /// Persist guest memory: device state is saved, the vCPUs paused.
     Persist(PersistAsked),
     /// Direct `F_DISK` commit virtqueue control request (`F_COMMIT_VQ`).
@@ -1081,83 +1094,113 @@ impl crate::embedded::ServedTo for Peer {
     }
 }
 
-/// One VM's memory, served.
-struct Vm {
-    /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
-    /// Registered only after handshake completes (`ToVmm::Ready` sent) right before `Vm::run()`
-    /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
-    /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
-    _live_guard: Option<LiveGuard>,
-    #[cfg(target_os = "linux")]
-    incoming: Option<post_copy::Incoming>,
-    /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
-    swaps: Receiver<SwapRequest>,
-    /// Frames to the VM process, from this thread and the reader.
-    writer: Arc<Mutex<UnixStream>>,
-    filling: Filling,
+/// Direct `F_DISK` commit virtqueue (`F_COMMIT_VQ`) state owned by [`Vm`].
+///
+/// Field declaration order is load-bearing (reviews 857, 858): `slow_tx` and `slow_rx` drop
+/// before `queues` so any waiting `CommitVqWorker` unblocks immediately on teardown, and the
+/// whole struct sits after `Vm::filling` (closing `uffd`) and before `Vm::committer`.
+struct CommitVqState {
     /// Slow-path commits forwarded from `CommitVqWorker` threads to `Vm`. Unbounded because each
     /// worker has at most one in-flight `pending_slow` request at a time, so `send` can never
     /// block a worker from answering `VqWorkerCtrl::Barrier` (review 858 #5012). Dropped before
-    /// `commit_queues` so any waiting worker unblocks immediately on teardown.
+    /// `queues` so any waiting worker unblocks immediately on teardown.
     #[cfg(target_os = "linux")]
-    vq_slow_tx: mpsc::Sender<VqSlowCommit>,
+    slow_tx: mpsc::Sender<VqSlowCommit>,
     #[cfg(target_os = "linux")]
-    vq_slow_rx: Receiver<VqSlowCommit>,
-    /// Conflicting slow-path VQ and window requests parked while an [`ActiveReclaimVerify`] job
-    /// runs on that same disk (dropped before `commit_queues` so any waiting `CommitVqWorker`
-    /// unblocks immediately on teardown; review 857 #5008).
-    #[cfg(target_os = "linux")]
-    deferred_reclaim_ops: std::collections::VecDeque<DeferredReclaimOp>,
+    slow_rx: Receiver<VqSlowCommit>,
     /// Attached direct `F_DISK` commit virtqueues (`F_COMMIT_VQ`). Dropped after `Vm::drop`
     /// signals stop and after `filling` closes `uffd` (unblocking any worker fault on a hostile
     /// peer), and before `committer` drains `FlushWorker`.
     #[cfg(target_os = "linux")]
-    commit_queues: Vec<CommitQueueHandle>,
-    /// Persistent worker threads for disk commits (board 14870, board 15487), spawned lazily on
-    /// first disk attach. Dropped after `Vm::drop` shuts down the socket, after `filling` closes
-    /// the userfaultfd, and after `commit_queues` stop, so joining the copy worker cannot block on
-    /// a stuck guest memory read, while the flush worker still drains every already-snapshotted
-    /// async `Ordered` commit before `regions` drops `Disk`s.
+    queues: Vec<CommitQueueHandle>,
+    /// Devices whose direct commit virtqueue failed a prior detach/sync; subsequent sync/detach
+    /// calls refuse until a fresh attach clears the entry.
     #[cfg(target_os = "linux")]
-    committer: Option<CommitWorker>,
+    failed: std::collections::HashSet<String>,
+    /// Final `(next_avail, next_used, dirty_pages, dirty_all)` preserved when a backend-initiated
+    /// `DetachDisk` revokes an attached commit queue before the VMM syncs/detaches it.
+    #[cfg(target_os = "linux")]
+    revoked: HashMap<String, (u16, u16, BTreeSet<u64>, bool)>,
+    /// Set by any `CommitVqWorker` on a fatal ring/notification error so `Vm::run` terminates the
+    /// backend cleanly rather than stranding a waiting guest.
+    #[cfg(target_os = "linux")]
+    broken: Arc<AtomicBool>,
+    /// At most one direct commit virtqueue control event that arrived while waiting for a map
+    /// answer (bounded to one outstanding RPC so a hostile peer cannot accumulate FDs).
+    due: Option<CommitQueueControl>,
+}
+
+/// Background `F_DISK` private-page reclaim state owned by [`Vm`].
+///
+/// Sits after `Vm::filling` (closing `uffd`) and before `Vm::regions` so `worker` drains any
+/// in-flight verification before `regions` drops `Disk`s (board 16619, reviews 842, 849, 857).
+/// `Vm::drop` drains `deferred_ops` before any field drops so parked `CommitVqWorker` slow
+/// requests unblock before `commit_vq.queues` drops (review 858 #5012, #5015).
+struct ReclaimController {
+    /// Conflicting slow-path VQ and window requests parked while an [`ActiveReclaimVerify`] job
+    /// runs on that same disk (drained in `Vm::drop` before `commit_vq.queues` drops; review 857
+    /// #5008).
+    #[cfg(target_os = "linux")]
+    deferred_ops: std::collections::VecDeque<DeferredReclaimOp>,
     /// Per-VM handle for background `F_DISK` private-page reclaim verification on
     /// [`DiskReclaimPool`], dropped after `filling` closes `uffd` so any in-flight verification
     /// finishes before `regions` drops `Disk`s (board 16619).
     #[cfg(target_os = "linux")]
-    reclaim_worker: ReclaimWorker,
+    worker: ReclaimWorker,
     /// In-flight asynchronous `F_DISK` reclaim verification job polled by `Vm::run` so unrelated
     /// commits (both VQ and stream) and disjoint same-disk commits proceed without waiting for
     /// verification I/O (board 16661, board 16673).
     #[cfg(target_os = "linux")]
-    active_reclaim: Option<ActiveReclaimVerify>,
+    active: Option<ActiveReclaimVerify>,
     /// Active UFFD-WP write-freeze ranges while reclaim verification runs, consulted automatically
     /// by [`Vm::fault`] and [`Vm::fault_sync`] (review 842 #4936, board 16661).
     #[cfg(target_os = "linux")]
-    reclaim_wp: Option<ReclaimWpState>,
+    wp: Option<ReclaimWpState>,
     /// Consecutive busy `Vm::run` turns since checking background disk reclaim eligibility
     /// (board 16619).
     #[cfg(target_os = "linux")]
-    turns_since_reclaim_check: u32,
+    turns_since_check: u32,
     /// Round-robin starting region index for [`Vm::next_reclaim_disk`] so a continuously-due first
     /// disk cannot starve later disks on the same VM (review 849 #4974).
     #[cfg(target_os = "linux")]
-    next_reclaim_region: usize,
-    /// In-flight asynchronous cold UFFD faults running on `self.runtime` (board 15558).
+    next_region: usize,
+    /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
+    disk_private_bytes: u64,
+    /// Whether `reclaim_disk_private` waits for host/cgroup memory pressure before reclaiming down
+    /// to `disk_private_bytes` (board 15816).
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
+    disk_private_reclaim_on_pressure: bool,
+    /// Bounded-age cache of `governor::pid_cgroup_pressured(self.peer.pid())` (250 ms TTL) so
+    /// commit/idle loops do not resample `/proc/<pid>/cgroup` + cgroupfs on every tick (review
+    /// 461 #2935).
     #[cfg(target_os = "linux")]
-    inflight_faults: HashMap<u64, PendingColdFault>,
-    /// Cold faults deferred when `inflight_faults` is at [`MAX_INFLIGHT_COLD_FAULTS`] so `Vm::run`
+    cgroup_pressure_cache: Option<(Instant, bool)>,
+}
+
+/// Asynchronous cold UFFD fault tracking owned by [`Vm`] (board 15558, reviews 380, 387).
+///
+/// Sits before `Vm::regions` and `Vm::memory`; `Vm::drop` marks `cancelled` and aborts/drains all
+/// tasks before field drops run.
+#[cfg(target_os = "linux")]
+struct ColdFaultPool {
+    /// In-flight asynchronous cold UFFD faults running on `self.runtime` (board 15558).
+    inflight: HashMap<u64, PendingColdFault>,
+    /// Cold faults deferred when `inflight` is at [`MAX_INFLIGHT_COLD_FAULTS`] so `Vm::run`
     /// keeps serving hot faults without blocking (review 380 finding 2296). Stores the effective
     /// wake range alongside each fault so deduplication never swallows sibling pages (review 387
     /// finding 2324).
-    #[cfg(target_os = "linux")]
-    deferred_cold_faults: std::collections::VecDeque<DeferredColdFault>,
-    #[cfg(target_os = "linux")]
-    cold_done_tx: mpsc::Sender<ColdFaultDone>,
-    #[cfg(target_os = "linux")]
-    cold_done_rx: Receiver<ColdFaultDone>,
-    regions: Vec<Region>,
-    /// Open memory cell handles; `None` only while parked inside [`Vm::handle_swap`].
-    memory: Option<MemoryHandle>,
+    deferred: std::collections::VecDeque<DeferredColdFault>,
+    done_tx: mpsc::Sender<ColdFaultDone>,
+    done_rx: Receiver<ColdFaultDone>,
+    /// Set to `true` in `Vm::drop` before aborting cold tasks so aborted guards do not ring `bell`
+    /// during teardown, while real task panics still deliver an error completion (findings 2295 &
+    /// 2310).
+    cancelled: Arc<AtomicBool>,
+    next_id: u64,
+}
+
+/// VMM event, window request, and UFFD fault dispatch state owned by [`Vm`].
+struct WindowDispatch {
     /// What the async reader task passes on: Firecracker's answers to maps, and persists.
     events: async_mpsc::Receiver<Event>,
     /// Changes to its windows, from its extent devices' streams ([`window::Window::map`]).
@@ -1174,14 +1217,51 @@ struct Vm {
     bell: Arc<Bell>,
     /// A persist that came as a map waited for its answer: served after.
     persist_due: Option<PersistAsked>,
-    /// At most one direct commit virtqueue control event that arrived while waiting for a map
-    /// answer (bounded to one outstanding RPC so a hostile peer cannot accumulate FDs).
-    commit_queue_due: Option<CommitQueueControl>,
     /// Faults read from `uffd` while waiting for a live `Map` answer (`UFFD_FEATURE_EVENT_REMAP`):
     /// served as soon as the map completes.
     #[cfg(target_os = "linux")]
     pending_faults: std::collections::VecDeque<Fault>,
     next_id: u64,
+}
+
+/// One VM's memory, served.
+///
+/// Field declaration order is load-bearing across teardown (reviews 281, 380, 387, 842, 849, 857,
+/// 858): `_live_guard` -> `incoming`/`swaps`/`writer`/`filling` (closes `uffd`) -> `commit_vq`
+/// (`slow_*` before `queues`) -> `committer` -> `reclaim` -> `cold` -> `regions`/`memory` ->
+/// `window_dispatch` -> scalars -> `runtime` -> `tenant` (last).
+struct Vm {
+    /// Unregisters this handler from `daemon.memory_backends` before `swaps` and `memory` drop.
+    /// Registered only after handshake completes (`ToVmm::Ready` sent) right before `Vm::run()`
+    /// starts polling `swaps`, so a concurrent `PromoteEphemeralCell` during handshake fails fast
+    /// with `EBUSY` instead of stalling behind an unstarted event loop (board 15775).
+    _live_guard: Option<LiveGuard>,
+    #[cfg(target_os = "linux")]
+    incoming: Option<post_copy::Incoming>,
+    /// Incoming live promotion swap requests from `PromoteEphemeralCell`.
+    swaps: Receiver<SwapRequest>,
+    /// Frames to the VM process, from this thread and the reader.
+    writer: Arc<Mutex<UnixStream>>,
+    filling: Filling,
+    /// Direct `F_DISK` commit virtqueue state (`F_COMMIT_VQ`).
+    commit_vq: CommitVqState,
+    /// Persistent worker threads for disk commits (board 14870, board 15487), spawned lazily on
+    /// first disk attach. Dropped after `Vm::drop` shuts down the socket, after `filling` closes
+    /// the userfaultfd, and after `commit_vq.queues` stop, so joining the copy worker cannot block
+    /// on a stuck guest memory read, while the flush worker still drains every already-snapshotted
+    /// async `Ordered` commit before `regions` drops `Disk`s.
+    #[cfg(target_os = "linux")]
+    committer: Option<CommitWorker>,
+    /// Background `F_DISK` private-page reclaim controller.
+    reclaim: ReclaimController,
+    /// Asynchronous cold UFFD fault pool.
+    #[cfg(target_os = "linux")]
+    cold: ColdFaultPool,
+    regions: Vec<Region>,
+    /// Open memory cell handles; `None` only while parked inside [`Vm::handle_swap`].
+    memory: Option<MemoryHandle>,
+    /// VMM event, window request, and pending fault dispatch queues.
+    window_dispatch: WindowDispatch,
     /// Whether the VM process went, which the reader says.
     gone: Arc<AtomicBool>,
     /// The VM process.
@@ -1196,31 +1276,8 @@ struct Vm {
     handshake_deadline: Option<(Instant, Duration)>,
     /// The mappings it lists at most.
     budget: Budget,
-    /// High-water cap (bytes) on private anonymous pages in an `F_DISK` window.
-    disk_private_bytes: u64,
-    /// Whether `reclaim_disk_private` waits for host/cgroup memory pressure before reclaiming down
-    /// to `disk_private_bytes` (board 15816).
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code, reason = "disks need userfaultfd"))]
-    disk_private_reclaim_on_pressure: bool,
-    /// Bounded-age cache of `governor::pid_cgroup_pressured(self.peer.pid())` (250 ms TTL) so
-    /// commit/idle loops do not resample `/proc/<pid>/cgroup` + cgroupfs on every tick (review
-    /// 461 #2935).
-    #[cfg(target_os = "linux")]
-    cgroup_pressure_cache: Option<(Instant, bool)>,
     /// Whether it said its guest memory passed its budget: said once.
     over_budget: bool,
-    /// Devices whose direct commit virtqueue failed a prior detach/sync; subsequent sync/detach
-    /// calls refuse until a fresh attach clears the entry.
-    #[cfg(target_os = "linux")]
-    failed_commit_queues: std::collections::HashSet<String>,
-    /// Final `(next_avail, next_used, dirty_pages, dirty_all)` preserved when a backend-initiated
-    /// `DetachDisk` revokes an attached commit queue before the VMM syncs/detaches it.
-    #[cfg(target_os = "linux")]
-    revoked_commit_queues: HashMap<String, (u16, u16, BTreeSet<u64>, bool)>,
-    /// Set by any `CommitVqWorker` on a fatal ring/notification error so `Vm::run` terminates the
-    /// backend cleanly rather than stranding a waiting guest.
-    #[cfg(target_os = "linux")]
-    vq_broken: Arc<AtomicBool>,
     /// Reusable dirty-run scratch buffer for `commit_disk` (kept on `Vm` rather than inside
     /// `CommitWorker` so `self.committer` stays borrowed across fault loops).
     #[cfg(target_os = "linux")]
@@ -1228,18 +1285,11 @@ struct Vm {
     /// Next per-VM monotonic `Disk::id`.
     #[cfg(target_os = "linux")]
     next_disk_id: u64,
-    /// Set to `true` in `Vm::drop` before aborting cold tasks so aborted guards do not ring `bell`
-    /// during teardown, while real task panics still deliver an error completion (findings 2295 &
-    /// 2310).
-    #[cfg(target_os = "linux")]
-    cold_cancelled: Arc<AtomicBool>,
-    #[cfg(target_os = "linux")]
-    next_cold_id: u64,
     /// Pinned `Placed` guards for arena mappings sent to a `Filling::Eager` VM, recorded before
     /// `send_map` and fenced in `Vm::drop` until the peer process exits so a disconnected eager VM
     /// retaining `MAP_PRIVATE` arena VMAs can never observe reused slab offsets (board 15421).
     eager_pinned: Vec<Placed>,
-    /// Kept near the end so `regions`, `commit_queues`, `committer`, and `memory` can spawn
+    /// Kept near the end so `regions`, `commit_vq`, `committer`, and `memory` can spawn
     /// asynchronous `OpenCell::close()` tasks during teardown while the daemon runtime is live.
     runtime: tokio::runtime::Handle,
     /// Kept last so `Daemon` (and its Tokio runtime) outlives every field dropped above.
@@ -1258,7 +1308,7 @@ impl Vm {
         diffs: Option<DiffOverlay>,
         cancel: Option<&AtomicBool>,
         source: Option<(String, Vec<u8>)>,
-    ) -> Result<Self, String> {
+    ) -> Result<Self, Error> {
         let Listening { listener, socket } = listening;
         let connect_deadline = Instant::now() + limits.connect;
         let accepted =
@@ -1270,34 +1320,36 @@ impl Vm {
         // One connection a socket: its path goes with its listener.
         drop(listener);
         remove_socket(&socket);
-        let peer = Peer::of(&stream).map_err(|err| format!("the VM process connected: {err}"))?;
+        let peer = Peer::of(&stream).map_err(|err| Error::io("the VM process connected", err))?;
         #[cfg(target_os = "linux")]
         let guest: Arc<dyn GuestMemory> = Arc::new(
-            ProcessMemory::of(&peer).map_err(|err| format!("the VM process connected: {err}"))?,
+            ProcessMemory::of(&peer).map_err(|err| Error::io("the VM process connected", err))?,
         );
         let (handshake, fds) =
             recv_within::<FromVmm>(&stream, connect_deadline, limits.connect, tenant.daemon())?;
         let FromVmm::Handshake { regions } = handshake else {
-            return Err(format!("{handshake:?} in place of a handshake"));
+            return Err(Error::protocol(format!("{handshake:?} in place of a handshake")));
         };
         let filling = match fds.len() {
             0 => Filling::Eager,
             #[cfg(target_os = "linux")]
             1 => Filling::Faults(Box::new(
                 uffd::Kernel::new(fds.into_iter().next().expect("one descriptor"))
-                    .map_err(|err| format!("its userfaultfd: {err}"))?,
+                    .map_err(|err| Error::io("its userfaultfd", err))?,
             )),
-            n => return Err(format!("{n} descriptors with the handshake")),
+            n => return Err(Error::protocol(format!("{n} descriptors with the handshake"))),
         };
         if matches!(filling, Filling::Eager) && regions.iter().any(|r| r.pmem_id.is_some()) {
             // Its windows' extents come and go as the guest maps them, its faults served here.
-            return Err("windows for a VM process with no userfaultfd (board 15017)".into());
+            return Err(Error::protocol(
+                "windows for a VM process with no userfaultfd (board 15017)",
+            ));
         }
         if regions.len() > MAX_HANDSHAKE_REGIONS {
-            return Err(format!(
+            return Err(Error::protocol(format!(
                 "{} regions in the handshake, past the limit of {MAX_HANDSHAKE_REGIONS}",
                 regions.len()
-            ));
+            )));
         }
         let ps = page_size();
         for region in &regions {
@@ -1311,12 +1363,14 @@ impl Vm {
                 || region.base_host_virt_addr.checked_add(size).is_none()
                 || region.offset.checked_add(size).is_none()
             {
-                return Err(format!("{region:?} is not of whole host pages"));
+                return Err(Error::protocol(format!("{region:?} is not of whole host pages")));
             }
             if let Some(gpa) = region.guest_phys_addr
                 && (!aligned(gpa) || gpa.checked_add(size).is_none())
             {
-                return Err(format!("{region:?} has invalid guest_phys_addr {gpa:#x}"));
+                return Err(Error::protocol(format!(
+                    "{region:?} has invalid guest_phys_addr {gpa:#x}"
+                )));
             }
         }
         // Reject overlapping guest physical address ranges when declared.
@@ -1326,7 +1380,7 @@ impl Vm {
             .collect();
         gpa_ranges.sort_unstable();
         if gpa_ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err("overlapping guest physical address ranges in handshake".into());
+            return Err(Error::protocol("overlapping guest physical address ranges in handshake"));
         }
         // Reject overlapping host virtual address ranges or guest RAM image offsets (board 15066).
         let mut virt_ranges: Vec<(u64, u64)> = regions
@@ -1335,7 +1389,7 @@ impl Vm {
             .collect();
         virt_ranges.sort_unstable();
         if virt_ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err("overlapping host virtual address ranges in handshake".into());
+            return Err(Error::protocol("overlapping host virtual address ranges in handshake"));
         }
         let mut ram_ranges: Vec<(u64, u64)> = regions
             .iter()
@@ -1344,14 +1398,14 @@ impl Vm {
             .collect();
         ram_ranges.sort_unstable();
         if ram_ranges.windows(2).any(|w| w[0].1 > w[1].0) {
-            return Err("overlapping guest RAM offsets in handshake".into());
+            return Err(Error::protocol("overlapping guest RAM offsets in handshake"));
         }
         let mut ram_end = 0u64;
         for r in regions.iter().filter(|r| r.pmem_id.is_none()) {
             let end = r
                 .offset
                 .checked_add(r.size as u64)
-                .ok_or_else(|| format!("{r:?} overflows guest RAM end"))?;
+                .ok_or_else(|| Error::protocol(format!("{r:?} overflows guest RAM end")))?;
             ram_end = ram_end.max(end);
         }
         let mut seen_pmem = std::collections::HashSet::new();
@@ -1359,17 +1413,17 @@ impl Vm {
         for r in &regions {
             if let Some(id) = r.pmem_id.as_deref() {
                 if id.is_empty() || id.len() > 255 {
-                    return Err(format!(
+                    return Err(Error::protocol(format!(
                         "handshake window ID {id:?} has invalid length {}",
                         id.len()
-                    ));
+                    )));
                 }
                 if !seen_pmem.insert(id) {
-                    return Err(format!("duplicate pmem_id {id:?} in handshake"));
+                    return Err(Error::protocol(format!("duplicate pmem_id {id:?} in handshake")));
                 }
-                total_at = total_at
-                    .checked_add(r.size as u64)
-                    .ok_or_else(|| format!("handshake window {id:?} overflows image layout"))?;
+                total_at = total_at.checked_add(r.size as u64).ok_or_else(|| {
+                    Error::protocol(format!("handshake window {id:?} overflows image layout"))
+                })?;
             }
         }
         let end = regions
@@ -1379,75 +1433,119 @@ impl Vm {
             .max()
             .unwrap_or(0);
         if end > MAX_HANDSHAKE_RAM_BYTES {
-            return Err(format!(
+            return Err(Error::protocol(format!(
                 "handshake guest RAM ends at {end:#x}, past the limit of {MAX_HANDSHAKE_RAM_BYTES:#x}"
-            ));
+            )));
         }
         if let Some(overlay) = &diffs
             && end != overlay.len
         {
-            return Err(format!(
+            return Err(Error::protocol(format!(
                 "handshake guest RAM ends at {end:#x}, expected {:#x} from diff_files",
                 overlay.len
-            ));
+            )));
         }
         let runtime = tenant.daemon().runtime().handle().clone();
         let cell = embedded.open_cell().clone();
         let blocks = open_blocks(&embedded)?;
-        let image = blocks.size().map_err(|err| format!("its image's size: {err:#}"))?;
+        let image = blocks.size().map_err(|err| Error::Storage(err.context("its image's size")))?;
         if source.is_some()
             && (image != 0 || end == 0 || diffs.is_some() || matches!(filling, Filling::Eager))
         {
-            return Err("post-copy requires a fresh image and userfaultfd".into());
+            return Err(Error::protocol("post-copy requires a fresh image and userfaultfd"));
         }
         let ram = || regions.iter().filter(|r| r.pmem_id.is_none());
         if image == 0 && end > 0 {
             // A new memory cell, a booting VM's: made its memory, of zeros.
-            blocks.resize(end).map_err(|err| format!("its image made {end} bytes: {err:#}"))?;
-            blocks.flush().map_err(|err| format!("its image made {end} bytes: {err:#}"))?;
+            blocks.resize(end).map_err(|err| {
+                Error::Storage(err.context(format!("its image made {end} bytes")))
+            })?;
+            blocks.flush().map_err(|err| {
+                Error::Storage(err.context(format!("its image made {end} bytes")))
+            })?;
         } else if let Some(past) = ram().find(|r| r.offset + r.size as u64 > image) {
-            return Err(format!("{past:?} is past its image, of {image} bytes"));
+            return Err(Error::protocol(format!("{past:?} is past its image, of {image} bytes")));
         }
         if let Some(overlay) = diffs {
             apply_diff_overlay(&blocks, &overlay)
-                .map_err(|errno| format!("applying diff_files: {errno:?}"))?;
+                .map_err(|errno| Error::cell("applying diff_files", errno))?;
         }
-        let writer = Arc::new(Mutex::new(stream.try_clone().map_err(|err| err.to_string())?));
+        let writer = Arc::new(Mutex::new(
+            stream.try_clone().map_err(|err| Error::io("cloning VM socket", err))?,
+        ));
         let (requests, windows) = mpsc::channel();
         let (swaps_tx, swaps) = mpsc::channel();
         #[cfg(target_os = "linux")]
         let (cold_done_tx, cold_done_rx) = mpsc::channel();
         #[cfg(target_os = "linux")]
         let (vq_slow_tx, vq_slow_rx) = mpsc::channel();
-        let bell = Arc::new(Bell::new().map_err(|err| format!("a pipe: {err}"))?);
+        let bell = Arc::new(Bell::new().map_err(|err| Error::io("a pipe", err))?);
         let cell_key = crate::cells::cell_dir_key(cell.path());
         let mut vm = Self {
-            tenant,
             _live_guard: None,
             #[cfg(target_os = "linux")]
             incoming: None,
             swaps,
-            memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
             writer: writer.clone(),
             filling,
+            commit_vq: CommitVqState {
+                #[cfg(target_os = "linux")]
+                slow_tx: vq_slow_tx,
+                #[cfg(target_os = "linux")]
+                slow_rx: vq_slow_rx,
+                #[cfg(target_os = "linux")]
+                queues: Vec::new(),
+                #[cfg(target_os = "linux")]
+                failed: std::collections::HashSet::new(),
+                #[cfg(target_os = "linux")]
+                revoked: HashMap::new(),
+                #[cfg(target_os = "linux")]
+                broken: Arc::new(AtomicBool::new(false)),
+                due: None,
+            },
+            #[cfg(target_os = "linux")]
+            committer: None,
+            reclaim: ReclaimController {
+                #[cfg(target_os = "linux")]
+                deferred_ops: std::collections::VecDeque::new(),
+                #[cfg(target_os = "linux")]
+                worker: ReclaimWorker::new(),
+                #[cfg(target_os = "linux")]
+                active: None,
+                #[cfg(target_os = "linux")]
+                wp: None,
+                #[cfg(target_os = "linux")]
+                turns_since_check: 0,
+                #[cfg(target_os = "linux")]
+                next_region: 0,
+                disk_private_bytes: limits.disk_private_bytes,
+                disk_private_reclaim_on_pressure: limits.disk_private_reclaim_on_pressure,
+                #[cfg(target_os = "linux")]
+                cgroup_pressure_cache: None,
+            },
+            #[cfg(target_os = "linux")]
+            cold: ColdFaultPool {
+                inflight: HashMap::new(),
+                deferred: std::collections::VecDeque::new(),
+                done_tx: cold_done_tx,
+                done_rx: cold_done_rx,
+                cancelled: Arc::new(AtomicBool::new(false)),
+                next_id: 1,
+            },
             regions: regions.into_iter().map(Region::new).collect(),
-            events: async_mpsc::channel(1).1,
-            windows: Some(windows),
-            pending_windows: std::collections::VecDeque::new(),
-            prefaults: Arc::default(),
-            registered: None,
-            bell,
-            persist_due: None,
-            commit_queue_due: None,
-            #[cfg(target_os = "linux")]
-            vq_slow_tx,
-            #[cfg(target_os = "linux")]
-            vq_slow_rx,
-            #[cfg(target_os = "linux")]
-            deferred_reclaim_ops: std::collections::VecDeque::new(),
-            #[cfg(target_os = "linux")]
-            pending_faults: std::collections::VecDeque::new(),
-            next_id: 0,
+            memory: Some(MemoryHandle::served(blocks, cell, embedded, &peer)),
+            window_dispatch: WindowDispatch {
+                events: async_mpsc::channel(1).1,
+                windows: Some(windows),
+                pending_windows: std::collections::VecDeque::new(),
+                prefaults: Arc::default(),
+                registered: None,
+                bell,
+                persist_due: None,
+                #[cfg(target_os = "linux")]
+                pending_faults: std::collections::VecDeque::new(),
+                next_id: 0,
+            },
             gone: Arc::default(),
             peer,
             #[cfg(target_os = "linux")]
@@ -1455,49 +1553,14 @@ impl Vm {
             persist_deadline: limits.persist,
             handshake_deadline: Some((connect_deadline, limits.connect)),
             budget: limits.mappings,
-            disk_private_bytes: limits.disk_private_bytes,
-            disk_private_reclaim_on_pressure: limits.disk_private_reclaim_on_pressure,
-            #[cfg(target_os = "linux")]
-            cgroup_pressure_cache: None,
             over_budget: false,
-            runtime,
-            #[cfg(target_os = "linux")]
-            commit_queues: Vec::new(),
-            #[cfg(target_os = "linux")]
-            failed_commit_queues: std::collections::HashSet::new(),
-            #[cfg(target_os = "linux")]
-            revoked_commit_queues: HashMap::new(),
-            #[cfg(target_os = "linux")]
-            vq_broken: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
-            committer: None,
-            #[cfg(target_os = "linux")]
-            reclaim_worker: ReclaimWorker::new(),
-            #[cfg(target_os = "linux")]
-            active_reclaim: None,
-            #[cfg(target_os = "linux")]
-            reclaim_wp: None,
-            #[cfg(target_os = "linux")]
-            turns_since_reclaim_check: 0,
-            #[cfg(target_os = "linux")]
-            next_reclaim_region: 0,
             #[cfg(target_os = "linux")]
             commit_runs_buf: Vec::new(),
             #[cfg(target_os = "linux")]
             next_disk_id: 1,
-            #[cfg(target_os = "linux")]
-            inflight_faults: HashMap::new(),
-            #[cfg(target_os = "linux")]
-            deferred_cold_faults: std::collections::VecDeque::new(),
             eager_pinned: Vec::new(),
-            #[cfg(target_os = "linux")]
-            cold_cancelled: Arc::new(AtomicBool::new(false)),
-            #[cfg(target_os = "linux")]
-            next_cold_id: 1,
-            #[cfg(target_os = "linux")]
-            cold_done_tx,
-            #[cfg(target_os = "linux")]
-            cold_done_rx,
+            runtime,
+            tenant,
         };
         let post_copy = source.is_some();
         #[cfg(target_os = "linux")]
@@ -1547,7 +1610,11 @@ impl Vm {
             match vm.recv_handshake_within::<FromVmm>(&stream, connect_deadline, limits.connect)?.0
             {
                 FromVmm::Mapped { id: answered } if answered == id => {}
-                answer => return Err(format!("{answer:?} in answer to listing region {index}")),
+                answer => {
+                    return Err(Error::protocol(format!(
+                        "{answer:?} in answer to listing region {index}"
+                    )));
+                }
             }
         }
         // Its windows found by its streams before any vCPU runs, so before any guest asks.
@@ -1556,22 +1623,25 @@ impl Vm {
             .collect();
         if !lens.is_empty() {
             let identity = (vm.peer.identity())
-                .map_err(|err| format!("the VM process of its windows: {err}"))?;
+                .map_err(|err| Error::io("the VM process of its windows", err))?;
             let window = window::Window::new(
                 lens,
                 vm.runtime.clone(),
                 requests,
-                vm.prefaults.clone(),
-                vm.bell.clone(),
+                vm.window_dispatch.prefaults.clone(),
+                vm.window_dispatch.bell.clone(),
             );
-            let registered = vm
-                .tenant
-                .memory_windows()
-                .register(identity, window)
-                .map_err(|err| format!("registering the VM process's windows: {err}"))?;
-            vm.registered = Some(registered.ok_or("its VM process has another memory backend")?);
+            let registered =
+                vm.tenant.memory_windows().register(identity, window).map_err(|err| {
+                    Error::internal(format!("registering the VM process's windows: {err}"))
+                })?;
+            vm.window_dispatch.registered = Some(
+                registered
+                    .ok_or_else(|| Error::protocol("its VM process has another memory backend"))?,
+            );
         }
-        vm.events = read_on(&vm.runtime, stream, vm.gone.clone(), vm.bell.clone())?;
+        vm.window_dispatch.events =
+            read_on(&vm.runtime, stream, vm.gone.clone(), vm.window_dispatch.bell.clone())?;
         if !lazy {
             vm.list_resolved()?;
         }
@@ -1585,7 +1655,7 @@ impl Vm {
             vm.tenant.daemon(),
             cell_key,
             swaps_tx,
-            vm.bell.clone(),
+            vm.window_dispatch.bell.clone(),
             vm.tenant.memory_arena().clone(),
             #[cfg(target_os = "linux")]
             post_copy::Endpoint::for_vm(&vm),
@@ -1614,7 +1684,7 @@ impl Vm {
         stream: &UnixStream,
         deadline: Instant,
         within: Duration,
-    ) -> Result<(T, Vec<File>), String> {
+    ) -> Result<(T, Vec<File>), Error> {
         #[cfg(target_os = "linux")]
         const MAX_PENDING_FAULTS: usize = 4096;
 
@@ -1622,9 +1692,9 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let filling = &self.filling;
         #[cfg(target_os = "linux")]
-        let pending_faults = &mut self.pending_faults;
+        let pending_faults = &mut self.window_dispatch.pending_faults;
 
-        protocol::recv_nonblocking::<T>(stream, |need_poll| {
+        protocol::recv_nonblocking::<T, Error>(stream, |need_poll| {
             if !need_poll {
                 return check_within(deadline, within, daemon);
             }
@@ -1636,13 +1706,13 @@ impl Vm {
                     let wait = left.min(Duration::from_millis(50)).as_millis().max(1) as i32;
                     match uffd
                         .next(wait, Some(stream.as_fd()))
-                        .map_err(|e| format!("its faults during handshake: {e}"))?
+                        .map_err(|e| Error::io("its faults during handshake", e))?
                     {
                         Next::Fault(fault) => {
                             if pending_faults.len() >= MAX_PENDING_FAULTS {
-                                return Err(format!(
+                                return Err(Error::protocol(format!(
                                     "too many pending faults ({MAX_PENDING_FAULTS}) during handshake"
-                                ));
+                                )));
                             }
                             pending_faults.push_back(fault);
                         }
@@ -1673,7 +1743,7 @@ impl Vm {
     /// Lists guest RAM region `index` at handshake: contiguous `Entry::Zeros` for all-hole
     /// top-level spans (so fresh boots and untouched restored RAM take zero UFFD faults and avoid
     /// per-node VMA fragmentation; board 15224), and `Entry::Lazy` for populated spans.
-    fn initial_ram_entries(&self, index: usize, max_entries: usize) -> Result<Vec<Entry>, String> {
+    fn initial_ram_entries(&self, index: usize, max_entries: usize) -> Result<Vec<Entry>, Error> {
         let region = &self.regions[index];
         initial_entries_for(
             self.blocks(),
@@ -1681,7 +1751,7 @@ impl Vm {
             region.described.size as u64,
             max_entries,
         )
-        .map_err(|err| format!("its image's populated ranges: {err:#}"))
+        .map_err(|err| Error::Storage(err.context("its image's populated ranges")))
     }
 
     /// Lays out `entries` over region `index`, as Firecracker will map them: what it did, to undo.
@@ -1720,7 +1790,7 @@ impl Vm {
         index: usize,
         range: Range<u64>,
         placed: Option<&Arc<Placed>>,
-    ) -> Result<(u64, block_device::PinnedRuns), String> {
+    ) -> Result<(u64, block_device::PinnedRuns), Error> {
         let ps = page_size();
         let (image, from) = self.image_of(index);
         let cell = image.cell();
@@ -1734,19 +1804,17 @@ impl Vm {
         // Pin the snapshot across `list_extent` and caller's `send_map` + `install` so concurrent
         // `Ordered` / VQ compactions cannot free an extent before installation completes (review
         // 395 findings 2399 & 2400).
-        let (runs, epoch, lease) = image
-            .blocks()
-            .runs_pinned(start, range.end - range.start)
-            .map_err(|err| format!("{err:#}"))?;
+        let (runs, epoch, lease) =
+            image.blocks().runs_pinned(start, range.end - range.start).map_err(Error::Storage)?;
         for (raw_run, raw_contents) in runs {
             for (run, contents) in overlay_discards(raw_run, raw_contents, &pending_discards) {
                 let offset = run.start - from;
                 let len = run.end - run.start;
                 if !offset.is_multiple_of(ps) || !len.is_multiple_of(ps) {
-                    return Err(format!(
+                    return Err(Error::internal(format!(
                         "image run {offset:#x}..{:#x} is not whole {ps}-byte host pages (board 14855)",
                         offset + len
-                    ));
+                    )));
                 }
                 let (extent, at) = match contents {
                     None | Some(Contents::Zeros) => {
@@ -1755,9 +1823,9 @@ impl Vm {
                     }
                     Some(Contents::Extent { extent, offset: at }) => {
                         if !at.is_multiple_of(ps) {
-                            return Err(format!(
+                            return Err(Error::internal(format!(
                                 "extent {extent:?} offset {at:#x} is not a multiple of {ps}-byte host pages (board 14855)"
-                            ));
+                            )));
                         }
                         (ExtentId { cell: extent.cell, sequence: extent.sequence }, at)
                     }
@@ -1765,8 +1833,8 @@ impl Vm {
                 if let Some(began) = began {
                     cell.guest_read(extent, at, len, began);
                 }
-                (self.list_extent(listing, cell, extent, at, len, offset, placed))
-                    .map_err(|errno| format!("{extent:?} at {at:#x}: {errno:?}"))?;
+                (self.list_extent(listing, ExtentSlice { cell, extent, at, len, offset, placed }))
+                    .map_err(|errno| Error::cell(format!("{extent:?} at {at:#x}"), errno))?;
             }
         }
         listing.coalesce_entries();
@@ -1812,8 +1880,8 @@ impl Vm {
     }
 
     fn next_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
+        self.window_dispatch.next_id += 1;
+        self.window_dispatch.next_id
     }
 
     /// Maximum host pages installed by one low-priority prefault turn so a large prefault hint
@@ -1823,14 +1891,14 @@ impl Vm {
 
     /// Serves its faults, and its persists, until the VM process goes, or the daemon drains, which
     /// lets its memory cell go: its socket shut as it goes, the VM process goes too.
-    fn run(mut self) -> Result<(), String> {
+    fn run(mut self) -> Result<(), Error> {
         while !self.gone.load(Ordering::Acquire) {
             if crate::drain::draining(self.tenant.daemon()) {
-                return Err("the daemon drains".into());
+                return Err(Error::cancelled("the daemon drains"));
             }
             #[cfg(target_os = "linux")]
-            if self.vq_broken.load(Ordering::Acquire) {
-                return Err("direct commit virtqueue failed".into());
+            if self.commit_vq.broken.load(Ordering::Acquire) {
+                return Err(Error::internal("direct commit virtqueue failed"));
             }
             // Drain every region, including pages the guest never reads.
             // Do this before the early continues below: a busy disk can
@@ -1848,8 +1916,8 @@ impl Vm {
                 continue;
             }
             #[cfg(target_os = "linux")]
-            if self.active_reclaim.is_none()
-                && let Some(op) = self.deferred_reclaim_ops.pop_front()
+            if self.reclaim.active.is_none()
+                && let Some(op) = self.reclaim.deferred_ops.pop_front()
             {
                 match op {
                     DeferredReclaimOp::VqSlow(slow) => self.serve_vq_slow_commit(slow)?,
@@ -1859,8 +1927,8 @@ impl Vm {
                 continue;
             }
             #[cfg(target_os = "linux")]
-            if self.inflight_faults.len() < MAX_INFLIGHT_COLD_FAULTS
-                && let Some(deferred) = self.deferred_cold_faults.pop_front()
+            if self.cold.inflight.len() < MAX_INFLIGHT_COLD_FAULTS
+                && let Some(deferred) = self.cold.deferred.pop_front()
             {
                 let DeferredColdFault { wake, admitted_at, work } = deferred;
                 match work {
@@ -1906,7 +1974,7 @@ impl Vm {
                                 let wake_res = self
                                     .uffd()
                                     .wake(wake.start, wake.end - wake.start)
-                                    .map_err(|err| format!("waking deferred faults: {err}"));
+                                    .map_err(|err| Error::io("waking deferred faults", err));
                                 crate::metrics::record_uffd_fault_queue(
                                     admitted_at.elapsed(),
                                     wake_res.is_err(),
@@ -1936,7 +2004,7 @@ impl Vm {
             }
             let mut did_work = copied;
             let mut persisted = false;
-            if let Some(ctrl) = self.commit_queue_due.take() {
+            if let Some(ctrl) = self.commit_vq.due.take() {
                 self.handle_commit_queue_control(ctrl)?;
                 did_work = true;
             }
@@ -1944,12 +2012,12 @@ impl Vm {
             // synchronous window request a turn before taking the next `Persist` so a steady
             // stream of `Persist` frames cannot starve F_DISK commits (review 349 #2067,
             // board 15538).
-            if let Some(asked) = self.persist_due.take() {
+            if let Some(asked) = self.window_dispatch.persist_due.take() {
                 self.persist(asked)?;
                 did_work = true;
                 persisted = true;
             } else {
-                match self.events.try_recv() {
+                match self.window_dispatch.events.try_recv() {
                     Ok(Event::Persist(asked)) => {
                         self.persist(asked)?;
                         did_work = true;
@@ -1961,7 +2029,9 @@ impl Vm {
                     }
                     // Between maps, no answer is due.
                     Ok(Event::Answer(id, _)) => {
-                        return Err(format!("an answer to map {id}, which none waited for"));
+                        return Err(Error::protocol(format!(
+                            "an answer to map {id}, which none waited for"
+                        )));
                     }
                     Err(
                         async_mpsc::error::TryRecvError::Empty
@@ -1981,7 +2051,7 @@ impl Vm {
             // window request before looping so heavy faulting or `Persist` bursts cannot starve
             // control or window work either.
             #[cfg(target_os = "linux")]
-            let did_fault = if let Some(fault) = self.pending_faults.pop_front() {
+            let did_fault = if let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
                 self.fault(fault)?;
                 did_work = true;
                 true
@@ -2003,11 +2073,11 @@ impl Vm {
                     continue;
                 }
                 if !persisted {
-                    if let Some(asked) = self.persist_due.take() {
+                    if let Some(asked) = self.window_dispatch.persist_due.take() {
                         self.persist(asked)?;
                         persisted = true;
                     } else {
-                        match self.events.try_recv() {
+                        match self.window_dispatch.events.try_recv() {
                             Ok(Event::Persist(asked)) => {
                                 self.persist(asked)?;
                                 persisted = true;
@@ -2016,9 +2086,9 @@ impl Vm {
                                 self.handle_commit_queue_control(ctrl)?;
                             }
                             Ok(Event::Answer(id, _)) => {
-                                return Err(format!(
+                                return Err(Error::protocol(format!(
                                     "an answer to map {id}, which none waited for"
-                                ));
+                                )));
                             }
                             Err(
                                 async_mpsc::error::TryRecvError::Empty
@@ -2038,7 +2108,7 @@ impl Vm {
             // conflicting commit on the actively reclaiming disk so unrelated disks' slow-path and
             // stream commits never wait behind it (review 857 #5008).
             #[cfg(target_os = "linux")]
-            if let Ok(slow) = self.vq_slow_rx.try_recv() {
+            if let Ok(slow) = self.commit_vq.slow_rx.try_recv() {
                 if self.vq_slow_conflicts_with_active_reclaim(&slow) {
                     self.park_deferred_reclaim_op(DeferredReclaimOp::VqSlow(slow));
                 } else {
@@ -2051,11 +2121,10 @@ impl Vm {
             // events are never starved by bursts of window requests (board 15132). Conflicting
             // requests on the disk with an active reclaim verification are parked in FIFO order
             // until verification completes (review 857 #5008).
-            if let Some(request) = self
-                .pending_windows
-                .pop_front()
-                .or_else(|| self.windows.as_ref().and_then(|w| w.try_recv().ok()))
-            {
+            if let Some(request) = self.window_dispatch.pending_windows.pop_front().or_else(|| {
+                // Empty or disconnected channel means no pending window request.
+                self.window_dispatch.windows.as_ref().and_then(|w| w.try_recv().ok())
+            }) {
                 #[cfg(target_os = "linux")]
                 if self.window_conflicts_with_active_reclaim(&request) {
                     self.park_deferred_reclaim_op(DeferredReclaimOp::Window(request));
@@ -2076,19 +2145,18 @@ impl Vm {
             // the bounded queue so even a large prefault range yields promptly to `Persist`,
             // swaps, faults, and sync window requests (review 318 #1843, board 15558).
             #[cfg(target_os = "linux")]
-            let has_cold_faults =
-                !self.inflight_faults.is_empty() || !self.deferred_cold_faults.is_empty();
+            let has_cold_faults = !self.cold.inflight.is_empty() || !self.cold.deferred.is_empty();
             #[cfg(not(target_os = "linux"))]
             let has_cold_faults = false;
             #[cfg(target_os = "linux")]
             let has_active_verify =
-                self.active_reclaim.is_some() || !self.deferred_reclaim_ops.is_empty();
+                self.reclaim.active.is_some() || !self.reclaim.deferred_ops.is_empty();
             #[cfg(not(target_os = "linux"))]
             let has_active_verify = false;
             let hint = if has_cold_faults || has_active_verify {
                 None
             } else {
-                self.prefaults.lock().unwrap().pop_front()
+                self.window_dispatch.prefaults.lock().unwrap().pop_front()
             };
             if let Some(hint) = hint {
                 let ps = page_size();
@@ -2102,7 +2170,7 @@ impl Vm {
                     hint.len
                 };
                 if self.prefault(&hint.device, hint.at, step).is_ok() && hint.len > step {
-                    let mut queue = self.prefaults.lock().unwrap();
+                    let mut queue = self.window_dispatch.prefaults.lock().unwrap();
                     if queue.len() < window::MAX_PREFAULT_HINTS {
                         queue.push_front(window::PrefaultHint {
                             device: hint.device,
@@ -2122,7 +2190,7 @@ impl Vm {
             // nothing due do zero procfs I/O (review 461 #2935).
             #[cfg(target_os = "linux")]
             if !has_cold_faults && !has_active_verify {
-                self.turns_since_reclaim_check = 0;
+                self.reclaim.turns_since_check = 0;
                 if let Some(index) = self.next_reclaim_disk()
                     && self.step_reclaim_disk_private(index)?
                 {
@@ -2146,7 +2214,7 @@ impl Vm {
             // Release memory-cell handles and stop speculative/VQ work immediately once the VM is
             // gone so neither the memory cell nor cold faults stay open while already-acknowledged
             // async disk commits finish draining (board 18707).
-            for queue in &mut self.commit_queues {
+            for queue in &mut self.commit_vq.queues {
                 queue.signal_stop();
             }
             self.abort_remaining_cold_faults();
@@ -2168,14 +2236,14 @@ impl Vm {
 
     /// Serves one synchronous window request, coalescing consecutive `Commit` requests for the
     /// same `(device, cell)` into one `commit_disk` barrier while preserving per-device ordering.
-    fn serve_window(&mut self, mut request: window::Request) -> Result<(), String> {
+    fn serve_window(&mut self, mut request: window::Request) -> Result<(), Error> {
         // Never coalesce from the live channel past any older parked same-device operation in
         // `deferred_reclaim_ops` (such as a parked `DetachDisk`, `Discard`, or `VqSlow`; review
         // 858 #5013).
         #[cfg(target_os = "linux")]
         let has_deferred_for_device = {
             let req_region = self.window_of(&request.device);
-            self.deferred_reclaim_ops.iter().any(|op| match op {
+            self.reclaim.deferred_ops.iter().any(|op| match op {
                 DeferredReclaimOp::Window(r) => r.device == request.device,
                 DeferredReclaimOp::VqSlow(s) => req_region == Some(s.region_index),
             })
@@ -2184,14 +2252,15 @@ impl Vm {
         let has_deferred_for_device = false;
         if matches!(request.change, window::Change::Commit { .. })
             && !has_deferred_for_device
-            && self.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
-            && self.pending_windows.iter().all(|r| r.device != request.device)
+            && self.window_dispatch.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
+            && self.window_dispatch.pending_windows.iter().all(|r| r.device != request.device)
         {
             let mut extra_answers = Vec::new();
             let mut scanned = 0usize;
             while scanned < Self::MAX_COMMIT_COALESCE_SCAN
-                && self.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
-                && let Some(Ok(next)) = self.windows.as_ref().map(Receiver::try_recv)
+                && self.window_dispatch.pending_windows.len() < Self::MAX_COMMIT_COALESCE_SCAN
+                && let Some(Ok(next)) =
+                    self.window_dispatch.windows.as_ref().map(Receiver::try_recv)
             {
                 scanned += 1;
                 #[cfg(target_os = "linux")]
@@ -2219,7 +2288,7 @@ impl Vm {
                     extra_answers.push(next.answer);
                 } else {
                     let same_device = next.device == request.device;
-                    self.pending_windows.push_back(next);
+                    self.window_dispatch.pending_windows.push_back(next);
                     if same_device {
                         break;
                     }
@@ -2234,7 +2303,7 @@ impl Vm {
     /// Temporarily releases this handler's memory cell handles so `PromoteEphemeralCell` can cut
     /// over the closed cell directory (ephemeral -> bucket-backed), then reattaches the reopened
     /// `EmbeddedCell` and rebinds every placed memory extent in the host's extent cache.
-    fn handle_swap(&mut self, req: SwapRequest) -> Result<(), String> {
+    fn handle_swap(&mut self, req: SwapRequest) -> Result<(), Error> {
         bucket_cell::buggify::probe("mem_handle_swap");
         if matches!(
             *req.slot.lock().unwrap_or_else(PoisonError::into_inner),
@@ -2299,12 +2368,12 @@ impl Vm {
         let ReopenCell { embedded, ack } = req
             .reopen
             .blocking_recv()
-            .map_err(|_| "memory cell promotion ended before reopening cell".to_owned())?;
+            .map_err(|_| Error::internal("memory cell promotion ended before reopening cell"))?;
         let embedded = match embedded {
             Ok(embedded) => embedded,
             Err(err) => {
                 // A closed channel means the receiver has gone.
-                let _ = ack.send(Err(err.clone()));
+                let _ = ack.send(Err(err.clone_diagnostic()));
                 return Err(err);
             }
         };
@@ -2313,7 +2382,7 @@ impl Vm {
             Ok(blocks) => blocks,
             Err(err) => {
                 // A closed channel means the receiver has gone.
-                let _ = ack.send(Err(err.clone()));
+                let _ = ack.send(Err(err.clone_diagnostic()));
                 return Err(err);
             }
         };
@@ -2321,7 +2390,7 @@ impl Vm {
         let rebound = self.rebind_memory_extents(&placed);
         drop(swap_hold);
         // A closed channel means the receiver has gone.
-        let _ = ack.send(rebound.clone());
+        let _ = ack.send(rebound.as_ref().map(|()| ()).map_err(Error::clone_diagnostic));
         rebound
     }
 
@@ -2362,16 +2431,15 @@ impl Vm {
     /// live default-arena `CachedExtent` so future refills use the reopened cell while `Placed`
     /// retains the original handle for balanced `unplace`/`unplace_pinned` (hotbed review 409
     /// #2504).
-    fn rebind_memory_extents(&mut self, placed: &[Arc<CachedExtent>]) -> Result<(), String> {
+    fn rebind_memory_extents(&mut self, placed: &[Arc<CachedExtent>]) -> Result<(), Error> {
         let cell = self.cell().clone();
         let mut promoted_rebinds: HashMap<usize, Arc<CachedExtent>> = HashMap::new();
         for cached in placed {
             let extent = cached.extent();
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
-            let current = self
-                .runtime
-                .block_on(cell.rebind_cached(extent))
-                .map_err(|errno| format!("rebinding cached memory extent {extent:?}: {errno:?}"))?;
+            let current = self.runtime.block_on(cell.rebind_cached(extent)).map_err(|errno| {
+                Error::cell(format!("rebinding cached memory extent {extent:?}"), errno)
+            })?;
             let live = if Arc::ptr_eq(&current, cached) {
                 // `rebind_cached` matched `cached` directly; follow `current()` once in case a
                 // public promotion occurred after `rebind_cached` released the cache lock (hotbed
@@ -2381,16 +2449,16 @@ impl Vm {
                 // Otherwise `current` must be the default-arena entry `cached` was promoted into.
                 let expected = cached.current();
                 if !Arc::ptr_eq(&current, &expected) {
-                    return Err(format!(
+                    return Err(Error::internal(format!(
                         "cached memory extent {extent:?} was revoked or replaced during live promotion"
-                    ));
+                    )));
                 }
                 current
             };
             if cached.is_revoked() || live.is_revoked() {
-                return Err(format!(
+                return Err(Error::internal(format!(
                     "cached memory extent {extent:?} was revoked or replaced during live promotion"
-                ));
+                )));
             }
             if !Arc::ptr_eq(cached, &live) {
                 promoted_rebinds.insert(Arc::as_ptr(cached) as usize, live);
@@ -2430,7 +2498,7 @@ impl Vm {
     /// uncommitted `discard_disk` calls or in-flight/failed `commit_disk` state that only an
     /// explicit `commit_disk` may commit (board 15227). One that passes it still is mapped all the
     /// same, said once: the host's `vm.max_map_count` is too small for the VM.
-    fn map_node(&mut self, index: usize, node: u64) -> Result<Range<u64>, String> {
+    fn map_node(&mut self, index: usize, node: u64) -> Result<Range<u64>, Error> {
         let described = self.regions[index].described.clone();
         let (blocks, image_start) = self.image_of(index);
         // A disk's mappings are its VM's windows' (board 14870).
@@ -2444,9 +2512,9 @@ impl Vm {
         let start = (node * node_bytes).max(image_start);
         let end = ((node + 1) * node_bytes).min(region_end);
         if start >= end {
-            return Err(format!(
+            return Err(Error::protocol(format!(
                 "node {node} range {start:#x}..{end:#x} lies outside region {index} ({image_start:#x}..{region_end:#x})"
-            ));
+            )));
         }
         let (from, to) = (start - image_start, end - image_start);
         let is_disk = self.regions[index].disk().is_some();
@@ -2576,7 +2644,7 @@ impl Vm {
         node: u64,
         range: Range<u64>,
         from: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         self.check_image_healthy(index, &format!("materializing node {node}"))?;
         let (blocks, _) = self.image_of(index);
         // Snapshot effective discards BEFORE reading `blocks` so a concurrent async discard flush
@@ -2584,11 +2652,14 @@ impl Vm {
         let pending_discards = self.effective_pending_discards(index);
         let len = (range.end - range.start) as usize;
         let mut bytes = vec![0u8; len];
-        let read = blocks
-            .read(range.start, &mut bytes)
-            .map_err(|err| format!("reading disk node at {:#x}: {err:#}", range.start))?;
+        let read = blocks.read(range.start, &mut bytes).map_err(|err| {
+            Error::Storage(err.context(format!("reading disk node at {:#x}", range.start)))
+        })?;
         if read != len {
-            return Err(format!("{read} bytes of disk node at {:#x}, of {len}", range.start));
+            return Err(Error::internal(format!(
+                "{read} bytes of disk node at {:#x}, of {len}",
+                range.start
+            )));
         }
         if !pending_discards.is_empty() {
             zero_discarded_bytes(range.start, &mut bytes, &pending_discards);
@@ -2610,7 +2681,7 @@ impl Vm {
         node: u64,
         from: u64,
         bytes: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let ps = page_size();
         let len = bytes.len();
         let base = self.regions[index].described.base_host_virt_addr;
@@ -2643,12 +2714,17 @@ impl Vm {
                         Ok(()) => {}
                         Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                         Err(err) => {
-                            return Err(format!("installing disk page {address:#x}: {err}"));
+                            return Err(Error::io(
+                                format!("installing disk page {address:#x}"),
+                                err,
+                            ));
                         }
                     }
                 }
             }
-            Err(err) => return Err(format!("installing disk node {:#x}: {err}", base + from)),
+            Err(err) => {
+                return Err(Error::io(format!("installing disk node {:#x}", base + from), err));
+            }
         }
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from, from + len as u64);
@@ -2660,20 +2736,12 @@ impl Vm {
         self.check_image_healthy(index, &format!("materializing node {node}"))
     }
 
-    /// Lists `len` bytes of extent `extent` of `cell`'s, from its byte `at`, mapped at `offset` in
-    /// a region: its parts placed, each a file entry of its arena, the pieces they map held by
-    /// `placed` if a window's; what of `len` is past the extent, zeros.
-    #[allow(clippy::too_many_arguments)]
-    fn list_extent(
-        &self,
-        listing: &mut Listing,
-        cell: &ImageSource,
-        extent: ExtentId,
-        at: u64,
-        len: u64,
-        offset: u64,
-        placed: Option<&Arc<Placed>>,
-    ) -> Result<(), Errno> {
+    /// Lists `slice.len` bytes of extent `slice.extent` of `slice.cell`, from byte `slice.at`,
+    /// mapped at `slice.offset` in a region: its parts placed, each a file entry of its arena, the
+    /// pieces they map held by `slice.placed` if a window's; what of `slice.len` is past the
+    /// extent, zeros.
+    fn list_extent(&self, listing: &mut Listing, slice: ExtentSlice<'_>) -> Result<(), Errno> {
+        let ExtentSlice { cell, extent, at, len, offset, placed } = slice;
         let ps = page_size();
         // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let (cached, within) = self.runtime.block_on(cell.extent_for_list(extent, at, len))?;
@@ -2747,7 +2815,7 @@ impl Vm {
         index: usize,
         entries: Vec<Entry>,
         fds: &[RawFd],
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let id = self.next_id();
         let map = ToVmm::Map { id, region: index, entries };
         let (deadline, within) =
@@ -2762,7 +2830,7 @@ impl Vm {
     /// Sends Firecracker a map of `entries` over region `index`, naming `fds`, and waits for it to
     /// be applied. Splits into multiple frames if expanded entries or referenced fds exceed the
     /// protocol frame bounds (`ToVmm::MAX`, `MAX_FDS`; review 268 finding 1481).
-    fn send_map(&mut self, index: usize, entries: Vec<Entry>, fds: &[RawFd]) -> Result<(), String> {
+    fn send_map(&mut self, index: usize, entries: Vec<Entry>, fds: &[RawFd]) -> Result<(), Error> {
         // Check once before splitting frames: a late conflict must not publish a prefix.
         #[cfg(target_os = "linux")]
         if let (Some(disk), Some(worker)) = (self.regions[index].disk(), &self.committer) {
@@ -2810,7 +2878,7 @@ impl Vm {
     /// change is of no window or not whole pages of it, or an extent fails to be placed, nothing
     /// changed then; failed with `EIO` if the VM process refuses the map, which ends the backend,
     /// as a map of guest memory refused does.
-    fn window(&mut self, request: window::Request) -> Result<(), String> {
+    fn window(&mut self, request: window::Request) -> Result<(), Error> {
         self.window_with_extra(request, Vec::new())
     }
 
@@ -2818,10 +2886,10 @@ impl Vm {
         &mut self,
         request: window::Request,
         extra_answers: Vec<tokio::sync::oneshot::Sender<Result<u64, Errno>>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let window::Request { device, cell, change, answer } = request;
 
-        let unit = |res: Result<Result<(), Errno>, String>| res.map(|inner| inner.map(|()| 0));
+        let unit = |res: Result<Result<(), Errno>, Error>| res.map(|inner| inner.map(|()| 0));
         let changed = match (change, cell.live_cell()) {
             (window::Change::Disk { read_only }, _) => self.attach_disk(&device, &cell, read_only),
             (window::Change::DetachDisk, _) => unit(self.detach_disk(&device, &cell)),
@@ -2878,42 +2946,45 @@ impl Vm {
     /// userfaultfd while waiting: an atomic `mremap` with `UFFD_FEATURE_EVENT_REMAP` blocks in
     /// Firecracker until its `UFFD_EVENT_REMAP` is read, and any concurrent page faults are queued
     /// in `pending_faults` up to `MAX_PENDING_FAULTS`.
-    fn answered(&mut self, id: u64, deadline: Instant) -> Result<(), String> {
+    fn answered(&mut self, id: u64, deadline: Instant) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         const MAX_PENDING_FAULTS: usize = 4096;
 
         loop {
             if crate::drain::draining(self.tenant.daemon()) {
-                return Err("the daemon drains".into());
+                return Err(Error::cancelled("the daemon drains"));
             }
             let Some(left) = deadline.checked_duration_since(std::time::Instant::now()) else {
-                return Err(format!("no answer to map {id}"));
+                return Err(Error::timeout(format!("no answer to map {id}")));
             };
-            match self.events.try_recv() {
+            match self.window_dispatch.events.try_recv() {
                 Ok(Event::Answer(answered, result)) if answered == id => return result,
                 Ok(Event::Answer(answered, _)) => {
-                    return Err(format!("an answer to map {answered}, waiting for {id}'s"));
+                    return Err(Error::protocol(format!(
+                        "an answer to map {answered}, waiting for {id}'s"
+                    )));
                 }
                 // Served once this map is done; a second concurrent persist is a protocol violation.
                 Ok(Event::Persist(asked)) => {
-                    if self.persist_due.is_some() {
-                        return Err("a second persist while one is already pending".into());
+                    if self.window_dispatch.persist_due.is_some() {
+                        return Err(Error::protocol(
+                            "a second persist while one is already pending",
+                        ));
                     }
-                    self.persist_due = Some(asked);
+                    self.window_dispatch.persist_due = Some(asked);
                     continue;
                 }
                 Ok(Event::CommitQueue(ctrl)) => {
-                    if self.commit_queue_due.is_some() {
-                        return Err(
-                            "a second commit queue control request while one is already pending"
-                                .into(),
-                        );
+                    if self.commit_vq.due.is_some() {
+                        return Err(Error::protocol(
+                            "a second commit queue control request while one is already pending",
+                        ));
                     }
-                    self.commit_queue_due = Some(ctrl);
+                    self.commit_vq.due = Some(ctrl);
                     continue;
                 }
                 Err(async_mpsc::error::TryRecvError::Disconnected) => {
-                    return Err("the VM process went".into());
+                    return Err(Error::peer_gone("the VM process went"));
                 }
                 Err(async_mpsc::error::TryRecvError::Empty) => {}
             }
@@ -2921,30 +2992,35 @@ impl Vm {
                 #[cfg(target_os = "linux")]
                 Filling::Faults(uffd) => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
-                    match uffd
-                        .next(wait_ms, Some(self.bell.fd()))
-                        .map_err(|e| format!("its faults while waiting for map {id}: {e}"))?
-                    {
+                    match uffd.next(wait_ms, Some(self.window_dispatch.bell.fd())).map_err(|e| {
+                        Error::io(format!("its faults while waiting for map {id}"), e)
+                    })? {
                         Next::Fault(fault) => {
-                            if self.pending_faults.len() >= MAX_PENDING_FAULTS {
-                                return Err(format!(
+                            if self.window_dispatch.pending_faults.len() >= MAX_PENDING_FAULTS {
+                                return Err(Error::protocol(format!(
                                     "too many pending faults ({MAX_PENDING_FAULTS}) while waiting for map {id}"
-                                ));
+                                )));
                             }
-                            self.pending_faults.push_back(fault);
+                            self.window_dispatch.pending_faults.push_back(fault);
                         }
-                        Next::Also => self.bell.answer(),
+                        Next::Also => self.window_dispatch.bell.answer(),
                         Next::Nothing => {}
                     }
                 }
                 #[cfg(target_os = "linux")]
                 Filling::Closed => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
-                    self.bell.wait(wait_ms).map_err(|err| format!("its bell: {err}"))?;
+                    self.window_dispatch
+                        .bell
+                        .wait(wait_ms)
+                        .map_err(|err| Error::io("its bell", err))?;
                 }
                 Filling::Eager => {
                     let wait_ms = (left.as_millis().min(50) as i32).max(1);
-                    self.bell.wait(wait_ms).map_err(|err| format!("its bell: {err}"))?;
+                    self.window_dispatch
+                        .bell
+                        .wait(wait_ms)
+                        .map_err(|err| Error::io("its bell", err))?;
                 }
             }
         }
@@ -2963,13 +3039,13 @@ impl Drop for Vm {
     fn drop(&mut self) {
         #[cfg(target_os = "linux")]
         {
-            for queue in &mut self.commit_queues {
+            for queue in &mut self.commit_vq.queues {
                 queue.signal_stop();
             }
             // Drain parked reclaim ops and unread slow VQ requests before dropping `commit_queues`,
             // releasing any parked window's `Arc<OpenCell>` asynchronously on `self.runtime` and
             // waking waiting `CommitVqWorker` threads via `reply_bell` (review 858 #5012, #5015).
-            while let Some(op) = self.deferred_reclaim_ops.pop_front() {
+            while let Some(op) = self.reclaim.deferred_ops.pop_front() {
                 match op {
                     DeferredReclaimOp::VqSlow(slow) => slow.reply(Err(Errno::EIO)),
                     DeferredReclaimOp::Window(req) => {
@@ -2979,22 +3055,22 @@ impl Drop for Vm {
                     }
                 }
             }
-            while let Ok(slow) = self.vq_slow_rx.try_recv() {
+            while let Ok(slow) = self.commit_vq.slow_rx.try_recv() {
                 slow.reply(Err(Errno::EIO));
             }
             self.abort_remaining_cold_faults();
-            while self.cold_done_rx.try_recv().is_ok() {}
+            while self.cold.done_rx.try_recv().is_ok() {}
         }
         // Unregister windows and drain any queued window requests early, releasing every borrowed
         // `Arc<OpenCell>` asynchronously on `self.runtime` if its `GUEST_STREAM` caller already
         // closed concurrently (board 15747).
-        drop(self.registered.take());
-        while let Some(req) = self.pending_windows.pop_front() {
+        drop(self.window_dispatch.registered.take());
+        while let Some(req) = self.window_dispatch.pending_windows.pop_front() {
             drop(req.cell);
             // A closed channel means the receiver has gone.
             let _ = req.answer.send(Err(Errno::EIO));
         }
-        if let Some(windows) = self.windows.take() {
+        if let Some(windows) = self.window_dispatch.windows.take() {
             while let Ok(req) = windows.try_recv() {
                 drop(req.cell);
                 // A closed channel means the receiver has gone.
@@ -3234,15 +3310,17 @@ fn read_on(
     stream: UnixStream,
     gone: Arc<AtomicBool>,
     bell: Arc<Bell>,
-) -> Result<async_mpsc::Receiver<Event>, String> {
+) -> Result<async_mpsc::Receiver<Event>, Error> {
     stream
         .set_nonblocking(true)
-        .map_err(|err| format!("setting VM memory backend socket non-blocking: {err}"))?;
+        .map_err(|err| Error::io("setting VM memory backend socket non-blocking", err))?;
     let _enter = runtime.enter();
     // SAFETY: `AsyncFd` owns `stream`, so the descriptor stays open until `AsyncFd` drops
     // and deregisters it from the reactor.
-    let afd = unsafe { AsyncFd::register_with_interest(stream, Interest::READABLE) }
-        .map_err(|err| format!("registering VM memory backend socket with reactor: {err}"))?;
+    let afd =
+        unsafe { AsyncFd::register_with_interest(stream, Interest::READABLE) }.map_err(|err| {
+            Error::io("registering VM memory backend socket with reactor", err.into())
+        })?;
     let (events, passed) = async_mpsc::channel(4);
     runtime.spawn(async move {
         loop {
@@ -3256,7 +3334,7 @@ fn read_on(
             };
             let event = match message {
                 FromVmm::Mapped { id } => Event::Answer(id, Ok(())),
-                FromVmm::MapRefused { id, error } => Event::Answer(id, Err(error)),
+                FromVmm::MapRefused { id, error } => Event::Answer(id, Err(Error::protocol(error))),
                 FromVmm::Persist { id, private: None } if fds.is_empty() => {
                     Event::Persist(PersistAsked { id, private: None })
                 }
@@ -3424,14 +3502,15 @@ const MEMORY_CELL_MAX_CACHED_NODES: usize = 64;
 
 /// Opens a fresh [`BlockDevice`] view over `embedded`'s cell, discarding any uncommitted writes
 /// from an earlier handle.
-pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
-    let device =
-        embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
+pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, Error> {
+    let device = embedded
+        .device()
+        .map_err(|err| Error::Storage(err.context("its memory cell as a device")))?;
     let blocks = BlockDevice::open(
         extent_device::DeviceHolder::new(device),
         block_device::Options::default(),
     )
-    .map_err(|err| format!("its memory cell's image: {err:#}"))?;
+    .map_err(|err| Error::Storage(err.context("its memory cell's image")))?;
     blocks.set_max_cached_nodes(MEMORY_CELL_MAX_CACHED_NODES);
     Ok(blocks)
 }
@@ -3439,14 +3518,15 @@ pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevic
 /// Opens a read-only [`BlockDevice`] view of `embedded`'s last committed root without running
 /// orphan recovery or flushing the cell, safe alongside active `BlockDevice::stage()` batches
 /// (review 300 finding 1752, board 15626 #15627).
-fn open_blocks_read_only(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, String> {
-    let device =
-        embedded.device().map_err(|err| format!("its memory cell as a device: {err:#}"))?;
+fn open_blocks_read_only(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, Error> {
+    let device = embedded
+        .device()
+        .map_err(|err| Error::Storage(err.context("its memory cell as a device")))?;
     let blocks = BlockDevice::open_read_only(
         extent_device::DeviceHolder::new(device),
         block_device::Options::default(),
     )
-    .map_err(|err| format!("its memory cell's committed image: {err:#}"))?;
+    .map_err(|err| Error::Storage(err.context("its memory cell's committed image")))?;
     blocks.set_max_cached_nodes(MEMORY_CELL_MAX_CACHED_NODES);
     Ok(blocks)
 }
@@ -3461,7 +3541,7 @@ fn keep_sent_pages(
     blocks: &BlockDevice,
     pages: PrivatePages,
     file: &File,
-) -> Result<Kept, String> {
+) -> Result<Kept, Error> {
     let ps = page_size();
     let end =
         regions.iter().map(|r| r.described.offset + r.described.size as u64).max().unwrap_or(0);
@@ -3484,7 +3564,7 @@ fn keep_sent_pages(
         region_of(&run)?;
         Ok(())
     })
-    .map_err(|err| format!("its private pages: {err}"))?;
+    .map_err(|err| Error::io("its private pages", err))?;
 
     // Pass 2: stream runs and write pages into `blocks`, staging every `DIFF_WINDOW` so
     // `BlockDevice`'s uncommitted dirty-page map stays bounded on large VMs.
@@ -3512,7 +3592,7 @@ fn keep_sent_pages(
         kept.nodes.extend(nodes.map(|node| (index, node)));
         Ok(())
     })
-    .map_err(|err| format!("its private pages: {err}"))?;
+    .map_err(|err| Error::io("its private pages", err))?;
     Ok(kept)
 }
 
@@ -3532,35 +3612,35 @@ fn accept_within(
     within: Duration,
     daemon: &crate::Daemon,
     cancel: Option<&AtomicBool>,
-) -> Result<UnixStream, String> {
+) -> Result<UnixStream, Error> {
     let mut poll = libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 };
     loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err("memory listener cancelled before VM connected".into());
+            return Err(Error::cancelled("memory listener cancelled before VM connected"));
         }
         if crate::drain::draining(daemon) {
-            return Err("the daemon drains".into());
+            return Err(Error::cancelled("the daemon drains"));
         }
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err(format!("no VM process connected within {within:?}"));
+            return Err(Error::timeout(format!("no VM process connected within {within:?}")));
         }
         let wait = left.min(Duration::from_millis(50)).as_millis() as i32;
         // SAFETY: Polls the listener's descriptor, which it holds.
         if unsafe { libc::poll(&mut poll, 1, wait) } > 0 {
-            let (stream, _) = listener.accept().map_err(|err| format!("accepting: {err}"))?;
+            let (stream, _) = listener.accept().map_err(|err| Error::io("accepting", err))?;
             return Ok(stream);
         }
     }
 }
 
 /// Checks that the daemon is not draining and `deadline` has not elapsed yet.
-fn check_within(deadline: Instant, within: Duration, daemon: &crate::Daemon) -> Result<(), String> {
+fn check_within(deadline: Instant, within: Duration, daemon: &crate::Daemon) -> Result<(), Error> {
     if crate::drain::draining(daemon) {
-        return Err("the daemon drains".into());
+        return Err(Error::cancelled("the daemon drains"));
     }
     if deadline.saturating_duration_since(Instant::now()).is_zero() {
-        return Err(format!("VM handshake timed out after {within:?}"));
+        return Err(Error::timeout(format!("VM handshake timed out after {within:?}")));
     }
     Ok(())
 }
@@ -3573,7 +3653,7 @@ fn poll_stream_within(
     deadline: Instant,
     within: Duration,
     daemon: &crate::Daemon,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let mut poll = libc::pollfd { fd: stream.as_raw_fd(), events, revents: 0 };
     loop {
         check_within(deadline, within, daemon)?;
@@ -3588,7 +3668,7 @@ fn poll_stream_within(
         if rc < 0 {
             let err = std::io::Error::last_os_error();
             if err.kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("polling VM socket: {err}"));
+                return Err(Error::io("polling VM socket", err));
             }
         }
     }
@@ -3602,8 +3682,8 @@ fn recv_within<T: serde::de::DeserializeOwned + protocol::Message>(
     deadline: Instant,
     within: Duration,
     daemon: &crate::Daemon,
-) -> Result<(T, Vec<File>), String> {
-    protocol::recv_nonblocking::<T>(stream, |need_poll| {
+) -> Result<(T, Vec<File>), Error> {
+    protocol::recv_nonblocking::<T, Error>(stream, |need_poll| {
         if need_poll {
             poll_stream_within(stream, libc::POLLIN, deadline, within, daemon)
         } else {
@@ -3622,8 +3702,8 @@ fn send_within<T: serde::Serialize + protocol::Message>(
     deadline: Instant,
     within: Duration,
     daemon: &crate::Daemon,
-) -> Result<(), String> {
-    protocol::send_nonblocking(stream, msg, fds, |need_poll| {
+) -> Result<(), Error> {
+    protocol::send_nonblocking::<T, Error>(stream, msg, fds, |need_poll| {
         if need_poll {
             poll_stream_within(stream, libc::POLLOUT, deadline, within, daemon)
         } else {
@@ -3642,16 +3722,21 @@ fn remove_socket(socket: &std::path::Path) {
 
 /// Writes the bytes `range` of image `blocks` again, as they are, and commits them: one run of new
 /// extents' blocks, its holes' zeros too, where the runs were many (board 14703).
-fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), String> {
+fn rewrite(blocks: &BlockDevice, range: Range<u64>) -> Result<(), Error> {
     let mut bytes = vec![0; (range.end - range.start) as usize];
-    let read = (blocks.read(range.start, &mut bytes))
-        .map_err(|err| format!("reading its image at {:#x}: {err:#}", range.start))?;
+    let read = (blocks.read(range.start, &mut bytes)).map_err(|err| {
+        Error::Storage(err.context(format!("reading its image at {:#x}", range.start)))
+    })?;
     if read != bytes.len() {
-        return Err(format!("{read} bytes of its image at {:#x}, of {}", range.start, bytes.len()));
+        return Err(Error::internal(format!(
+            "{read} bytes of its image at {:#x}, of {}",
+            range.start,
+            bytes.len()
+        )));
     }
-    (blocks.write(range.start, &bytes))
-        .and_then(|()| blocks.flush())
-        .map_err(|err| format!("writing its image at {:#x} again: {err:#}", range.start))
+    (blocks.write(range.start, &bytes)).and_then(|()| blocks.flush()).map_err(|err| {
+        Error::Storage(err.context(format!("writing its image at {:#x} again", range.start)))
+    })
 }
 
 #[cfg(test)]

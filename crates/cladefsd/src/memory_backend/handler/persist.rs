@@ -16,23 +16,25 @@ pub(super) struct PersistAsked {
 /// A failed root commit is indeterminate. The old handle refuses rollback, and only
 /// reopening can tell which root was committed. Before that point, free staged extents
 /// so a later persist cannot publish bytes from the failed attempt (board 15220).
-pub(super) fn rollback_persist(blocks: &BlockDevice, error: &str) -> Result<(), String> {
+pub(super) fn rollback_persist(blocks: &BlockDevice, error: &Error) -> Result<(), Error> {
     if blocks.is_failed() {
         log::error!("cladefsd: reopening memory after uncertain root commit: {error}");
         return Ok(());
     }
-    blocks
-        .abort_staged()
-        .map_err(|abort| format!("persist failed: {error}, rolling back staged memory: {abort:#}"))
+    blocks.abort_staged().map_err(|abort| {
+        Error::Storage(
+            abort.context(format!("persist failed: {error}, rolling back staged memory")),
+        )
+    })
 }
 
 /// Outcome of a failed persist step: `Recoverable` reopens the memory image and reports an error
 /// JSON while keeping the VM running; `Fatal` tears down the backend so the VM cannot resume with
 /// corrupted memory (board 15170).
 pub(super) enum PersistError {
-    Recoverable(String),
+    Recoverable(Error),
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    Fatal(String),
+    Fatal(Error),
 }
 
 /// What a persist wrote of a VM's private pages into its image: the nodes of guest memory they
@@ -51,9 +53,9 @@ pub(super) fn keep_private_pages(
     regions: &[Region],
     blocks: &BlockDevice,
     abort: &AtomicBool,
-) -> Result<Kept, String> {
+) -> Result<Kept, Error> {
     let ps = page_size();
-    let pagemap = guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
+    let pagemap = guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
     let mut kept = Kept { nodes: BTreeSet::new() };
     let mut buf = vec![0u8; PERSIST_CHUNK];
     // Stage every `DIFF_WINDOW` (16 MiB) of guest pages written so `BlockDevice`'s uncommitted
@@ -62,7 +64,7 @@ pub(super) fn keep_private_pages(
     let mut staged_bytes = 0u64;
     for (index, region) in regions.iter().enumerate() {
         if abort.load(Ordering::Acquire) {
-            return Err("persist scan aborted".into());
+            return Err(Error::cancelled("persist scan aborted"));
         }
         // Pmem windows (attached disks or unattached) are not part of the VM's memory cell.
         if region.is_window() {
@@ -72,26 +74,28 @@ pub(super) fn keep_private_pages(
         let base = described.base_host_virt_addr;
         let runs = pagemap
             .runs(base, base + described.size as u64)
-            .map_err(|err| format!("scanning its pagemap: {err}"))?;
+            .map_err(|err| Error::io("scanning its pagemap", err))?;
         // A pagemap of a process gone scans as empty.
-        peer.check().map_err(|err| format!("scanning its pagemap: {err}"))?;
+        peer.check().map_err(|err| Error::io("scanning its pagemap", err))?;
         for run in runs {
             let mut at = run.start;
             while at < run.end {
                 if abort.load(Ordering::Acquire) {
-                    return Err("persist scan aborted".into());
+                    return Err(Error::cancelled("persist scan aborted"));
                 }
                 let bytes = &mut buf[..(run.end - at).min(PERSIST_CHUNK as u64) as usize];
                 (guest.read(at, bytes))
-                    .map_err(|err| format!("reading its memory at {at:#x}: {err}"))?;
+                    .map_err(|err| Error::io(format!("reading its memory at {at:#x}"), err))?;
                 if abort.load(Ordering::Acquire) {
-                    return Err("persist scan aborted".into());
+                    return Err(Error::cancelled("persist scan aborted"));
                 }
                 write_pages(blocks, region.image_at + (at - base), bytes, ps)?;
                 at += bytes.len() as u64;
                 staged_bytes += bytes.len() as u64;
                 if staged_bytes >= DIFF_WINDOW {
-                    blocks.stage().map_err(|err| format!("staging persisted memory: {err:#}"))?;
+                    blocks
+                        .stage()
+                        .map_err(|err| Error::Storage(err.context("staging persisted memory")))?;
                     staged_bytes = 0;
                 }
             }
@@ -115,7 +119,7 @@ impl Vm {
     /// layout, and the record of what its windows map with them ([`record`], board 14696), which
     /// a VM restored from the version maps its windows from; then each range of them mapped anew
     /// from the image, shared again, as its windows' budget allows.
-    pub(super) fn persist(&mut self, asked: PersistAsked) -> Result<(), String> {
+    pub(super) fn persist(&mut self, asked: PersistAsked) -> Result<(), Error> {
         #[cfg(target_os = "linux")]
         if self.incoming.is_some() {
             let result = serde_json::json!({"error": "RAM transfer still in progress"});
@@ -124,17 +128,17 @@ impl Vm {
                 &ToVmm::Persisted { id: asked.id, result },
                 &[],
             )
-            .map_err(|err| err.to_string());
+            .map_err(|err| Error::protocol(err.to_string()));
         }
         let _deadline =
             Deadline::arm(&self.runtime, &self.peer, &self.writer, self.persist_deadline)
-                .map_err(|err| format!("a persist's deadline: {err}"))?;
+                .map_err(|err| Error::io("a persist's deadline", err))?;
         // Pause attached direct commit queues, drain any in-flight cold faults, and drain queued
         // async `Ordered` disk commits before persist-time faults or `keep_private` scan memory or
         // read disk `BlockDevice`s.
         #[cfg(target_os = "linux")]
         let paused_regions: Vec<usize> =
-            self.commit_queues.iter().map(|q| q.region_index).collect();
+            self.commit_vq.queues.iter().map(|q| q.region_index).collect();
         #[cfg(target_os = "linux")]
         {
             self.settle_active_reclaim()?;
@@ -165,11 +169,11 @@ impl Vm {
         persisted
     }
 
-    pub(super) fn persist_inner(&mut self, asked: PersistAsked) -> Result<(), String> {
+    pub(super) fn persist_inner(&mut self, asked: PersistAsked) -> Result<(), Error> {
         let PersistAsked { id, private } = asked;
         let committed = self.keep_private(private).and_then(|kept| {
             self.blocks().flush().map_err(|err| {
-                PersistError::Recoverable(format!("committing its image: {err:#}"))
+                PersistError::Recoverable(Error::Storage(err.context("committing its image")))
             })?;
             Ok(kept)
         });
@@ -183,8 +187,9 @@ impl Vm {
                     let woken = self.map_node(index, node)?;
                     #[cfg(target_os = "linux")]
                     if let Filling::Faults(uffd) = &self.filling {
-                        uffd.wake(woken.start, woken.end - woken.start)
-                            .map_err(|err| format!("waking persisted node {node}: {err}"))?;
+                        uffd.wake(woken.start, woken.end - woken.start).map_err(|err| {
+                            Error::io(format!("waking persisted node {node}"), err)
+                        })?;
                     }
                     #[cfg(not(target_os = "linux"))]
                     let _ = woken;
@@ -193,7 +198,7 @@ impl Vm {
                     Ok(version) => version,
                     Err(err) => {
                         log::error!("cladefsd: persisting a VM's memory: {err}");
-                        serde_json::json!({ "error": err })
+                        serde_json::json!({ "error": err.to_string() })
                     }
                 }
             }
@@ -206,11 +211,12 @@ impl Vm {
                 rollback_persist(self.blocks(), &err)?;
                 let fresh = open_blocks(&self.memory().embedded)?;
                 self.memory.as_mut().expect("memory cell attached").blocks = fresh;
-                serde_json::json!({ "error": err })
+                serde_json::json!({ "error": err.to_string() })
             }
         };
         let persisted = ToVmm::Persisted { id, result };
-        protocol::send(&self.writer.lock().unwrap(), &persisted, &[]).map_err(|err| err.to_string())
+        protocol::send(&self.writer.lock().unwrap(), &persisted, &[])
+            .map_err(|err| Error::protocol(err.to_string()))
     }
 
     /// Writes its private pages into its image ([`Kept`]): read here, from a VM process whose faults
@@ -223,18 +229,20 @@ impl Vm {
             #[cfg(target_os = "linux")]
             (Filling::Faults(_), None) => self.keep_private_pages_serving_faults(),
             #[cfg(target_os = "linux")]
-            (Filling::Faults(_), Some(_)) => Err(PersistError::Recoverable(
-                "private pages sent by a VM process whose memory is read here".into(),
-            )),
+            (Filling::Faults(_), Some(_)) => Err(PersistError::Recoverable(Error::protocol(
+                "private pages sent by a VM process whose memory is read here",
+            ))),
             #[cfg(target_os = "linux")]
-            (Filling::Closed, _) => Err(PersistError::Fatal("userfaultfd closed (VM gone)".into())),
+            (Filling::Closed, _) => {
+                Err(PersistError::Fatal(Error::peer_gone("userfaultfd closed (VM gone)")))
+            }
             (Filling::Eager, Some((pages, file))) => {
                 keep_sent_pages(&self.regions, self.blocks(), pages, &file)
                     .map_err(PersistError::Recoverable)
             }
-            (Filling::Eager, None) => Err(PersistError::Recoverable(
-                "a persist without its private pages, from a VM process that sends them".into(),
-            )),
+            (Filling::Eager, None) => Err(PersistError::Recoverable(Error::protocol(
+                "a persist without its private pages, from a VM process that sends them",
+            ))),
         }
     }
 
@@ -253,7 +261,7 @@ impl Vm {
         clean_ram_blocks: &mut Option<Arc<BlockDevice>>,
         materialized_nodes: &mut Vec<(usize, u64, Range<u64>)>,
         disk_dirty: &mut Vec<(usize, u64, u64)>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, Error> {
         let ps = page_size();
         let address = fault.address & !(ps - 1);
         let index = (self.regions.iter())
@@ -261,7 +269,7 @@ impl Vm {
                 let base = r.described.base_host_virt_addr;
                 (base..base + r.described.size as u64).contains(&address)
             })
-            .ok_or_else(|| format!("a fault at {address:#x}, in no region"))?;
+            .ok_or_else(|| Error::protocol(format!("a fault at {address:#x}, in no region")))?;
         let offset = address - self.regions[index].described.base_host_virt_addr;
         // Stale fault on a detached window, `VmaKind::None` span, or beyond an attached disk's
         // size: ignore and wake, just like `Vm::fault` (board 15292, review 281 #1615, review 283
@@ -284,14 +292,15 @@ impl Vm {
                 let already_materialized =
                     materialized_nodes.iter().any(|&(idx, n, _)| idx == index && n == node);
                 if disk.is_lazy(offset) && !already_materialized {
-                    uffd.wake(address, ps)
-                        .map_err(|err| format!("waking stale wp fault at {address:#x}: {err}"))?;
+                    uffd.wake(address, ps).map_err(|err| {
+                        Error::io(format!("waking stale wp fault at {address:#x}"), err)
+                    })?;
                     return Ok(false);
                 }
                 disk_dirty.push((index, offset, node));
             }
             uffd.writeprotect(address, ps, false)
-                .map_err(|err| format!("unprotecting {address:#x}: {err}"))?;
+                .map_err(|err| Error::io(format!("unprotecting {address:#x}"), err))?;
             return Ok(false);
         }
         let is_disk = self.regions[index].disk().is_some();
@@ -307,10 +316,21 @@ impl Vm {
         };
         if has_piece {
             self.check_image_healthy(index, "installing persist fault pages")?;
-            let stale = self.install_inner(uffd, index, offset, ps, true, true, false, of_image)?;
+            let stale = self.install_inner(
+                uffd,
+                index,
+                offset,
+                ps,
+                InstallOptions {
+                    refetch: RefetchPolicy::SyncRefetch,
+                    wake: WakePolicy::DontWake,
+                    write_protect: false,
+                    stale_fallback: of_image,
+                },
+            )?;
             if stale.is_none() {
                 self.check_image_healthy(index, "installing persist fault pages")?;
-                uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
+                uffd.wake(address, ps).map_err(|err| Error::io("waking persist fault", err))?;
                 return Ok(!is_disk);
             }
             // Board 15793: piece retired/freed concurrently; fall through to reading the
@@ -345,13 +365,16 @@ impl Vm {
                     let pending_discards = self.effective_pending_discards(index);
                     let mut page = vec![0u8; ps as usize];
                     let read = blocks.read(image_start + offset, &mut page).map_err(|err| {
-                        format!("reading backing page at {:#x}: {err:#}", image_start + offset)
+                        Error::Storage(err.context(format!(
+                            "reading backing page at {:#x}",
+                            image_start + offset
+                        )))
                     })?;
                     if read != ps as usize {
-                        return Err(format!(
+                        return Err(Error::internal(format!(
                             "short read ({read} of {ps}) for backing page at {:#x}",
                             image_start + offset
-                        ));
+                        )));
                     }
                     if !pending_discards.is_empty() {
                         zero_discarded_bytes(image_start + offset, &mut page, &pending_discards);
@@ -360,11 +383,14 @@ impl Vm {
                         Ok(()) => {}
                         Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                         Err(err) => {
-                            return Err(format!("installing backing page at {address:#x}: {err}"));
+                            return Err(Error::io(
+                                format!("installing backing page at {address:#x}"),
+                                err,
+                            ));
                         }
                     }
                 }
-                uffd.wake(address, ps).map_err(|err| format!("waking persist fault: {err}"))?;
+                uffd.wake(address, ps).map_err(|err| Error::io("waking persist fault", err))?;
                 return Ok(!is_disk);
             }
             // Materialize the entire lazy node coherently and record it in `materialized_nodes` so
@@ -374,20 +400,22 @@ impl Vm {
             let start = (node * nb).max(image_start);
             let end = ((node + 1) * nb).min(region_end);
             let Some(len_u64) = end.checked_sub(start).filter(|&n| n > 0) else {
-                return Err(format!(
+                return Err(Error::protocol(format!(
                     "persist fault node {node} range {start:#x}..{end:#x} lies outside region \
                      {index}"
-                ));
+                )));
             };
             let (from, to) = (start - image_start, end - image_start);
             let pending_discards = self.effective_pending_discards(index);
             let len = len_u64 as usize;
             let mut bytes = vec![0u8; len];
-            let read = blocks
-                .read(start, &mut bytes)
-                .map_err(|err| format!("reading backing node at {start:#x}: {err:#}"))?;
+            let read = blocks.read(start, &mut bytes).map_err(|err| {
+                Error::Storage(err.context(format!("reading backing node at {start:#x}")))
+            })?;
             if read != len {
-                return Err(format!("short read ({read} of {len}) for backing node at {start:#x}"));
+                return Err(Error::internal(format!(
+                    "short read ({read} of {len}) for backing node at {start:#x}"
+                )));
             }
             if !pending_discards.is_empty() {
                 zero_discarded_bytes(start, &mut bytes, &pending_discards);
@@ -407,23 +435,29 @@ impl Vm {
                             Ok(()) => {}
                             Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
                             Err(err) => {
-                                return Err(format!(
-                                    "installing backing page at {page_addr:#x}: {err}"
+                                return Err(Error::io(
+                                    format!("installing backing page at {page_addr:#x}"),
+                                    err,
                                 ));
                             }
                         }
                     }
                 }
                 Err(err) => {
-                    return Err(format!("installing backing node at {:#x}: {err}", base + from));
+                    return Err(Error::io(
+                        format!("installing backing node at {:#x}", base + from),
+                        err,
+                    ));
                 }
             }
             materialized_nodes.push((index, node, from..to));
             uffd.wake(base + from, len as u64)
-                .map_err(|err| format!("waking persist fault: {err}"))?;
+                .map_err(|err| Error::io("waking persist fault", err))?;
             return Ok(!is_disk);
         }
-        Err(format!("fault on unmapped window page at {address:#x} during persist"))
+        Err(Error::internal(format!(
+            "fault on unmapped window page at {address:#x} during persist"
+        )))
     }
 
     /// [`keep_private_pages`], on a thread of its own, this one serving the faults its reads
@@ -451,8 +485,8 @@ impl Vm {
             let (blocks, abort_ref) = (&**self.blocks(), &abort);
             let keeping =
                 scope.spawn(move || keep_private_pages(peer, guest, regions, blocks, abort_ref));
-            let mut faulted: Result<(), String> = Ok(());
-            let mut fatal: Option<String> = None;
+            let mut faulted: Result<(), Error> = Ok(());
+            let mut fatal: Option<Error> = None;
             let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
             let abort_scan = |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                 abort.store(true, Ordering::Release);
@@ -492,7 +526,7 @@ impl Vm {
                     Ok(Next::Fault(fault)) => fault,
                     Ok(Next::Nothing | Next::Also) => continue,
                     Err(err) => {
-                        fatal.get_or_insert_with(|| format!("its faults: {err}"));
+                        fatal.get_or_insert_with(|| Error::io("its faults", err));
                         abort_scan(&mut uffd, None);
                         break;
                     }
@@ -507,19 +541,21 @@ impl Vm {
                     &mut disk_dirty,
                 ) {
                     Ok(true) => {
-                        faulted =
-                            faulted.and(Err(format!("{at}: a page discarded since its scan")));
+                        faulted = faulted.and(Err(Error::internal(format!(
+                            "{at}: a page discarded since its scan"
+                        ))));
                     }
                     Ok(false) => {}
                     Err(err) => {
-                        fatal.get_or_insert_with(|| format!("{at}, unresolvable: {err}"));
+                        fatal
+                            .get_or_insert_with(|| err.with_context(format!("{at}, unresolvable")));
                         abort_scan(&mut uffd, Some(address));
                         break;
                     }
                 }
             }
             let kept = keeping.join().map_err(|_| {
-                PersistError::Fatal("keeping its private pages panicked".to_owned())
+                PersistError::Fatal(Error::internal("keeping its private pages panicked"))
             })?;
             if let Some(err) = fatal {
                 return Err(PersistError::Fatal(err));
@@ -555,13 +591,13 @@ impl Vm {
     /// answers, which `/snapshot/create` returns. Its cell, and the version (`CellVersion`'s
     /// fields), or 0 and what the checkpoint committed, ephemeral, as a memory cell's snapshot
     /// was answered before (`memory_cell`).
-    pub(super) fn version(&self) -> Result<serde_json::Value, String> {
+    pub(super) fn version(&self) -> Result<serde_json::Value, Error> {
         let cell = self.cell().cell();
         if self.cell().is_ephemeral() {
             // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
             let committed = (self.runtime)
                 .block_on(Box::pin(self.cell().quiesce_ephemeral()))
-                .map_err(|err| format!("checkpointing its memory cell: {err:#}"))?;
+                .map_err(|err| Error::Core(err.context("checkpointing its memory cell")))?;
             return Ok(serde_json::json!({
                 "tenant": cell.tenant, "cell": cell.id, "version": 0,
                 "committed": committed, "ephemeral": true,
@@ -570,7 +606,7 @@ impl Vm {
         // cladefs: outside the simulation: a VM memory thread blocks on the runtime.
         let version = (self.runtime)
             .block_on(Box::pin(self.cell().make_version(None)))
-            .map_err(|err| format!("making a version of its memory cell: {err:#}"))?;
+            .map_err(|err| Error::Core(err.context("making a version of its memory cell")))?;
         let version = CellVersion { tenant: cell.tenant, cell: cell.id, version };
         let mut result = serde_json::to_value(version).expect("a version as JSON");
         result["ephemeral"] = false.into();

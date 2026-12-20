@@ -305,7 +305,7 @@ pub(super) fn memory_session(path: &Path, case: Handshake) -> Result<(), Failure
     drop(ram);
     let reason = match case {
         Handshake::Valid => {
-            served.map_err(Failure::Other)?;
+            served.map_err(|err| Failure::Other(err.to_string()))?;
             return exchange.map(drop);
         }
         Handshake::Missing => "in place of a handshake",
@@ -314,7 +314,7 @@ pub(super) fn memory_session(path: &Path, case: Handshake) -> Result<(), Failure
         Handshake::WrongRegion => "an answer to map 2, waiting for 1",
     };
     drop(exchange?);
-    let error = served.unwrap_err();
+    let error = served.unwrap_err().to_string();
     assert!(error.contains(reason), "{error}");
     Ok(())
 }

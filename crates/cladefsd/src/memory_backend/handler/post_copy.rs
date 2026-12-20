@@ -58,29 +58,33 @@ impl LiveBackends {
 }
 
 impl Incoming {
-    pub(super) fn connect(vm: &Vm, source: (String, Vec<u8>)) -> Result<Self, String> {
+    pub(super) fn connect(vm: &Vm, source: (String, Vec<u8>)) -> Result<Self, Error> {
         // The dedicated userfaultfd thread runs outside the simulation.
-        vm.runtime.block_on(Self::bind(
-            vm.tenant.daemon(),
-            vm.memory().embedded.id().tenant,
-            regions(vm),
-            source,
-        ))
+        vm.runtime
+            .block_on(Self::bind(
+                vm.tenant.daemon(),
+                vm.memory().embedded.id().tenant,
+                regions(vm),
+                source,
+            ))
+            .map_err(Error::internal)
     }
 }
 
 impl Vm {
-    pub(super) fn pull_ram(&mut self, index: usize, offset: u64) -> Result<bool, String> {
+    pub(super) fn pull_ram(&mut self, index: usize, offset: u64) -> Result<bool, Error> {
         let Some(incoming) = &mut self.incoming else { return Ok(false) };
         // Only the userfaultfd thread blocks here, outside the simulation.
-        let Some((start, bytes)) = self.runtime.block_on(incoming.demand(index, offset))? else {
+        let Some((start, bytes)) =
+            self.runtime.block_on(incoming.demand(index, offset)).map_err(Error::internal)?
+        else {
             return Ok(false);
         };
         self.install_ram(index, start, &bytes)?;
         Ok(true)
     }
 
-    fn install_ram(&mut self, index: usize, start: u64, bytes: &[u8]) -> Result<(), String> {
+    fn install_ram(&mut self, index: usize, start: u64, bytes: &[u8]) -> Result<(), Error> {
         let len = bytes.len() as u64;
         let address = self.regions[index].described.base_host_virt_addr + start;
         // Register each materialized node before ordinary faults can remap
@@ -109,25 +113,25 @@ impl Vm {
             } else {
                 self.uffd().copy(addr, &bytes[begin..pos], false)
             }
-            .map_err(|err| format!("installing RAM: {err}"))?;
+            .map_err(|err| Error::io("installing RAM", err))?;
         }
         self.incoming.as_mut().expect("one installer").installed(index, start);
         Ok(())
     }
 
-    pub(super) fn advance_copy(&mut self) -> Result<bool, String> {
+    pub(super) fn advance_copy(&mut self) -> Result<bool, Error> {
         let Some(incoming) = &mut self.incoming else { return Ok(false) };
         // Never wait for speculative network I/O in the fault loop. The
         // bell wakes an idle guest, so even a paused target drains cold RAM.
         while let Some(read) = incoming.background() {
-            let bell = self.bell.clone();
+            let bell = self.window_dispatch.bell.clone();
             self.runtime.spawn(async move {
                 if read.await {
                     bell.ring();
                 }
             });
         }
-        match incoming.advance()? {
+        match incoming.advance().map_err(Error::internal)? {
             Progress::Pending => Ok(false),
             Progress::Done => {
                 self.incoming = None;

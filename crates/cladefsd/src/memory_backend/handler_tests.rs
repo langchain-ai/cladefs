@@ -603,7 +603,7 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     // Before the root commit, a failed persist must discard even a staged prefix.
     blocks.write(0, &[2; 4096]).unwrap();
     blocks.stage().unwrap();
-    rollback_persist(&blocks, "interrupted before flush").unwrap();
+    rollback_persist(&blocks, &Error::internal("interrupted before flush")).unwrap();
     let mut page = [0; 4096];
     assert_eq!(blocks.read(0, &mut page).unwrap(), page.len());
     assert_eq!(page, [1; 4096]);
@@ -614,8 +614,20 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     blocks.write(0, &[3; 4096]).unwrap();
     fail.store(true, Ordering::Relaxed);
     let cancel = AtomicBool::new(false);
-    let (error, rollback_ok) =
-        commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[], 0, &cancel).err().unwrap();
+    let CommitRunsError { error, rollback_ok } = commit_runs(
+        CommitRunsJob {
+            guest: &guest,
+            blocks: &blocks,
+            base: 0,
+            runs: &[],
+            discards: &[],
+            wp_ns: 0,
+            cancel: &cancel,
+        },
+        &mut vec![],
+    )
+    .err()
+    .unwrap();
     assert!(!rollback_ok);
     let metrics = disk_metrics::Diagnostics::default();
     let message = monitor(&metrics).failed(1, error);
@@ -627,7 +639,7 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
     // The persist error must reach the VMM and the next persist must still work.
     assert!(blocks.is_failed());
     assert!(blocks.abort_staged().is_err());
-    rollback_persist(&blocks, &message).unwrap();
+    rollback_persist(&blocks, &Error::internal(&message)).unwrap();
     drop(blocks);
     let holder = futures::FutureExt::now_or_never(reopen).expect("device released");
     let fresh = BlockDevice::open(holder, block_device::Options::default()).unwrap();
@@ -668,10 +680,20 @@ fn commit_runs_cancels_when_vm_gone() {
     let guest = ProcessMemory::of(&Peer::of(&socket).unwrap()).unwrap();
 
     cancel_on_read.store(true, Ordering::Release);
-    let (err, rollback_ok) =
-        commit_runs(&guest, &mut vec![], &blocks, 0, &[], &[0..(16 * 4096)], 0, &cancel)
-            .err()
-            .unwrap();
+    let CommitRunsError { error: err, rollback_ok } = commit_runs(
+        CommitRunsJob {
+            guest: &guest,
+            blocks: &blocks,
+            base: 0,
+            runs: &[],
+            discards: &[0..(16 * 4096)],
+            wp_ns: 0,
+            cancel: &cancel,
+        },
+        &mut vec![],
+    )
+    .err()
+    .unwrap();
     assert!(
         err.chain().any(|cause| cause.is::<block_device::Cancelled>()),
         "expected Cancelled error, got: {err:#}"
@@ -839,7 +861,7 @@ fn reclaim_requires_full_write_protection_and_unchanged_victim_generation() {
         (verify(&all, 24576, 9, &adjacent), "node_gen=9"),
         (verify(&all, 24576, 8, &Vec::from([20480..32768])), "lazy=true"),
     ] {
-        let message = outcome.unwrap_err();
+        let message = outcome.unwrap_err().to_string();
         assert!(message.contains("node=2") && message.contains(reason), "{message}");
     }
     assert_eq!(bucket_cell::buggify::violations().len(), 4);

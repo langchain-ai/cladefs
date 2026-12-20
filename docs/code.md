@@ -74,7 +74,7 @@ contents. File metadata operations stay inside that filesystem. For a runnable e
 | Under `crates/` | Where to look |
 |---|---|
 | [cladefs](../crates/cladefs/src) | Public re-exports and the `cladefsd` and `cladefsctl` entry points in `bin/`. The [control protocol](../crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto) is the source for RPCs. |
-| [cladefsd](../crates/cladefsd/src) | `boot.rs`, `daemon.rs`, `control.rs` and `server.rs` run the daemon. `disks.rs` manages placement, `governor.rs` memory and `drain.rs` shutdown. |
+| [cladefsd](../crates/cladefsd/src) | `boot.rs`, `daemon.rs`, `control/` and `server.rs` run the daemon. `disks.rs` manages placement, `governor.rs` memory and `drain.rs` shutdown. |
 | [cladefs_config](../crates/cladefs_config/src/lib.rs) | The TOML schema shared by the daemon, CLI and collector. |
 | [cladefs_core](../crates/cladefs_core/src) | Cell directories and ownership, request handling, extent cache ([cache.rs](../crates/cladefs_core/src/cache.rs) and [cache/](../crates/cladefs_core/src/cache/)), shared memory arenas (`slabs.rs`) and DAX mappings (`dax/`). |
 | [cladefs_fs](../crates/cladefs_fs/src) | `import/disk.rs` builds XFS or ext4 images from a tar or OCI layout and imports raw images. `storage/` provides the host storage API. |

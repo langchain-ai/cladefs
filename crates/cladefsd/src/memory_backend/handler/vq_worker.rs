@@ -9,25 +9,25 @@ use super::*;
 /// Validates that `fd` is a Linux `eventfd` (via `/proc/self/fd/<fd>`) and sets `O_NONBLOCK`
 /// so reads/writes can never block indefinitely.
 #[cfg(target_os = "linux")]
-pub(super) fn validate_and_prepare_eventfd(fd: &File, label: &str) -> Result<(), String> {
+pub(super) fn validate_and_prepare_eventfd(fd: &File, label: &str) -> Result<(), Error> {
     let raw = fd.as_raw_fd();
     // Inspecting procfs eventfd target runs outside the simulation.
     let target = std::fs::read_link(format!("/proc/self/fd/{raw}"))
-        .map_err(|err| format!("inspecting {label}: {err}"))?;
+        .map_err(|err| Error::io(format!("inspecting {label}"), err))?;
     if target.as_os_str() != "anon_inode:[eventfd]" {
-        return Err(format!("{label} is not an eventfd ({})", target.display()));
+        return Err(Error::protocol(format!("{label} is not an eventfd ({})", target.display())));
     }
     // SAFETY: Queries and updates `O_NONBLOCK` on our owned eventfd descriptor.
     let flags = unsafe { libc::fcntl(raw, libc::F_GETFL) };
     if flags < 0 {
-        return Err(format!("checking {label} flags: {}", std::io::Error::last_os_error()));
+        return Err(Error::io(format!("checking {label} flags"), std::io::Error::last_os_error()));
     }
     if flags & libc::O_NONBLOCK == 0 {
         // SAFETY: Sets `O_NONBLOCK` on our owned eventfd descriptor.
         if unsafe { libc::fcntl(raw, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            return Err(format!(
-                "setting {label} non-blocking: {}",
-                std::io::Error::last_os_error()
+            return Err(Error::io(
+                format!("setting {label} non-blocking"),
+                std::io::Error::last_os_error(),
             ));
         }
     }
@@ -38,7 +38,7 @@ pub(super) fn validate_and_prepare_eventfd(fd: &File, label: &str) -> Result<(),
 /// `IOCB_NOWAIT` in Linux's `eventfd_read` even if a hostile peer cleared `O_NONBLOCK` on the
 /// shared open file description.
 #[cfg(target_os = "linux")]
-pub(super) fn drain_eventfd_nowait(fd: RawFd) -> Result<(), String> {
+pub(super) fn drain_eventfd_nowait(fd: RawFd) -> Result<(), Error> {
     let mut count = 0u64;
     let iov = libc::iovec { iov_base: (&mut count as *mut u64).cast(), iov_len: 8 };
     // SAFETY: Single 8-byte `preadv2` with `RWF_NOWAIT` on our owned eventfd descriptor.
@@ -48,7 +48,7 @@ pub(super) fn drain_eventfd_nowait(fd: RawFd) -> Result<(), String> {
         if err.kind() != std::io::ErrorKind::WouldBlock
             && err.kind() != std::io::ErrorKind::Interrupted
         {
-            return Err(format!("reading kick eventfd: {err}"));
+            return Err(Error::io("reading kick eventfd", err));
         }
     }
     Ok(())
@@ -58,15 +58,15 @@ pub(super) fn drain_eventfd_nowait(fd: RawFd) -> Result<(), String> {
 /// with timeout 0 first (`POLLOUT` is set iff the eventfd counter is `< u64::MAX - 1`; if
 /// `!POLLOUT`, a notification is already pending).
 #[cfg(target_os = "linux")]
-pub(super) fn signal_eventfd_nonblocking(fd: RawFd) -> Result<(), String> {
+pub(super) fn signal_eventfd_nonblocking(fd: RawFd) -> Result<(), Error> {
     let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
     // SAFETY: Non-blocking readiness check on our owned eventfd descriptor.
     let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
     if rc < 0 {
-        return Err(format!("polling eventfd: {}", std::io::Error::last_os_error()));
+        return Err(Error::io("polling eventfd", std::io::Error::last_os_error()));
     }
     if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0 {
-        return Err("eventfd reported POLLERR/POLLNVAL".into());
+        return Err(Error::internal("eventfd reported POLLERR/POLLNVAL"));
     }
     if (pfd.revents & libc::POLLOUT) == 0 {
         // Counter already saturated at `u64::MAX - 1`: notification is already pending.
@@ -78,7 +78,7 @@ pub(super) fn signal_eventfd_nonblocking(fd: RawFd) -> Result<(), String> {
     if wrc < 0 {
         let err = std::io::Error::last_os_error();
         if err.kind() != std::io::ErrorKind::WouldBlock {
-            return Err(format!("writing eventfd: {err}"));
+            return Err(Error::io("writing eventfd", err));
         }
     }
     Ok(())
@@ -295,13 +295,6 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         }
     };
 
-    let vq_err_string = |err: VqDetachError| -> String {
-        match err {
-            VqDetachError::PeerExited => "peer process exited".to_owned(),
-            VqDetachError::Broken(msg) => msg,
-        }
-    };
-
     let drain_ready_durable =
         |cfg: &mut CommitVqWorkerConfig,
          broken_err: &mut Option<VqDetachError>,
@@ -352,7 +345,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
 
     let get_vq_bell = |cached: &mut Option<(usize, Arc<Bell>)>,
                        flush: &Arc<FlushShared>|
-     -> Result<Arc<Bell>, String> {
+     -> Result<Arc<Bell>, Error> {
         let key = Arc::as_ptr(flush) as usize;
         if let Some((cached_key, bell)) = cached
             && *cached_key == key
@@ -398,7 +391,8 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     cfg.vm_bell.ring();
                     return Err(VqDetachError::Broken(err));
                 }
-                let bell = get_vq_bell(cached_vq_bell, &flush).map_err(VqDetachError::Broken)?;
+                let bell = get_vq_bell(cached_vq_bell, &flush)
+                    .map_err(|err| VqDetachError::Broken(err.to_string()))?;
                 let mut polls = [
                     libc::pollfd { fd: bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 },
                     libc::pollfd {
@@ -571,7 +565,8 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
         let mut inner = || -> Result<(), VqDetachError> {
             // Drain kick eventfd counter with kernel-atomic `RWF_NOWAIT` (never blocks even if a
             // hostile peer cleared `O_NONBLOCK` on the shared open file description).
-            drain_eventfd_nowait(cfg.kick_fd.as_raw_fd()).map_err(VqDetachError::Broken)?;
+            drain_eventfd_nowait(cfg.kick_fd.as_raw_fd())
+                .map_err(|err| VqDetachError::Broken(err.to_string()))?;
 
             // Step 1: Load 2-byte-aligned `avail.idx` separately via `process_vm_readv` (resolves
             // `Entry::Lazy` UFFD pages on snapshot restore and verifies `pidfd`), then Acquire
@@ -1226,7 +1221,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             &mut pending_durable,
                         )
                     }
-                    .map_err(vq_err_string);
+                    .map_err(Error::from);
                     // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
@@ -1269,7 +1264,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                             &mut cached_vq_bell,
                         )
                     })()
-                    .map_err(vq_err_string);
+                    .map_err(Error::from);
                     // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
@@ -1320,7 +1315,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                         last_resp_page = None;
                         (cfg.next_avail, cfg.next_used, dirty, all)
                     })
-                    .map_err(vq_err_string);
+                    .map_err(Error::from);
                     // A closed channel means the receiver has gone.
                     let _ = reply.send(res);
                     cfg.reply_bell.ring();
@@ -1431,7 +1426,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                     }
                 }
                 Err(err) => {
-                    broken_err = Some(VqDetachError::Broken(err));
+                    broken_err = Some(VqDetachError::Broken(err.to_string()));
                     cfg.vq_broken.store(true, Ordering::Release);
                     cfg.vm_bell.ring();
                     None

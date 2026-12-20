@@ -163,11 +163,13 @@ impl Disk {
         &self,
         wp: &ReclaimWpState,
         scan_gen: u64,
-        result: Option<Result<ReclaimVerified, String>>,
-    ) -> Result<ReclaimVerified, String> {
+        result: Option<Result<ReclaimVerified, Error>>,
+    ) -> Result<ReclaimVerified, Error> {
         let counters = &self.monitor.counters;
         let result = result.unwrap_or_else(|| {
-            Err(self.monitor.violation(self.id, "reclaim verifier disconnected".into()))
+            Err(Error::conflict(
+                self.monitor.violation(self.id, "reclaim verifier disconnected".into()),
+            ))
         });
         let verified = result.inspect_err(|err| {
             counters.reclaim_errors.fetch_add(1, Ordering::Relaxed);
@@ -192,16 +194,16 @@ impl Disk {
 
     /// Fault listings replace whole lazy nodes, never a materialized sibling.
     #[cfg(target_os = "linux")]
-    pub(super) fn check_listing(&self, range: Range<u64>) -> Result<(), String> {
+    pub(super) fn check_listing(&self, range: Range<u64>) -> Result<(), Error> {
         let dirty = self.dirty.range(range.clone()).next();
         if !self.is_range_lazy(range.clone()) || dirty.is_some() {
-            return Err(self.monitor.conflict(
+            return Err(Error::conflict(self.monitor.conflict(
                 self.id,
                 format!(
                     "listing over live data range={range:#x?} dirty={dirty:?} gen={}",
                     self.lru_gen
                 ),
-            ));
+            )));
         }
         Ok(())
     }
@@ -422,7 +424,7 @@ impl Vm {
     }
 
     #[cfg(target_os = "linux")]
-    pub(super) fn ensure_committer(&mut self) -> Result<(), String> {
+    pub(super) fn ensure_committer(&mut self) -> Result<(), Error> {
         if self.committer.is_none() {
             let worker = CommitWorker::spawn(&self.guest)?;
             // A replacement worker inherits every still-attached disk's counters.
@@ -440,7 +442,7 @@ impl Vm {
         device: &str,
         cell: &ImageSource,
         read_only: bool,
-    ) -> Result<Result<u64, Errno>, String> {
+    ) -> Result<Result<u64, Errno>, Error> {
         bucket_cell::buggify::probe("fdisk_attach");
         #[cfg(target_os = "linux")]
         if matches!(self.filling, Filling::Closed) {
@@ -523,7 +525,7 @@ impl Vm {
             self.next_disk_id = self.next_disk_id.wrapping_add(1).max(1);
             id
         };
-        let private_budget_pages = self.disk_private_bytes / ps;
+        let private_budget_pages = self.reclaim.disk_private_bytes / ps;
         #[cfg(target_os = "linux")]
         let monitor = Arc::new(disk_metrics::Monitor {
             vm: self._live_guard.as_ref().expect("registered before attach").id,
@@ -600,7 +602,7 @@ impl Vm {
         cell: &Arc<OpenCell>,
         new_size: u64,
         set_cell_capacity: bool,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
@@ -608,7 +610,7 @@ impl Vm {
         bucket_cell::buggify::probe("fdisk_resize");
         #[cfg(target_os = "linux")]
         {
-            if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
                 self.settle_active_reclaim()?;
             }
             self.pause_commit_queue(index)?;
@@ -617,7 +619,7 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
             self.drain_disk(index)?;
-            debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.cancel_and_reset_lookahead();
             }
@@ -634,7 +636,7 @@ impl Vm {
         cell: &Arc<OpenCell>,
         new_size: u64,
         set_cell_capacity: bool,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         let ps = page_size();
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         if disk.read_only {
@@ -737,7 +739,7 @@ impl Vm {
         _cell: &Arc<OpenCell>,
         _guest_runs: Option<Vec<Range<u64>>>,
         _sync: bool,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         Ok(Err(Errno::ENOTSUP))
     }
 
@@ -748,7 +750,7 @@ impl Vm {
         cell: &Arc<OpenCell>,
         guest_runs: Option<Vec<Range<u64>>>,
         sync: bool,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
             Err(errno) => return Ok(Err(errno)),
@@ -765,7 +767,7 @@ impl Vm {
         index: usize,
         guest_runs: Option<Vec<Range<u64>>>,
         sync: bool,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         /// Claims above this size are intersected with `PAGEMAP_SCAN` so a hostile guest claiming
         /// an untouched multi-GiB zero span cannot trigger unbounded reads or allocations.
         const LARGE_DIRTY_CLAIM_BYTES: u64 = 4 << 20;
@@ -846,12 +848,12 @@ impl Vm {
                 let elapsed = if total_claimed > LARGE_DIRTY_CLAIM_BYTES {
                     let t0 = Instant::now();
                     let pagemap =
-                        self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
+                        self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
                     let mut filtered: Vec<Range<u64>> = Vec::new();
                     for r in runs.drain(..) {
                         let found = pagemap
                             .runs(base + r.start, base + r.end)
-                            .map_err(|err| format!("filtering claimed dirty runs: {err}"))?;
+                            .map_err(|err| Error::io("filtering claimed dirty runs", err))?;
                         for pr in found {
                             let s = pr.start - base;
                             let e = pr.end - base;
@@ -916,7 +918,7 @@ impl Vm {
             if runs.is_empty() && pending_discards.is_empty() {
                 self.commit_runs_buf = runs;
                 let Some(disk) = self.regions[index].disk_mut() else {
-                    return Err("a disk gone as it committed".into());
+                    return Err(Error::internal("a disk gone as it committed"));
                 };
                 disk.commit_gen = disk.commit_gen.saturating_add(1);
                 disk.stats.commits += 1;
@@ -935,7 +937,7 @@ impl Vm {
                 })?;
                 self.harvest_disk_outcomes(index)?;
                 let Some(disk) = self.regions[index].disk_mut() else {
-                    return Err("a disk gone as it committed".into());
+                    return Err(Error::internal("a disk gone as it committed"));
                 };
                 if disk.failed {
                     return Ok(Err(Errno::EIO));
@@ -1003,7 +1005,7 @@ impl Vm {
                     Some((_, _)) => {
                         unreachable!("snapshot task returned unexpected outcome")
                     }
-                    None => (Err("it panicked".into()), Vec::new()),
+                    None => (Err(Error::internal("it panicked")), Vec::new()),
                 };
                 if num_chunks == 1 {
                     self.commit_runs_buf = returned_runs;
@@ -1019,7 +1021,7 @@ impl Vm {
                             "disk disappeared mid-commit".into(),
                         );
                     }
-                    return Err("a disk gone as it committed".into());
+                    return Err(Error::internal("a disk gone as it committed"));
                 };
                 if disk.failed {
                     if let Ok((_, bytes, _)) = snapshotted
@@ -1044,7 +1046,7 @@ impl Vm {
                         log::error!("cladefsd: reading dirty disk pages, failing disk: {err}");
                         disk.failed = true;
                         if let Some(worker) = self.committer.as_ref() {
-                            worker.abort_partial_commit(disk_id, blocks.clone(), err);
+                            worker.abort_partial_commit(disk_id, blocks.clone(), err.to_string());
                         }
                         return Ok(Err(Errno::EIO));
                     }
@@ -1081,7 +1083,7 @@ impl Vm {
                 }
             }
             let Some(disk) = self.regions[index].disk_mut() else {
-                return Err("a disk gone as it committed".into());
+                return Err(Error::internal("a disk gone as it committed"));
             };
             disk.commit_gen = disk.commit_gen.saturating_add(1);
             disk.stats.commits += 1;
@@ -1117,11 +1119,17 @@ impl Vm {
             Some((_, _)) => {
                 unreachable!("sync commit task returned unexpected outcome")
             }
-            None => (Err((anyhow::anyhow!("disk commit task panicked"), false)), Vec::new()),
+            None => (
+                Err(CommitRunsError {
+                    error: anyhow::anyhow!("disk commit task panicked"),
+                    rollback_ok: false,
+                }),
+                Vec::new(),
+            ),
         };
         self.commit_runs_buf = returned_runs;
         let Some(disk) = self.regions[index].disk_mut() else {
-            return Err("a disk gone as it committed".into());
+            return Err(Error::internal("a disk gone as it committed"));
         };
         let eager_reclaim = match committed {
             Ok(stats) => {
@@ -1136,7 +1144,7 @@ impl Vm {
                 // the copy worker ran (closing `self.filling`).
                 disk.private_budget_pages == 0 && !self.gone.load(Ordering::Acquire)
             }
-            Err((err, rollback_ok)) => {
+            Err(CommitRunsError { error: err, rollback_ok }) => {
                 let errno = disk_commit_errno(&err);
                 let cancelled = err.chain().any(|cause| cause.is::<block_device::Cancelled>());
                 let recoverable =
@@ -1164,7 +1172,7 @@ impl Vm {
             }
         };
         if eager_reclaim {
-            if self.active_reclaim.is_some() {
+            if self.reclaim.active.is_some() {
                 self.settle_active_reclaim()?;
             }
             self.reclaim_disk_private_sync(index)?;
@@ -1224,7 +1232,7 @@ impl Vm {
     pub(super) fn run_copy_task(
         &mut self,
         task: CopyTask,
-    ) -> Result<Option<(CopyOutcome, Vec<Range<u64>>)>, String> {
+    ) -> Result<Option<(CopyOutcome, Vec<Range<u64>>)>, Error> {
         let Some(worker) = self.committer.as_ref() else {
             return Ok(None);
         };
@@ -1242,7 +1250,7 @@ impl Vm {
                 // with EFAULT instead of deadlocking (review 1511 #6407, review 1513 #6419).
                 self.close_uffd_on_dead_peer();
             } else {
-                while let Some(fault) = self.pending_faults.pop_front() {
+                while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
                     self.fault_sync(fault)?;
                 }
             }
@@ -1259,13 +1267,13 @@ impl Vm {
                 Err(TryRecvError::Empty) => {}
             }
             if gone {
-                bell.wait(100).map_err(|err| format!("waiting for copy worker: {err}"))?;
+                bell.wait(100).map_err(|err| Error::io("waiting for copy worker", err))?;
             } else {
                 match self.uffd().next(100, Some(bell.fd())) {
                     Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                     Ok(Next::Also) => bell.answer(),
                     Ok(Next::Nothing) => {}
-                    Err(err) => return Err(format!("its faults: {err}")),
+                    Err(err) => return Err(Error::io("its faults", err)),
                 }
             }
         }
@@ -1278,7 +1286,7 @@ impl Vm {
     /// `handle_userfault` unblocks immediately; review 1511 #6407) and waits only on `bell`
     /// (board 18707).
     #[cfg(target_os = "linux")]
-    pub(super) fn wait_for_flush_condition<F>(&mut self, pred: F) -> Result<(), String>
+    pub(super) fn wait_for_flush_condition<F>(&mut self, pred: F) -> Result<(), Error>
     where
         F: FnMut(&FlushState) -> bool,
     {
@@ -1288,17 +1296,17 @@ impl Vm {
         wait_for_flush_with(&shared, pred, |bell| {
             if self.gone.load(Ordering::Acquire) {
                 self.close_uffd_on_dead_peer();
-                bell.wait(100).map_err(|err| format!("waiting for disk drain: {err}"))?;
+                bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err))?;
                 return Ok(());
             }
-            while let Some(fault) = self.pending_faults.pop_front() {
+            while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
                 self.fault_sync(fault)?;
             }
             match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
                 Ok(Next::Nothing) => {}
-                Err(err) => return Err(format!("its faults: {err}")),
+                Err(err) => return Err(Error::io("its faults", err)),
             }
             Ok(())
         })
@@ -1306,7 +1314,7 @@ impl Vm {
 
     /// Applies any completed async flush stats/errors for disk region `index`.
     #[cfg(target_os = "linux")]
-    pub(super) fn harvest_disk_outcomes(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn harvest_disk_outcomes(&mut self, index: usize) -> Result<(), Error> {
         let Some(worker) = self.committer.as_ref() else {
             return Ok(());
         };
@@ -1384,7 +1392,7 @@ impl Vm {
     /// Drains all queued and in-flight async commits for disk region `index` (while serving
     /// `userfaultfd` faults) and harvests their stats and error state.
     #[cfg(target_os = "linux")]
-    pub(super) fn drain_disk(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn drain_disk(&mut self, index: usize) -> Result<(), Error> {
         let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
             return Ok(());
         };
@@ -1404,7 +1412,7 @@ impl Vm {
     /// multi-chunk `commit_disk_at` below us on the stack enqueues its final `flush: true` chunk;
     /// review 857 #5004). Used by `install_backing_page_sync` before `blocks.read(...)`.
     #[cfg(target_os = "linux")]
-    pub(super) fn drain_disk_queued(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn drain_disk_queued(&mut self, index: usize) -> Result<(), Error> {
         let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
             return Ok(());
         };
@@ -1421,7 +1429,7 @@ impl Vm {
     /// `userfaultfd` or `pending_faults`, used when the VMM peer process has already exited during
     /// `detach_disk` (board 15816, review 461 #2942).
     #[cfg(target_os = "linux")]
-    pub(super) fn drain_disk_no_uffd(&mut self, index: usize) -> Result<(), String> {
+    pub(super) fn drain_disk_no_uffd(&mut self, index: usize) -> Result<(), Error> {
         let Some(disk_id) = self.regions[index].disk().map(|d| d.id) else {
             return Ok(());
         };
@@ -1436,7 +1444,7 @@ impl Vm {
                     && !s.unflushed_group.contains_key(&disk_id)
                     && !s.queue.iter().any(|(c, _, _, _)| c.disk_id == disk_id)
             },
-            |bell| bell.wait(100).map_err(|err| format!("waiting for disk drain: {err}")),
+            |bell| bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err)),
         )?;
         self.harvest_disk_outcomes(index)
     }
@@ -1444,7 +1452,7 @@ impl Vm {
     /// Drains all queued and in-flight async commits across every attached disk (while serving
     /// `userfaultfd` faults) and harvests their outcomes.
     #[cfg(target_os = "linux")]
-    pub(super) fn drain_all_disks(&mut self) -> Result<(), String> {
+    pub(super) fn drain_all_disks(&mut self) -> Result<(), Error> {
         if self.committer.is_none() {
             return Ok(());
         }
@@ -1462,7 +1470,7 @@ impl Vm {
     /// Drains any remaining async commits blocking on the flush worker when the VM process has
     /// already gone (`self.gone == true`), harvesting final stats before `Disk::drop` logs them.
     #[cfg(target_os = "linux")]
-    pub(super) fn finish_disk_commits(&mut self) -> Result<(), String> {
+    pub(super) fn finish_disk_commits(&mut self) -> Result<(), Error> {
         let Some(worker) = self.committer.as_ref() else {
             return Ok(());
         };
@@ -1483,7 +1491,7 @@ impl Vm {
         cell: &Arc<OpenCell>,
         at: u64,
         len: u64,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         bucket_cell::buggify::probe("fdisk_discard");
         let index = match self.disk_mut(device, cell) {
             Ok((index, _)) => index,
@@ -1494,7 +1502,7 @@ impl Vm {
         // discard in `BlockDevice`.
         #[cfg(target_os = "linux")]
         {
-            if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
                 self.settle_active_reclaim()?;
             }
             self.pause_commit_queue(index)?;
@@ -1503,7 +1511,7 @@ impl Vm {
                 return Ok(Err(Errno::EIO));
             }
             self.drain_disk(index)?;
-            debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             if let Some(disk) = self.regions[index].disk_mut() {
                 disk.cancel_and_reset_lookahead();
             }
@@ -1519,7 +1527,7 @@ impl Vm {
         index: usize,
         at: u64,
         len: u64,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         let ps = page_size();
         let disk = self.regions[index].disk_mut().expect("disk verified above");
         let size = disk.size;
@@ -1612,7 +1620,7 @@ impl Vm {
         discard: Range<u64>,
         node_bytes: u64,
         disk_size: u64,
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let ps = page_size();
         let base = self.regions[index].described.base_host_virt_addr;
         let blocks = self.regions[index].disk().expect("disk checked by caller").blocks.clone();
@@ -1662,15 +1670,15 @@ impl Vm {
         }
         for r in &protect_ranges {
             for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
-                self.uffd()
-                    .register_wp(base + uz.start, uz.end - uz.start)
-                    .map_err(|err| format!("registering collapse {:#x}: {err}", base + uz.start))?;
+                self.uffd().register_wp(base + uz.start, uz.end - uz.start).map_err(|err| {
+                    Error::io(format!("registering collapse {:#x}", base + uz.start), err)
+                })?;
             }
-            self.uffd()
-                .writeprotect(base + r.start, r.end - r.start, true)
-                .map_err(|err| format!("protecting collapse {:#x}: {err}", base + r.start))?;
+            self.uffd().writeprotect(base + r.start, r.end - r.start, true).map_err(|err| {
+                Error::io(format!("protecting collapse {:#x}", base + r.start), err)
+            })?;
         }
-        let pagemap = self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
+        let pagemap = self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
 
         struct DirtyNode {
             node: u64,
@@ -1710,7 +1718,7 @@ impl Vm {
                 .collect();
             let priv_runs = pagemap
                 .runs(base + start, base + end)
-                .map_err(|err| format!("scanning collapse node {node}: {err}"))?;
+                .map_err(|err| Error::io(format!("scanning collapse node {node}"), err))?;
             for pr in priv_runs {
                 for addr in (pr.start..pr.end).step_by(ps as usize) {
                     let off = addr - base;
@@ -1725,11 +1733,13 @@ impl Vm {
             }
             let len = (end - start) as usize;
             let mut bytes = vec![0u8; len];
-            let read = blocks
-                .read(start, &mut bytes)
-                .map_err(|err| format!("reading disk node at {start:#x}: {err:#}"))?;
+            let read = blocks.read(start, &mut bytes).map_err(|err| {
+                Error::Storage(err.context(format!("reading disk node at {start:#x}")))
+            })?;
             if read != len {
-                return Err(format!("{read} bytes of disk node at {start:#x}, of {len}"));
+                return Err(Error::internal(format!(
+                    "{read} bytes of disk node at {start:#x}, of {len}"
+                )));
             }
             let pending_discards = self.effective_pending_discards(index);
             if !pending_discards.is_empty() {
@@ -1741,7 +1751,7 @@ impl Vm {
                 let addr = base + page;
                 self.guest
                     .read(addr, &mut bytes[within..within + ps as usize])
-                    .map_err(|err| format!("reading its memory at {addr:#x}: {err}"))?;
+                    .map_err(|err| Error::io(format!("reading its memory at {addr:#x}"), err))?;
             }
             dirty_nodes.push(DirtyNode { node, start, end, bytes });
         }
@@ -1770,7 +1780,9 @@ impl Vm {
                 match self.uffd().copy(address, &dirty.bytes[off..off + ps as usize], false) {
                     Ok(()) => {}
                     Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                    Err(err) => return Err(format!("installing disk page {address:#x}: {err}")),
+                    Err(err) => {
+                        return Err(Error::io(format!("installing disk page {address:#x}"), err));
+                    }
                 }
             }
             let region = &mut self.regions[index];
@@ -1783,7 +1795,7 @@ impl Vm {
 
         // Drop stale pre-`mremap` WP faults and wake any vCPUs sleeping in `fault_wqh` on the
         // replaced ranges so they retry on the new `Entry::Lazy` VMA.
-        self.pending_faults.retain(|fault| {
+        self.window_dispatch.pending_faults.retain(|fault| {
             if !fault.wp {
                 return true;
             }
@@ -1795,7 +1807,7 @@ impl Vm {
         for r in &lazy_ranges {
             self.uffd()
                 .wake(base + r.start, r.end - r.start)
-                .map_err(|err| format!("waking collapsed {:#x}: {err}", base + r.start))?;
+                .map_err(|err| Error::io(format!("waking collapsed {:#x}", base + r.start), err))?;
         }
         Ok(())
     }
@@ -1809,7 +1821,7 @@ impl Vm {
         &mut self,
         device: &str,
         cell: &ImageSource,
-    ) -> Result<Result<(), Errno>, String> {
+    ) -> Result<Result<(), Errno>, Error> {
         bucket_cell::buggify::probe("fdisk_detach");
         let Some(index) = self.window_of(device) else {
             return Ok(Ok(()));
@@ -1827,7 +1839,7 @@ impl Vm {
         #[cfg(target_os = "linux")]
         let mut peer_exited = {
             let mut discarded_dead_peer = false;
-            if self.active_reclaim.as_ref().is_some_and(|a| a.index == index) {
+            if self.reclaim.active.as_ref().is_some_and(|a| a.index == index) {
                 if self.peer.has_exited() {
                     self.discard_active_reclaim_on_dead_peer();
                     discarded_dead_peer = true;
@@ -1842,12 +1854,12 @@ impl Vm {
             }
             let mut peer_exited = match self.revoke_commit_queue(index) {
                 RevokeOutcome::Failed => {
-                    return Err("commit queue revocation failed".into());
+                    return Err(Error::internal("commit queue revocation failed"));
                 }
                 RevokeOutcome::PeerExited => true,
                 RevokeOutcome::Clean => {
-                    if self.vq_broken.load(Ordering::Acquire) {
-                        return Err("commit queue revocation failed".into());
+                    if self.commit_vq.broken.load(Ordering::Acquire) {
+                        return Err(Error::internal("commit queue revocation failed"));
                     }
                     discarded_dead_peer || self.peer.has_exited()
                 }
@@ -1887,9 +1899,9 @@ impl Vm {
             if let Some(disk) = self.regions[index].disk_mut()
                 && disk.stop_and_wait_lookahead()
             {
-                return Err(disk
-                    .monitor
-                    .violation(disk.id, "lookahead still active at detach".into()));
+                return Err(Error::conflict(
+                    disk.monitor.violation(disk.id, "lookahead still active at detach".into()),
+                ));
             }
             if !peer_exited && self.peer.has_exited() {
                 peer_exited = true;
@@ -1900,7 +1912,7 @@ impl Vm {
             if peer_exited {
                 // Clear stale queued guest faults and drain the local flush worker without
                 // servicing UFFD against a dead process (review 461 #2942).
-                self.pending_faults.clear();
+                self.window_dispatch.pending_faults.clear();
                 self.drain_disk_no_uffd(index)?;
             } else if let Err(err) = self.drain_disk(index) {
                 // If the peer exited mid-flush while `drain_disk` serviced UFFD faults, drop
@@ -1910,13 +1922,13 @@ impl Vm {
                 if self.peer.has_exited() {
                     peer_exited = true;
                     self.gone.store(true, Ordering::Release);
-                    self.pending_faults.clear();
+                    self.window_dispatch.pending_faults.clear();
                     self.drain_disk_no_uffd(index)?;
                 } else {
                     return Err(err);
                 }
             }
-            debug_assert!(self.inflight_faults.is_empty() && self.deferred_cold_faults.is_empty());
+            debug_assert!(self.cold.inflight.is_empty() && self.cold.deferred.is_empty());
             // Nothing here reads the window's pages to judge them. A detach is the VM process
             // hanging up its cell, which this can't tell apart: a paused VM's `release_cell` for a
             // migration, whose window stays mapped, or its VMM tearing down, which unmaps or
@@ -1968,7 +1980,9 @@ impl Vm {
         #[cfg(target_os = "linux")]
         {
             let base = self.regions[index].described.base_host_virt_addr;
-            self.pending_faults.retain(|fault| !(base..base + window_len).contains(&fault.address));
+            self.window_dispatch
+                .pending_faults
+                .retain(|fault| !(base..base + window_len).contains(&fault.address));
             if !peer_exited
                 && window_len > 0
                 && let Filling::Faults(uffd) = &self.filling
@@ -1988,7 +2002,7 @@ impl Vm {
         &self,
         index: usize,
         disk_size: u64,
-    ) -> Result<Vec<Range<u64>>, String> {
+    ) -> Result<Vec<Range<u64>>, Error> {
         let (runs, _) = self.scan_materialized_private_step(index, 0, disk_size, u64::MAX)?;
         Ok(runs)
     }
@@ -2004,7 +2018,7 @@ impl Vm {
         from: u64,
         disk_size: u64,
         budget_bytes: u64,
-    ) -> Result<(Vec<Range<u64>>, u64), String> {
+    ) -> Result<(Vec<Range<u64>>, u64), Error> {
         let Some(disk) = self.regions[index].disk() else {
             return Ok((Vec::new(), disk_size));
         };
@@ -2058,12 +2072,12 @@ impl Vm {
             return Ok((Vec::new(), cursor.min(disk_size)));
         }
         let base = self.regions[index].described.base_host_virt_addr;
-        let pagemap = self.guest.private_pages().map_err(|err| format!("its pagemap: {err}"))?;
+        let pagemap = self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
         let mut out: Vec<Range<u64>> = Vec::new();
         for span in spans {
             let found = pagemap
                 .runs(base + span.start, base + span.end)
-                .map_err(|err| format!("scanning disk private pages: {err}"))?;
+                .map_err(|err| Error::io("scanning disk private pages", err))?;
             for r in found {
                 let start = r.start - base;
                 let end = r.end - base;
