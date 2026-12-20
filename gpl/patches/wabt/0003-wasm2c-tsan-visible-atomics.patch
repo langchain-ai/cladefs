@@ -1,0 +1,497 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm2c: TSan-visible Wasm/DAX atomics and uninstrumented bulk memory ops under WASM_RT_TSAN
+
+Under --config=unkernel-tsan, uk*.c is compiled without -fsanitize=thread so
+Linux's READ_ONCE/WRITE_ONCE and KCSAN-annotated data_race() struct copies
+(e.g. arch_dup_task_struct, sk_clone) do not trigger benign kernel race noise,
+while gpl/host and wasm-rt-* remain fully instrumented.
+
+Two gaps broke that boundary:
+1. Uninstrumented uk*.c lowered Wasm atomics and DAX quiesce atomics to bare
+   CPU instructions invisible to TSan, hiding Linux's spinlock, mutex, slab,
+   buddy-allocator, and RCU node happens-before edges from TSan when host
+   imports (fd_disk, WASI) touched reused guest pages or shadow stacks.
+2. Uninstrumented uk*.c lowered Wasm bulk memory operations (memory.copy,
+   memory.fill, memory.init) to glibc memmove/memset/memcpy, which hit TSan's
+   global libc interceptors even though scalar plain loads/stores in uk*.c are
+   uninstrumented. Furthermore, clang -O1 tail-called and inlined
+   memory_copy_shared/memory_fill_shared, defeating stack-frame suppressions
+   and causing sporadic false races whenever buddy/SLUB recycled pages across
+   CPUs (e.g. mas_wr_store_entry vs _copy_to_iter).
+
+When WASM_RT_TSAN=1 is defined for uk*.c:
+- Route all Wasm shared-memory atomic loads, stores, RMWs, exchanges, CAS,
+  and DAX quiesce atomics through <sanitizer/tsan_interface_atomic.h> so TSan
+  observes Linux spinlock, mutex, allocator, and RCU node lock edges (and
+  route atomic_fence() through __tsan_atomic_thread_fence for completeness,
+  noting compiler-rt's TSan fence does not model standalone fence-only
+  happens-before).
+- Implement Wasm bulk memory fill/copy/init via volatile word/byte loops so
+  plain bulk accesses match plain scalar accesses without invoking TSan's libc
+  interceptors (keeping non-TSan load_data on wasm_rt_memcpy).
+
+diff --git a/src/template/wasm2c.declarations.c b/src/template/wasm2c.declarations.c
+--- a/src/template/wasm2c.declarations.c
++++ b/src/template/wasm2c.declarations.c
+@@ -130,6 +130,131 @@
+       TRAP(OOB);                                 \
+   } while (0);
+ 
++#if defined(WASM_RT_TSAN) && WASM_RT_TSAN
++#include <sanitizer/tsan_interface_atomic.h>
++#define WASM_RT_DAX_LOAD_U32_SC(p) \
++  ((uint32_t)__tsan_atomic32_load((const volatile __tsan_atomic32*)(p), \
++                                  __tsan_memory_order_seq_cst))
++#define WASM_RT_DAX_STORE_U32_SC(p, v) \
++  __tsan_atomic32_store((volatile __tsan_atomic32*)(p), \
++                        (__tsan_atomic32)(v), __tsan_memory_order_seq_cst)
++#define WASM_RT_DAX_STORE_U32_REL(p, v) \
++  __tsan_atomic32_store((volatile __tsan_atomic32*)(p), \
++                        (__tsan_atomic32)(v), __tsan_memory_order_release)
++#define WASM_RT_DAX_LOAD_U8_ACQ(p) \
++  ((uint8_t)__tsan_atomic8_load((const volatile __tsan_atomic8*)(p), \
++                                __tsan_memory_order_acquire))
++#define WASM_RT_DAX_CAS_U8_ACQ_REL(p, exp_ptr, des) \
++  ({ \
++    __tsan_atomic8 tsan_e_ = (__tsan_atomic8)(*(exp_ptr)); \
++    int tsan_ok_ = __tsan_atomic8_compare_exchange_strong( \
++        (volatile __tsan_atomic8*)(p), &tsan_e_, (__tsan_atomic8)(des), \
++        __tsan_memory_order_acq_rel, __tsan_memory_order_acquire); \
++    *(exp_ptr) = (uint8_t)tsan_e_; \
++    tsan_ok_ != 0; \
++  })
++#define WASM_RT_DAX_FETCH_ADD_U32_ACQ_REL(p, v) \
++  ((uint32_t)__tsan_atomic32_fetch_add((volatile __tsan_atomic32*)(p), \
++                                       (__tsan_atomic32)(v), \
++                                       __tsan_memory_order_acq_rel))
++
++/*
++ * Uninstrumented uk*.c bulk memory ops (memory.fill / memory.copy / memory.init):
++ * plain Wasm scalar loads/stores in uk*.c are intentionally uninstrumented so
++ * Linux's READ_ONCE/WRITE_ONCE and KCSAN-annotated data_race() struct copies
++ * (e.g. arch_dup_task_struct, sk_clone) do not trigger false TSan reports.
++ * Calling libc memset/memmove/memcpy directly from uk*.c still hits TSan's libc
++ * interceptors; use volatile word/byte loops so bulk plain loads/stores match
++ * scalar plain loads/stores, while Wasm atomics and DAX quiesce atomics flow
++ * through __tsan_atomic* to preserve every synchronization edge for gpl/host
++ * and wasm-rt with zero TSan suppressions.
++ */
++typedef uint64_t __attribute__((aligned(1), may_alias)) wasm_rt_unaligned_u64;
++
++static inline void wasm_rt_bulk_memset(void* dst, int val, size_t n) {
++  volatile uint8_t* d = (volatile uint8_t*)dst;
++  uint8_t b = (uint8_t)val;
++  if (n >= 8) {
++    uint64_t w = (uint64_t)b * 0x0101010101010101ULL;
++    while (n >= 8) {
++      *(volatile wasm_rt_unaligned_u64*)d = w;
++      d += 8;
++      n -= 8;
++    }
++  }
++  while (n--) {
++    *d++ = b;
++  }
++}
++
++static inline void wasm_rt_bulk_memcpy(void* dst, const void* src, size_t n) {
++  volatile uint8_t* d = (volatile uint8_t*)dst;
++  const volatile uint8_t* s = (const volatile uint8_t*)src;
++  while (n >= 8) {
++    *(volatile wasm_rt_unaligned_u64*)d =
++        *(const volatile wasm_rt_unaligned_u64*)s;
++    d += 8;
++    s += 8;
++    n -= 8;
++  }
++  while (n--) {
++    *d++ = *s++;
++  }
++}
++
++static inline void wasm_rt_bulk_memmove(void* dst, const void* src, size_t n) {
++  uintptr_t da = (uintptr_t)dst;
++  uintptr_t sa = (uintptr_t)src;
++  if (da == sa || n == 0) {
++    return;
++  }
++  if (da < sa || da - sa >= n) {
++    volatile uint8_t* d = (volatile uint8_t*)dst;
++    const volatile uint8_t* s = (const volatile uint8_t*)src;
++    if (da > sa || sa - da >= 8) {
++      while (n >= 8) {
++        *(volatile wasm_rt_unaligned_u64*)d =
++            *(const volatile wasm_rt_unaligned_u64*)s;
++        d += 8;
++        s += 8;
++        n -= 8;
++      }
++    }
++    while (n--) {
++      *d++ = *s++;
++    }
++  } else {
++    volatile uint8_t* d = (volatile uint8_t*)dst + n;
++    const volatile uint8_t* s = (const volatile uint8_t*)src + n;
++    if (da - sa >= 8) {
++      while (n >= 8) {
++        d -= 8;
++        s -= 8;
++        *(volatile wasm_rt_unaligned_u64*)d =
++            *(const volatile wasm_rt_unaligned_u64*)s;
++        n -= 8;
++      }
++    }
++    while (n--) {
++      *--d = *--s;
++    }
++  }
++}
++#else
++#define WASM_RT_DAX_LOAD_U32_SC(p) __atomic_load_n((p), __ATOMIC_SEQ_CST)
++#define WASM_RT_DAX_STORE_U32_SC(p, v) __atomic_store_n((p), (v), __ATOMIC_SEQ_CST)
++#define WASM_RT_DAX_STORE_U32_REL(p, v) __atomic_store_n((p), (v), __ATOMIC_RELEASE)
++#define WASM_RT_DAX_LOAD_U8_ACQ(p) __atomic_load_n((p), __ATOMIC_ACQUIRE)
++#define WASM_RT_DAX_CAS_U8_ACQ_REL(p, exp_ptr, des) \
++  __atomic_compare_exchange_n((p), (exp_ptr), (des), false, __ATOMIC_ACQ_REL, \
++                              __ATOMIC_ACQUIRE)
++#define WASM_RT_DAX_FETCH_ADD_U32_ACQ_REL(p, v) \
++  __atomic_fetch_add((p), (v), __ATOMIC_ACQ_REL)
++#define wasm_rt_bulk_memset(dst, val, n) memset((dst), (val), (n))
++#define wasm_rt_bulk_memcpy(dst, src, n) wasm_rt_memcpy((dst), (src), (n))
++#define wasm_rt_bulk_memmove(dst, src, n) memmove((dst), (src), (n))
++#endif
++
+ #ifdef WASM_RT_DAX
+ /*
+  * An access past the RAM's end: in the DAX window, fault its pages in (and
+@@ -179,10 +304,10 @@
+   if (UNLIKELY(slot >= WASM_RT_DAX_MAX_SLOTS))
+     slot = 0;
+   for (;;) {
+-    __atomic_store_n(&q->slots[slot].active, 1u, __ATOMIC_SEQ_CST);
+-    if (LIKELY(__atomic_load_n(&q->freeze, __ATOMIC_SEQ_CST) == 0u))
++    WASM_RT_DAX_STORE_U32_SC(&q->slots[slot].active, 1u);
++    if (LIKELY(WASM_RT_DAX_LOAD_U32_SC(&q->freeze) == 0u))
+       return;
+-    __atomic_store_n(&q->slots[slot].active, 0u, __ATOMIC_RELEASE);
++    WASM_RT_DAX_STORE_U32_REL(&q->slots[slot].active, 0u);
+     if (q->wait_unfrozen)
+       q->wait_unfrozen(q->wait_ctx);
+   }
+@@ -194,7 +319,7 @@
+   uint32_t slot = wasm_rt_dax_slot;
+   if (UNLIKELY(slot >= WASM_RT_DAX_MAX_SLOTS))
+     slot = 0;
+-  __atomic_store_n(&q->slots[slot].active, 0u, __ATOMIC_RELEASE);
++  WASM_RT_DAX_STORE_U32_REL(&q->slots[slot].active, 0u);
+ }
+ 
+ static inline void wasm_rt_dax_guard_cleanup(wasm_rt_dax_quiesce_t** qp) {
+@@ -235,7 +360,7 @@
+   uint64_t first_pfn = dax_off >> 12;
+   uint64_t last_pfn = (dax_off + len - 1) >> 12;
+   for (uint64_t pfn = first_pfn; pfn <= last_pfn; pfn++) {
+-    uint8_t st = __atomic_load_n(&v->dax_state_table[pfn], __ATOMIC_ACQUIRE);
++    uint8_t st = WASM_RT_DAX_LOAD_U8_ACQ(&v->dax_state_table[pfn]);
+     if (UNLIKELY(st == 0)) {
+       uint64_t foff = pfn << 12;
+       uint64_t rem = (dax_off + len) - foff;
+@@ -246,11 +371,10 @@
+     if (is_write && st == 1) {
+       if (v->dax_fast_wp_dirty_list) {
+         uint8_t expected = 1;
+-        if (__atomic_compare_exchange_n(&v->dax_state_table[pfn], &expected, 2,
+-                                        false, __ATOMIC_ACQ_REL,
+-                                        __ATOMIC_ACQUIRE)) {
++        if (WASM_RT_DAX_CAS_U8_ACQ_REL(&v->dax_state_table[pfn], &expected,
++                                       2)) {
+           uint32_t idx =
+-              __atomic_fetch_add(v->dax_dirty_count, 1u, __ATOMIC_ACQ_REL);
++              WASM_RT_DAX_FETCH_ADD_U32_ACQ_REL(v->dax_dirty_count, 1u);
+           if (idx < v->dax_dirty_cap)
+             v->dax_dirty_list[idx] = (uint32_t)pfn;
+         } else if (UNLIKELY(expected != 2)) {
+@@ -280,7 +404,7 @@
+     TRAP(OOB);
+   v->dax_fault_cb(v->dax_fault_ctx, foff, fsz, is_write);
+   uint8_t st =
+-      __atomic_load_n(&v->dax_state_table[foff >> 12], __ATOMIC_ACQUIRE);
++      WASM_RT_DAX_LOAD_U8_ACQ(&v->dax_state_table[foff >> 12]);
+   if (UNLIKELY(st == 0 || (is_write && !v->dax_fast_wp_dirty_list && st != 2))) {
+     if (++(*stale_retries) > 64u)
+       TRAP(OOB);
+@@ -598,7 +722,7 @@
+   if (!n) {
+     return;
+   }
+-  wasm_rt_memcpy(dest, src, n);
++  wasm_rt_bulk_memcpy(dest, src, n);
+ }
+ 
+ #ifdef WASM_RT_DAX
+@@ -1238,15 +1362,15 @@
+ static inline void memory_fill(wasm_rt_memory_t* mem, u64 d, u32 val, u64 n) {
+ #ifdef WASM_RT_DAX
+   if (LIKELY(n <= mem->size && d <= mem->size - n)) {
+-    memset(&mem->data[d], val, n);
++    wasm_rt_bulk_memset(&mem->data[d], val, n);
+     return;
+   }
+   wasm_rt_dax_quiesce_t* q = WASM_RT_DAX_ENTER(mem, d, n, true);
+-  memset(&mem->data[d], val, n);
++  wasm_rt_bulk_memset(&mem->data[d], val, n);
+   wasm_rt_dax_exit(q);
+ #else
+   MEM_RANGE_CHECK(mem, d, n, true);
+-  memset(&mem->data[d], val, n);
++  wasm_rt_bulk_memset(&mem->data[d], val, n);
+ #endif
+ }
+ 
+@@ -1258,17 +1382,17 @@
+ #ifdef WASM_RT_DAX
+   if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
+              n <= src->size && src_addr <= src->size - n)) {
+-    memmove(&dest->data[dest_addr], &src->data[src_addr], n);
++    wasm_rt_bulk_memmove(&dest->data[dest_addr], &src->data[src_addr], n);
+     return;
+   }
+   wasm_rt_dax_quiesce_t* q = wasm_rt_dax_enter2(
+       WASM_RT_DAX_VIEW(dest), dest_addr, WASM_RT_DAX_VIEW(src), src_addr, n);
+-  memmove(&dest->data[dest_addr], &src->data[src_addr], n);
++  wasm_rt_bulk_memmove(&dest->data[dest_addr], &src->data[src_addr], n);
+   wasm_rt_dax_exit(q);
+ #else
+   MEM_RANGE_CHECK(dest, dest_addr, n, true);
+   MEM_RANGE_CHECK(src, src_addr, n, false);
+-  memmove(&dest->data[dest_addr], &src->data[src_addr], n);
++  wasm_rt_bulk_memmove(&dest->data[dest_addr], &src->data[src_addr], n);
+ #endif
+ }
+ 
+@@ -1290,15 +1414,15 @@
+                                       u64 n) {
+ #ifdef WASM_RT_DAX
+   if (LIKELY(n <= mem->size && d <= mem->size - n)) {
+-    memset((void*)(uintptr_t)&mem->data[d], val, n);
++    wasm_rt_bulk_memset((void*)(uintptr_t)&mem->data[d], val, n);
+     return;
+   }
+   wasm_rt_dax_quiesce_t* q = WASM_RT_DAX_ENTER(mem, d, n, true);
+-  memset((void*)(uintptr_t)&mem->data[d], val, n);
++  wasm_rt_bulk_memset((void*)(uintptr_t)&mem->data[d], val, n);
+   wasm_rt_dax_exit(q);
+ #else
+   MEM_RANGE_CHECK(mem, d, n, true);
+-  memset((void*)(uintptr_t)&mem->data[d], val, n);
++  wasm_rt_bulk_memset((void*)(uintptr_t)&mem->data[d], val, n);
+ #endif
+ }
+ 
+@@ -1310,19 +1434,19 @@
+ #ifdef WASM_RT_DAX
+   if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
+              n <= src->size && src_addr <= src->size - n)) {
+-    memmove((void*)(uintptr_t)&dest->data[dest_addr],
++    wasm_rt_bulk_memmove((void*)(uintptr_t)&dest->data[dest_addr],
+             (const void*)(uintptr_t)&src->data[src_addr], n);
+     return;
+   }
+   wasm_rt_dax_quiesce_t* q = wasm_rt_dax_enter2(
+       WASM_RT_DAX_VIEW(dest), dest_addr, WASM_RT_DAX_VIEW(src), src_addr, n);
+-  memmove((void*)(uintptr_t)&dest->data[dest_addr],
++  wasm_rt_bulk_memmove((void*)(uintptr_t)&dest->data[dest_addr],
+           (const void*)(uintptr_t)&src->data[src_addr], n);
+   wasm_rt_dax_exit(q);
+ #else
+   MEM_RANGE_CHECK(dest, dest_addr, n, true);
+   MEM_RANGE_CHECK(src, src_addr, n, false);
+-  memmove((void*)(uintptr_t)&dest->data[dest_addr],
++  wasm_rt_bulk_memmove((void*)(uintptr_t)&dest->data[dest_addr],
+           (const void*)(uintptr_t)&src->data[src_addr], n);
+ #endif
+ }
+@@ -1335,17 +1459,17 @@
+ #ifdef WASM_RT_DAX
+   if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
+              n <= src->size && src_addr <= src->size - n)) {
+-    memmove((void*)(uintptr_t)&dest->data[dest_addr], &src->data[src_addr], n);
++    wasm_rt_bulk_memmove((void*)(uintptr_t)&dest->data[dest_addr], &src->data[src_addr], n);
+     return;
+   }
+   wasm_rt_dax_quiesce_t* q = wasm_rt_dax_enter2(
+       WASM_RT_DAX_VIEW(dest), dest_addr, WASM_RT_DAX_VIEW(src), src_addr, n);
+-  memmove((void*)(uintptr_t)&dest->data[dest_addr], &src->data[src_addr], n);
++  wasm_rt_bulk_memmove((void*)(uintptr_t)&dest->data[dest_addr], &src->data[src_addr], n);
+   wasm_rt_dax_exit(q);
+ #else
+   MEM_RANGE_CHECK(dest, dest_addr, n, true);
+   MEM_RANGE_CHECK(src, src_addr, n, false);
+-  memmove((void*)(uintptr_t)&dest->data[dest_addr], &src->data[src_addr], n);
++  wasm_rt_bulk_memmove((void*)(uintptr_t)&dest->data[dest_addr], &src->data[src_addr], n);
+ #endif
+ }
+ 
+@@ -1358,19 +1482,19 @@
+ #ifdef WASM_RT_DAX
+   if (LIKELY(n <= dest->size && dest_addr <= dest->size - n &&
+              n <= src->size && src_addr <= src->size - n)) {
+-    memmove(&dest->data[dest_addr],
++    wasm_rt_bulk_memmove(&dest->data[dest_addr],
+             (const void*)(uintptr_t)&src->data[src_addr], n);
+     return;
+   }
+   wasm_rt_dax_quiesce_t* q = wasm_rt_dax_enter2(
+       WASM_RT_DAX_VIEW(dest), dest_addr, WASM_RT_DAX_VIEW(src), src_addr, n);
+-  memmove(&dest->data[dest_addr],
++  wasm_rt_bulk_memmove(&dest->data[dest_addr],
+           (const void*)(uintptr_t)&src->data[src_addr], n);
+   wasm_rt_dax_exit(q);
+ #else
+   MEM_RANGE_CHECK(dest, dest_addr, n, true);
+   MEM_RANGE_CHECK(src, src_addr, n, false);
+-  memmove(&dest->data[dest_addr],
++  wasm_rt_bulk_memmove(&dest->data[dest_addr],
+           (const void*)(uintptr_t)&src->data[src_addr], n);
+ #endif
+ }
+diff --git a/src/template/wasm2c_atomicops.declarations.c b/src/template/wasm2c_atomicops.declarations.c
+--- a/src/template/wasm2c_atomicops.declarations.c
++++ b/src/template/wasm2c_atomicops.declarations.c
+@@ -1,5 +1,46 @@
+ #include <stdatomic.h>
+ 
++#if defined(WASM_RT_TSAN) && WASM_RT_TSAN
++#include <sanitizer/tsan_interface_atomic.h>
++#define WASM_RT_TSAN_ATOM_u8  __tsan_atomic8
++#define WASM_RT_TSAN_ATOM_u16 __tsan_atomic16
++#define WASM_RT_TSAN_ATOM_u32 __tsan_atomic32
++#define WASM_RT_TSAN_ATOM_u64 __tsan_atomic64
++#define WASM_RT_TSAN_OP_u8(op)  __tsan_atomic8_##op
++#define WASM_RT_TSAN_OP_u16(op) __tsan_atomic16_##op
++#define WASM_RT_TSAN_OP_u32(op) __tsan_atomic32_##op
++#define WASM_RT_TSAN_OP_u64(op) __tsan_atomic64_##op
++#define WASM_RT_ATOMIC_LOAD_SC(t, ptr)                                      \
++  ((t)WASM_RT_TSAN_OP_##t(load)(                                            \
++      (const volatile WASM_RT_TSAN_ATOM_##t*)(ptr),                         \
++      __tsan_memory_order_seq_cst))
++#define WASM_RT_ATOMIC_STORE_SC(t, ptr, val)                                \
++  WASM_RT_TSAN_OP_##t(store)((volatile WASM_RT_TSAN_ATOM_##t*)(ptr),        \
++                             (WASM_RT_TSAN_ATOM_##t)(val),                  \
++                             __tsan_memory_order_seq_cst)
++#define WASM_RT_ATOMIC_XCHG_SC(t, ptr, val)                                 \
++  ((t)WASM_RT_TSAN_OP_##t(exchange)((volatile WASM_RT_TSAN_ATOM_##t*)(ptr), \
++                                    (WASM_RT_TSAN_ATOM_##t)(val),           \
++                                    __tsan_memory_order_seq_cst))
++#define WASM_RT_ATOMIC_CMP_XCHG_SC(t, ptr, exp_ptr, rep)                    \
++  do {                                                                      \
++    WASM_RT_TSAN_ATOM_##t tsan_exp_ = (WASM_RT_TSAN_ATOM_##t)(*(exp_ptr));  \
++    WASM_RT_TSAN_OP_##t(compare_exchange_strong)(                           \
++        (volatile WASM_RT_TSAN_ATOM_##t*)(ptr), &tsan_exp_,                 \
++        (WASM_RT_TSAN_ATOM_##t)(rep), __tsan_memory_order_seq_cst,          \
++        __tsan_memory_order_seq_cst);                                       \
++    *(exp_ptr) = (t)tsan_exp_;                                              \
++  } while (0)
++#else
++#define WASM_RT_ATOMIC_LOAD_SC(t, ptr) atomic_load((_Atomic t*)(ptr))
++#define WASM_RT_ATOMIC_STORE_SC(t, ptr, val) \
++  atomic_store((_Atomic t*)(ptr), (val))
++#define WASM_RT_ATOMIC_XCHG_SC(t, ptr, val) \
++  atomic_exchange((_Atomic t*)(ptr), (val))
++#define WASM_RT_ATOMIC_CMP_XCHG_SC(t, ptr, exp_ptr, rep) \
++  atomic_compare_exchange_strong((_Atomic t*)(ptr), (exp_ptr), (rep))
++#endif
++
+ #ifndef WASM_RT_C11_AVAILABLE
+ #error "C11 is required for Wasm threads and shared memory support"
+ #endif
+@@ -133,7 +174,7 @@
+       uint8_t* const wasm_rt_local_memory_base, wasm_rt_shared_memory_t* mem, \
+       u64 addr) {                                                             \
+     ATOMIC_ALIGNMENT_CHECK(addr, t1);                                         \
+-    t1 result = atomic_load((_Atomic t1*)MEM_ADDR_ATOMIC(mem, addr));          \
++    t1 result = WASM_RT_ATOMIC_LOAD_SC(t1, MEM_ADDR_ATOMIC(mem, addr));       \
+     t3 ret = (t3)(t2)WASM_ADJUST_ENDIAN_##t1(result);                         \
+     force_read(ret);                                                          \
+     return ret;                                                               \
+@@ -162,7 +203,7 @@
+       u64 addr, t2 value) {                                                   \
+     ATOMIC_ALIGNMENT_CHECK(addr, t1);                                         \
+     t1 wrapped = WASM_ADJUST_ENDIAN_##t1((t1)value);                          \
+-    atomic_store((_Atomic t1*)MEM_ADDR_ATOMIC(mem, addr), wrapped);            \
++    WASM_RT_ATOMIC_STORE_SC(t1, MEM_ADDR_ATOMIC(mem, addr), wrapped);         \
+   }                                                                           \
+   DEF_MEM_CHECKS1(name##_shared, _shared_, t1, , void, t2)
+ 
+@@ -180,18 +221,25 @@
+ // checking that the value hasn't changed in the middle.
+ #define WASM_RT_ATOMIC_RMW(t, ptr, value, opname, op, ret)    \
+   do {                                                        \
+-    t raw = atomic_load(ptr);                                 \
++    t raw = WASM_RT_ATOMIC_LOAD_SC(t, ptr);                   \
+     while (1) {                                               \
+       ret = WASM_ADJUST_ENDIAN_##t(raw);                      \
+       t new_raw = WASM_ADJUST_ENDIAN_##t((ret)op(value));     \
+-      if (atomic_compare_exchange_weak(ptr, &raw, new_raw)) { \
++      t prev_raw = raw;                                       \
++      WASM_RT_ATOMIC_CMP_XCHG_SC(t, ptr, &raw, new_raw);      \
++      if (raw == prev_raw) {                                  \
+         break;                                                \
+       }                                                       \
+     }                                                         \
+   } while (0)
++#elif defined(WASM_RT_TSAN) && WASM_RT_TSAN
++#define WASM_RT_ATOMIC_RMW(t, ptr, value, opname, op, ret)                  \
++  ret = (t)WASM_RT_TSAN_OP_##t(opname)(                                     \
++      (volatile WASM_RT_TSAN_ATOM_##t*)(ptr),                               \
++      (WASM_RT_TSAN_ATOM_##t)(value), __tsan_memory_order_seq_cst)
+ #else
+ #define WASM_RT_ATOMIC_RMW(t, ptr, value, opname, op, ret) \
+-  ret = atomic_##opname(ptr, value)
++  ret = atomic_##opname((_Atomic t*)(ptr), value)
+ #endif
+ 
+ #define DEFINE_ATOMIC_RMW(name, opname, op, t1, t2)                           \
+@@ -214,8 +262,8 @@
+     ATOMIC_ALIGNMENT_CHECK(addr, t1);                                         \
+     t1 wrapped = (t1)value;                                                   \
+     t1 ret;                                                                   \
+-    WASM_RT_ATOMIC_RMW(t1, (_Atomic t1*)MEM_ADDR_ATOMIC(mem, addr), wrapped,   \
+-                       opname, op, ret);                                      \
++    WASM_RT_ATOMIC_RMW(t1, MEM_ADDR_ATOMIC(mem, addr), wrapped, opname, op,   \
++                       ret);                                                  \
+     return (t2)ret;                                                           \
+   }                                                                           \
+   DEF_MEM_CHECKS1(name##_shared, _shared_, t1, return, t2, t2)
+@@ -277,7 +325,7 @@
+       u64 addr, t2 value) {                                                    \
+     ATOMIC_ALIGNMENT_CHECK(addr, t1);                                          \
+     t1 wrapped = WASM_ADJUST_ENDIAN_##t1((t1)value);                           \
+-    t1 ret = atomic_##opname((_Atomic t1*)MEM_ADDR_ATOMIC(mem, addr), wrapped); \
++    t1 ret = WASM_RT_ATOMIC_XCHG_SC(t1, MEM_ADDR_ATOMIC(mem, addr), wrapped);  \
+     return (t2)WASM_ADJUST_ENDIAN_##t1(ret);                                   \
+   }                                                                            \
+   DEF_MEM_CHECKS1(name##_shared, _shared_, t1, return, t2, t2)
+@@ -312,8 +360,8 @@
+     ATOMIC_ALIGNMENT_CHECK(addr, t2);                                         \
+     t2 expected_wrapped = WASM_ADJUST_ENDIAN_##t2((t2)expected);              \
+     t2 replacement_wrapped = WASM_ADJUST_ENDIAN_##t2((t2)replacement);        \
+-    atomic_compare_exchange_strong((_Atomic t2*)MEM_ADDR_ATOMIC(mem, addr),    \
+-                                   &expected_wrapped, replacement_wrapped);   \
++    WASM_RT_ATOMIC_CMP_XCHG_SC(t2, MEM_ADDR_ATOMIC(mem, addr),                \
++                               &expected_wrapped, replacement_wrapped);       \
+     return (t1)WASM_ADJUST_ENDIAN_##t2(expected_wrapped);                     \
+   }                                                                           \
+   DEF_MEM_CHECKS2(name##_shared, _shared_, t2, return, t1, t1, t1)
+@@ -420,4 +468,8 @@
+ }
+ DEF_MEM_CHECKS1(memory_atomic_notify_shared, _shared_, u32, return, u32, u32)
+ 
++#if defined(WASM_RT_TSAN) && WASM_RT_TSAN
++#define atomic_fence() __tsan_atomic_thread_fence(__tsan_memory_order_seq_cst)
++#else
+ #define atomic_fence() atomic_thread_fence(memory_order_seq_cst)
++#endif

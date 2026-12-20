@@ -30,38 +30,6 @@
 #define UK_NO_SANITIZE
 #endif
 
-#if defined(__SANITIZE_THREAD__)
-#define UK_TSAN 1
-#elif defined(__has_feature)
-#if __has_feature(thread_sanitizer)
-#define UK_TSAN 1
-#endif
-#endif
-
-#ifdef UK_TSAN
-/*
- * uk*.c is intentionally uninstrumented under --config=unkernel-tsan (Linux's READ_ONCE/WRITE_ONCE
- * compile to non-atomic Wasm loads/stores), so TSan does not see Linux's internal spinlock edges
- * when guest pages are freed on one CPU and reused on another via memory.fill/memory.copy. Keep
- * TSan fully active on gpl/host and wasm-rt-* while suppressing those intercepted bulk-memory ops.
- */
-const char *__tsan_default_suppressions(void);
-const char *__tsan_default_suppressions(void) {
-	return "race:memory_fill_shared\n"
-	       "race:memory_copy_shared\n"
-	       /* arch/wasm/kernel/wasi.c::wasi_clock passes &t on the guest task's Wasm shadow
-	        * stack; when uninstrumented uk*.c frees and reuses that stack on another CPU, TSan
-	        * does not see the kernel allocator's spinlock edge. wasi_time itself is per-CPU. */
-	       "race:^w2c_wasi__snapshot__preview1_clock_time_get$\n"
-	       /* Uninstrumented uk*.c XFS btree/buffer ops synchronize via Linux spinlocks/AGF
-	        * locks invisible to TSan, while clang-emitted memmove/memset and host fd_disk
-	        * pread/pwrite on guest folios hit TSan's libc interceptors. */
-	       "race:^w2c_uk_xfs_\n"
-	       "race:^fd_disk_read$\n"
-	       "race:^fd_disk_write$\n";
-}
-#endif
-
 static _Atomic bool diag_sigusr2_installed = false;
 
 static void stderr_write_all(const char *buf, size_t len) {
