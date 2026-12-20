@@ -406,11 +406,12 @@ impl Connection {
                             }
                         };
                         let pool_commit = Arc::clone(pool);
+                        let local_commit = Arc::clone(daemon.host.local());
                         let disk_commit = Arc::clone(&disk);
                         let staging_commit = staging.clone();
                         let final_path = match cells::blocking(move || {
                             pool_commit
-                                .commit_staged(&disk_commit, made, &staging_commit)
+                                .commit_staged(&local_commit, &disk_commit, made, &staging_commit)
                                 .map_err(|err| err.errno())
                         })
                         .await

@@ -120,10 +120,28 @@ fn main() {
         }
     }
 
-    // What a launcher left open is not this process's: only `--io-fd` is (board 17799).
-    let handed: Vec<i32> = io_fd.into_iter().collect();
+    // What a launcher left open is not this process's: keep only `--io-fd` and any descriptor
+    // explicitly handed for `--kernel`, `--lisafsd-bin`, or `--initrd` via `/proc/self/fd/N` or
+    // `/dev/fd/N` (board 17799). Those binary descriptors are closed right after spawning the
+    // helper, before confining the gofer.
+    let mut handed: Vec<i32> = io_fd.into_iter().collect();
+    let mut path_fds: Vec<i32> = Vec::new();
+    for path in [kernel.as_deref(), lisafsd_bin.as_deref(), initrd.as_deref()].into_iter().flatten()
+    {
+        if let Some(fd) = inherited_path_fd(path) {
+            if Some(fd) == io_fd {
+                usage(&format!("--io-fd {fd} cannot also be passed as {}", path.display()));
+            }
+            if !path_fds.contains(&fd) {
+                path_fds.push(fd);
+            }
+            if !handed.contains(&fd) {
+                handed.push(fd);
+            }
+        }
+    }
     if let Err(err) = confine::close_inherited(&handed) {
-        usage(&format!("closing inherited descriptors but --io-fd {io_fd:?}: {err}"));
+        usage(&format!("closing inherited descriptors but {handed:?}: {err}"));
     }
 
     // Clear process umask before serving: gVisor's Sentry already applies the sandbox process's
@@ -190,6 +208,13 @@ fn main() {
             std::process::exit(1);
         }
     };
+    for fd in path_fds {
+        // SAFETY: `fd` was validated as a launcher-handed binary descriptor (`>= 3`) distinct from
+        // `--io-fd` and is no longer needed once the helper has been spawned.
+        unsafe {
+            libc::close(fd);
+        }
+    }
 
     // Its endpoint is open and its helper spawned, its guest booting: from here, before the guest
     // mounts the tenant's disk and speaks, it touches only what it holds.
@@ -321,6 +346,18 @@ impl Endpoint {
             }
         }
     }
+}
+
+#[cfg(all(target_os = "linux", not(madsim)))]
+fn inherited_path_fd(path: &std::path::Path) -> Option<i32> {
+    let text = path.to_str()?;
+    let rest = text.strip_prefix("/proc/self/fd/").or_else(|| text.strip_prefix("/dev/fd/"))?;
+    if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // Non-numeric or out-of-range suffixes are ordinary paths, not inherited descriptors.
+    let fd: i32 = rest.parse().ok()?;
+    (fd >= 3).then_some(fd)
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]

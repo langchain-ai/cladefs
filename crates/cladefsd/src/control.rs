@@ -1360,9 +1360,12 @@ async fn commit_staged(
         cladefs_core::caller::finish_to_end(async move {
             let _held = held;
             let staging_for_commit = staging.clone();
-            match cells::blocking(move || Ok(pool.commit_staged(&disk, made, &staging_for_commit)))
-                .await
-                .map_err(status)?
+            let local_for_commit = Arc::clone(daemon_owned.host.local());
+            match cells::blocking(move || {
+                Ok(pool.commit_staged(&local_for_commit, &disk, made, &staging_for_commit))
+            })
+            .await
+            .map_err(status)?
             {
                 Ok(final_path) => {
                     // Clear any `UNMADE` ownership marker carried through staging publication now

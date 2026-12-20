@@ -77,3 +77,81 @@ fn malformed_arguments_are_rejected_before_startup() {
         "--faults", "--invalid"];
     refuses(s3, &bucket, 1, "unknown argument \"--invalid\"");
 }
+
+#[test]
+fn cladefs_gofer_keeps_handed_binary_fds() {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+
+    unsafe extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_SETFD: i32 = 2;
+
+    let gofer = env!("CARGO_BIN_EXE_cladefs-gofer");
+    let dir = std::env::temp_dir().join(format!("cladefs-gofer-fds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let fake_bin = dir.join("fake-lisafsd");
+    std::fs::write(&fake_bin, b"not-an-elf").unwrap();
+    let file = std::fs::File::open(&fake_bin).unwrap();
+    let fd = file.as_raw_fd();
+    let fd_path = format!("/proc/self/fd/{fd}");
+    let listen = dir.join("gofer.sock");
+    let vm_sock = dir.join("vm.sock");
+
+    // Passing `--kernel` and `--lisafsd-bin` as `/proc/self/fd/N` (as an unprivileged launcher
+    // does when handing open binaries over ExtraFiles) must survive `close_inherited`: the gofer
+    // must read the handed file and reject it as a non-ELF rather than failing ENOENT.
+    let mut cmd = Command::new(gofer);
+    cmd.args([
+        "--vm-socket",
+        vm_sock.to_str().unwrap(),
+        "--cell",
+        "0/1",
+        "--kernel",
+        &fd_path,
+        "--lisafsd-bin",
+        &fd_path,
+        "--listen",
+        listen.to_str().unwrap(),
+    ]);
+    // SAFETY: clears FD_CLOEXEC on `fd` in the forked child before exec.
+    unsafe {
+        cmd.pre_exec(move || {
+            if fcntl(fd, F_SETFD, 0) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let output = cmd.output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(
+        !stderr.contains("No such file or directory"),
+        "gofer closed handed binary fd before reading it: {stderr}"
+    );
+    assert!(stderr.contains("ELF"), "expected ELF validation error, got: {stderr}");
+
+    // `--io-fd` cannot collide with a `/proc/self/fd/N` binary argument.
+    let fd_str = fd.to_string();
+    refuses(
+        gofer,
+        &[
+            "--vm-socket",
+            vm_sock.to_str().unwrap(),
+            "--cell",
+            "0/1",
+            "--kernel",
+            &fd_path,
+            "--lisafsd-bin",
+            &fd_path,
+            "--io-fd",
+            &fd_str,
+        ],
+        2,
+        "cannot also be passed as",
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

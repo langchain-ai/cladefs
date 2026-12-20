@@ -235,6 +235,41 @@ pub(crate) struct Takings {
     /// by a run before, its removal's sync lost with that run's process, never back once a take
     /// went past its making. Synced once a run: this run's removals are synced as they are made.
     kept_none: Mutex<HashSet<Key>>,
+    /// Active making-record directories on this host, updated if a staged cell is renamed to its
+    /// canonical path (`move_making_dir`) or its directory is deleted (`remove_making_dir`).
+    making_dirs: Mutex<Vec<(CellId, Arc<Mutex<MakingPath>>)>>,
+    making_dirs_changed: event_listener::Event,
+}
+
+/// Where an in-flight making's directory currently lives on disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum MakingPath {
+    At(std::path::PathBuf),
+    Removed,
+}
+
+/// Tracks one in-flight making's directory path in [`Takings::making_dirs`] until dropped.
+pub(crate) struct MakingDirHandle {
+    host: Arc<crate::Host>,
+    state: Arc<Mutex<MakingPath>>,
+}
+
+impl MakingDirHandle {
+    pub(crate) fn current(&self) -> MakingPath {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
+    pub(crate) fn listen(&self) -> event_listener::EventListener {
+        self.host.takings.making_dirs_changed.listen()
+    }
+}
+
+impl Drop for MakingDirHandle {
+    fn drop(&mut self) {
+        let mut dirs =
+            self.host.takings.making_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        dirs.retain(|(_, entry)| !Arc::ptr_eq(entry, &self.state));
+    }
 }
 
 /// A making under way, counted until it is done, whatever ends it ([`Takings::making`]).
@@ -633,6 +668,62 @@ impl Takings {
         }
         drop(left);
         None
+    }
+
+    /// Registers an in-flight making's directory path so [`Self::move_making_dir`] and
+    /// [`Self::remove_making_dir`] can follow staged renames and directory deletions.
+    pub(crate) fn track_making_dir(
+        host: &Arc<crate::Host>,
+        cell: CellId,
+        path: std::path::PathBuf,
+    ) -> MakingDirHandle {
+        let state = Arc::new(Mutex::new(MakingPath::At(path)));
+        let mut dirs =
+            host.takings.making_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        dirs.push((cell, Arc::clone(&state)));
+        MakingDirHandle { host: Arc::clone(host), state }
+    }
+
+    /// Updates any in-flight making of `cell` whose directory moved from `from` to `to`.
+    pub(crate) fn move_making_dir(
+        &self,
+        cell: CellId,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) {
+        let dirs = self.making_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut moved = false;
+        for (entry_cell, state) in dirs.iter() {
+            if *entry_cell != cell {
+                continue;
+            }
+            let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(&*guard, MakingPath::At(path) if path == from) {
+                *guard = MakingPath::At(to.to_path_buf());
+                moved = true;
+            }
+        }
+        drop(dirs);
+        if moved {
+            self.making_dirs_changed.notify(usize::MAX);
+        }
+    }
+
+    /// Marks any in-flight making whose directory at `path` was removed on disk.
+    pub(crate) fn remove_making_dir(&self, path: &std::path::Path) {
+        let dirs = self.making_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut removed = false;
+        for (_, state) in dirs.iter() {
+            let mut guard = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            if matches!(&*guard, MakingPath::At(cur) if cur == path) {
+                *guard = MakingPath::Removed;
+                removed = true;
+            }
+        }
+        drop(dirs);
+        if removed {
+            self.making_dirs_changed.notify(usize::MAX);
+        }
     }
 
     /// Tells the host's daemon `cell` holds commits not uploaded that no opening of it here will

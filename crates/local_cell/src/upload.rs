@@ -5108,7 +5108,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .await
         };
         written.map_err(failed)?;
-        Ok(Ended::of(dir))
+        Ok(Ended::of(self.host.clone(), cell, dir))
     }
 
     /// cladefs: what an opening does before its take moves the cell `recovering` recovered past
@@ -5851,15 +5851,62 @@ impl Publishing {
 
 /// cladefs: what ends with an unborn cell's making: its making record, removed (board 18522).
 #[derive(Clone)]
-struct Ended(Option<Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>>);
+struct Ended {
+    remove: Option<Arc<dyn Fn() -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>>,
+    tracked: Option<Arc<crate::takings::MakingDirHandle>>,
+}
 
 impl Ended {
     /// Of the making whose record `dir`, its cell's directory, holds.
-    fn of<D: Dir>(dir: Arc<D>) -> Self {
-        Self(Some(Arc::new(move || {
-            let dir = Arc::clone(&dir);
-            host_fs::blocking_async(move || crate::making_record::remove(&*dir)).boxed()
-        })))
+    fn of<D: Dir>(host: Option<Arc<crate::Host>>, cell: CellId, dir: Arc<D>) -> Self {
+        let initial_path = dir.host_path();
+        let tracked = host.zip(initial_path.clone()).map(|(host, path)| {
+            Arc::new(crate::takings::Takings::track_making_dir(&host, cell, path))
+        });
+        let tracked_for_remove = tracked.clone();
+        Self {
+            remove: Some(Arc::new(move || {
+                let dir = Arc::clone(&dir);
+                let initial_path = initial_path.clone();
+                let tracked = tracked_for_remove.clone();
+                async move {
+                    let Some(tracked) = tracked else {
+                        return host_fs::blocking_async(move || {
+                            crate::making_record::remove(&*dir)
+                        })
+                        .await;
+                    };
+                    match tracked.current() {
+                        crate::takings::MakingPath::Removed => Ok(()),
+                        crate::takings::MakingPath::At(path)
+                            if initial_path.as_deref() == Some(path.as_path()) =>
+                        {
+                            host_fs::blocking_async(move || crate::making_record::remove(&*dir))
+                                .await
+                        }
+                        crate::takings::MakingPath::At(moved) => {
+                            match crate::making_record::remove_at(&moved).await {
+                                Err(err)
+                                    if matches!(
+                                        tracked.current(),
+                                        crate::takings::MakingPath::Removed
+                                    ) && err.chain().any(|cause| {
+                                        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                                            io.kind() == std::io::ErrorKind::NotFound
+                                        })
+                                    }) =>
+                                {
+                                    Ok(())
+                                }
+                                res => res,
+                            }
+                        }
+                    }
+                }
+                .boxed()
+            })),
+            tracked,
+        }
     }
 
     /// The making of `cell` ended: its record removed, durably, before anything takes the cell on
@@ -5873,13 +5920,21 @@ impl Ended {
         bucket: &B,
         cell: CellId,
     ) -> Result<(), bucket_cell::Error> {
-        let Some(ended) = &self.0 else { return Ok(()) };
+        let Some(ended) = &self.remove else { return Ok(()) };
         let mut tries = 0u32;
         loop {
+            let changed = self.tracked.as_ref().map(|t| t.listen());
             let Err(err) = ended().await else { return Ok(()) };
             tries = tries.saturating_add(1);
             log::warn!("cladefs: cell {cell}'s making ended, its record not removed: {err:#}");
-            bucket_cell::states::wait_out_take(bucket, tries).await?;
+            if let Some(changed) = changed {
+                tokio::select! {
+                    res = bucket_cell::states::wait_out_take(bucket, tries) => res?,
+                    () = changed => {}
+                }
+            } else {
+                bucket_cell::states::wait_out_take(bucket, tries).await?;
+            }
         }
     }
 }
@@ -5972,6 +6027,7 @@ fn root_making<B: bucket_cell::Bucket + 'static>(
                 }
             }
         };
+        fail::fail_point!("upload::making_root");
         // Made, or ended without it: never made again, nor resumed.
         ended.ended(&*bucket, cell).await?;
         Ok(publishing.made(&bucket, cell, created?).await)
@@ -6305,7 +6361,7 @@ fn resume_making<D: Dir, B: bucket_cell::Bucket + 'static>(
     let placement = token.unwrap_or(0).max(head.token);
     let head = Head { token: placement, ..head };
     let publishing = Publishing::resumed(placement);
-    let ended = Ended::of(dir);
+    let ended = Ended::of(Some(Arc::clone(host)), cell, dir);
     let raiser = make_raiser(
         Some(Arc::clone(host)),
         Arc::clone(&bucket),
