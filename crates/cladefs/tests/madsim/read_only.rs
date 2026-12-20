@@ -1117,3 +1117,575 @@ async fn at_version_open_pin_refresh_crash_reap_and_race() {
     bucket_cell::buggify::disable();
     assert!(violations.is_empty(), "BUGGIFY violations recorded: {violations:?}");
 }
+
+/// Board 19209: a host stall past `PIN_LIVE` (or a shared cached `VersionReader` halting before
+/// a one-shot fork runs) must not fail `ForkCell` or at-version `OpenCell` with a spurious
+/// `ESTALE` or `Error::Lost`. Re-verifying the trusted head must:
+/// 1. Succeed with a fresh `ReaderPin` when the version is still live (cached reader retired
+///    between `versions.open` and `reader.fork_into`, cached reader retired during `admitted()`,
+///    or host stalled past `PIN_LIVE` inside `VersionReader::recover`).
+/// 2. Return `ENOENT` (never `ESTALE` or `EIO`/`Error::Lost`) when the parent cell is deleted and
+///    GC reaps both the stale `ReaderPin` and parent recovery objects during the stall.
+/// 3. Recover identically in the kin `local_cell::upload::Shared::version` at-version open path.
+#[madsim::test]
+async fn version_fork_and_open_recover_from_reader_pin_expiry() {
+    use super::{Home, Kept, ROOTS, boot, control, current_daemon};
+    use bucket_cell::collector::Collector;
+    use bucket_cell::layout::{self, Kind};
+    use bucket_cell::object_bucket::ObjectBucket;
+    use bucket_cell::reader_pin::{PIN_LIVE, PIN_STALE};
+    use cladefs::Errno;
+    use cladefs::cladefsd::control::proto::{
+        CellKind, CreateCellRequest, DeleteCellRequest, ForkCellRequest, MakeVersionRequest,
+        SyncCellRequest,
+    };
+    use futures::stream::BoxStream;
+    use object_store::path::Path as Location;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::path::Path;
+    use std::sync::Mutex;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Get,
+        Put,
+    }
+
+    struct Hook {
+        op: Op,
+        contains: String,
+        node: madsim::task::NodeId,
+        action: HookAction,
+    }
+
+    enum HookAction {
+        Pause { hit: tokio::sync::oneshot::Sender<()>, release: tokio::sync::oneshot::Receiver<()> },
+        Run(Box<dyn FnOnce() + Send>),
+    }
+
+    struct HookStore {
+        inner: Arc<object_store::memory::InMemory>,
+        hook: Arc<Mutex<Option<Hook>>>,
+    }
+
+    impl std::fmt::Debug for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HookStore")
+        }
+    }
+
+    impl HookStore {
+        fn new(inner: Arc<object_store::memory::InMemory>) -> Self {
+            Self { inner, hook: Arc::default() }
+        }
+
+        fn arm_pause(
+            &self,
+            op: Op,
+            contains: impl Into<String>,
+            node: madsim::task::NodeId,
+        ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+            let (hit_tx, hit_rx) = tokio::sync::oneshot::channel();
+            let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+            *self.hook.lock().unwrap() = Some(Hook {
+                op,
+                contains: contains.into(),
+                node,
+                action: HookAction::Pause { hit: hit_tx, release: rel_rx },
+            });
+            (hit_rx, rel_tx)
+        }
+
+        fn arm_run(
+            &self,
+            op: Op,
+            contains: impl Into<String>,
+            node: madsim::task::NodeId,
+            f: impl FnOnce() + Send + 'static,
+        ) {
+            *self.hook.lock().unwrap() = Some(Hook {
+                op,
+                contains: contains.into(),
+                node,
+                action: HookAction::Run(Box::new(f)),
+            });
+        }
+
+        fn take_matching(&self, op: Op, key: &str) -> Option<(madsim::task::NodeId, HookAction)> {
+            let mut slot = self.hook.lock().unwrap();
+            let matches = slot.as_ref().is_some_and(|h| {
+                h.op == op && key.contains(&h.contains) && madsim::plugin::node() == h.node
+            });
+            if matches {
+                let hook = slot.take().unwrap();
+                Some((hook.node, hook.action))
+            } else {
+                None
+            }
+        }
+
+        async fn fire(matched: Option<(madsim::task::NodeId, HookAction)>) {
+            match matched {
+                Some((node, HookAction::Pause { hit, release })) => {
+                    node_local::pause(node);
+                    let _ = hit.send(());
+                    let _ = release.await;
+                }
+                Some((_, HookAction::Run(f))) => f(),
+                None => {}
+            }
+        }
+    }
+
+    impl std::fmt::Display for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HookStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HookStore {
+        async fn put_opts(
+            &self,
+            location: &Location,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            let matched = self.take_matching(Op::Put, location.as_ref());
+            Self::fire(matched).await;
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Location,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Location,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let matched = self.take_matching(Op::Get, location.as_ref());
+            Self::fire(matched).await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Location>>,
+        ) -> BoxStream<'static, object_store::Result<Location>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Location>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Location>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Location,
+            to: &Location,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::disable();
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let hooked = Arc::new(HookStore::new(objects.clone()));
+    let bucket1 = Arc::new(ObjectBucket::new(hooked.clone(), ""));
+    let bucket2 = Arc::new(ObjectBucket::new(hooked.clone(), ""));
+    let own = ObjectBucket::new(objects.clone(), "");
+    // Give each host its own `ObjectBucket` (separate `Decoded` checkpoint cache and allocator),
+    // matching production hosts so host 2 actually fetches host 1's checkpoints from object storage.
+    let nodes: Vec<_> = [(1u8, bucket1), (2u8, bucket2)]
+        .into_iter()
+        .map(|(host, b)| {
+            let root = Path::new(ROOTS).join(format!("host{host}"));
+            node_local::build_node(
+                |builder| builder.name(format!("host{host}")).ip(control(host).ip()),
+                move || {
+                    let (root, home) = (root.clone(), Home::Shared(b.clone()));
+                    async move { boot(host, &root, home, Kept::NONE).await }
+                },
+            )
+        })
+        .collect();
+    let handle = madsim::runtime::Handle::current();
+    let node_ids: Vec<_> = nodes.iter().map(madsim::runtime::NodeHandle::id).collect();
+    let node = |idx: usize| handle.get_node(node_ids[idx]).unwrap();
+    let manager = manager();
+
+    async fn list_pins(b: &ObjectBucket, cell: cladefs::CellId) -> Vec<bucket_cell::bucket::Meta> {
+        b.list(&cell.prefix())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
+            .collect()
+    }
+
+    async fn make_parent_version(
+        manager: &madsim::runtime::NodeHandle,
+        writer_node: madsim::runtime::NodeHandle,
+        tag: u64,
+    ) -> (cladefs::CellId, u64, cladefs::ExtentId, Vec<u8>) {
+        let made = manager
+            .spawn(async move {
+                connect(1)
+                    .await
+                    .create_cell(CreateCellRequest {
+                        capacity: 1 << 24,
+                        kind: CellKind::Disk as i32,
+                        token: Some(10 + tag),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+            })
+            .await
+            .unwrap();
+        let cell = cladefs::CellId { tenant: made.tenant, id: made.cell };
+        let ext = cladefs::ExtentId { cell: cell.id, sequence: 1 };
+        let expected = block_of(tag, 1);
+        let payload = expected.clone();
+        writer_node
+            .spawn(async move {
+                let g = guest().await;
+                assert_eq!(g.open_cell(cell).await.unwrap(), cell.id);
+                g.write(ext, 0, &payload).await.unwrap();
+                g.commit(cladefs::Commit::Uploaded).await.unwrap();
+                g.close();
+            })
+            .await
+            .unwrap();
+        let vid = manager
+            .spawn(async move {
+                let v = connect(1)
+                    .await
+                    .make_version(MakeVersionRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        keep_last: 0,
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .version;
+                connect(1)
+                    .await
+                    .sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id })
+                    .await
+                    .unwrap();
+                v
+            })
+            .await
+            .unwrap();
+        (cell, vid, ext, expected)
+    }
+
+    let (cell1, vid1, ext1, expected1) = make_parent_version(&manager, node(0), 1).await;
+
+    // --- 1. Shared cached VersionReader halted between `versions.open` and `reader.fork_into` ---
+    let cached1 = node(1)
+        .spawn(async move {
+            let daemon = loop {
+                if let Some(d) = current_daemon().filter(|d| d.serving()) {
+                    break d;
+                }
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            };
+            daemon.open_version_reader(cell1, vid1).await.unwrap()
+        })
+        .await
+        .unwrap();
+    struct RemoveFailpoint(&'static str);
+    impl Drop for RemoveFailpoint {
+        fn drop(&mut self) {
+            fail::remove(self.0);
+        }
+    }
+    let retired = Arc::clone(&cached1);
+    let fork_kept_fired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fired_cb = Arc::clone(&fork_kept_fired);
+    let simulation = std::thread::current().id();
+    let n1 = node_ids[1];
+    let _clear_fork_kept = RemoveFailpoint("cladefsd::fork_kept");
+    fail::cfg_callback("cladefsd::fork_kept", move || {
+        if std::thread::current().id() == simulation
+            && madsim::plugin::node() == n1
+            && !fired_cb.swap(true, Ordering::SeqCst)
+        {
+            retired.retire();
+        }
+    })
+    .unwrap();
+    let forked_3b = manager
+        .spawn(async move {
+            connect(2)
+                .await
+                .fork_cell(ForkCellRequest {
+                    tenant: cell1.tenant,
+                    cell: cell1.id,
+                    version: vid1,
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .expect("fork must reopen when cached VersionReader halts before fork_into")
+        .into_inner();
+    drop(_clear_fork_kept);
+    assert!(fork_kept_fired.load(Ordering::SeqCst), "cladefsd::fork_kept callback must have fired");
+    drop(cached1);
+    let child_3b = cladefs::CellId { tenant: forked_3b.tenant, id: forked_3b.cell };
+    let got_3b = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(child_3b).await.unwrap(), child_3b.id);
+            let data = g.read(ext1, 0, 4096).await.unwrap();
+            g.close();
+            data
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_3b, expected1);
+
+    // --- 2. Shared cached VersionReader halted while `admitted()` is in flight ---
+    let cached2 =
+        node(1)
+            .spawn(async move {
+                current_daemon().unwrap().open_version_reader(cell1, vid1).await.unwrap()
+            })
+            .await
+            .unwrap();
+    let retired2 = Arc::clone(&cached2);
+    hooked.arm_run(Op::Get, layout::head(cell1), node_ids[1], move || {
+        retired2.retire();
+    });
+    let forked_3a = manager
+        .spawn(async move {
+            connect(2)
+                .await
+                .fork_cell(ForkCellRequest {
+                    tenant: cell1.tenant,
+                    cell: cell1.id,
+                    version: vid1,
+                    ..Default::default()
+                })
+                .await
+        })
+        .await
+        .unwrap()
+        .expect("fork must fall through when cached VersionReader halts during admitted()")
+        .into_inner();
+    assert!(hooked.hook.lock().unwrap().is_none(), "head hook must have fired");
+    drop(cached2);
+    let child_3a = cladefs::CellId { tenant: forked_3a.tenant, id: forked_3a.cell };
+    let got_3a = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(child_3a).await.unwrap(), child_3a.id);
+            let data = g.read(ext1, 0, 4096).await.unwrap();
+            g.close();
+            data
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_3a, expected1);
+
+    // --- 3. Host stalled past `PIN_LIVE` during `VersionReader::recover` (version still live) ---
+    // Matches seed 20261220000013's exact failure window: pause host 2 on the checkpoint GET
+    // inside `VersionReader::recover` (after `ReaderPin::acquire` and `PinKeeper::start`).
+    let (cell3, vid3, ext3, expected3) = make_parent_version(&manager, node(0), 3).await;
+    let (hit_live, rel_live) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1]);
+    let fork_live = manager.spawn(async move {
+        connect(2)
+            .await
+            .fork_cell(ForkCellRequest {
+                tenant: cell3.tenant,
+                cell: cell3.id,
+                version: vid3,
+                ..Default::default()
+            })
+            .await
+    });
+    madsim::time::timeout(Duration::from_secs(30), hit_live)
+        .await
+        .expect("timed out waiting for checkpoint GET pause in live stall case")
+        .unwrap();
+    madsim::time::sleep(PIN_LIVE + Duration::from_secs(30)).await;
+    node_local::resume(node_ids[1]);
+    let _ = rel_live.send(());
+    let forked_live = fork_live
+        .await
+        .unwrap()
+        .expect("fork stalled past PIN_LIVE on live version must retry and succeed")
+        .into_inner();
+    let child_live = cladefs::CellId { tenant: forked_live.tenant, id: forked_live.cell };
+    let got_live = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(child_live).await.unwrap(), child_live.id);
+            let data = g.read(ext3, 0, 4096).await.unwrap();
+            g.close();
+            data
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_live, expected3);
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        list_pins(&own, cell3).await.is_empty(),
+        "live fork retry must leave zero leaked reader pins"
+    );
+
+    // --- 4. Host stalled past `PIN_STALE` during `VersionReader::recover`, parent deleted & GC ---
+    let (cell2, vid2, _, _) = make_parent_version(&manager, node(0), 2).await;
+    let (hit_dead, rel_dead) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1]);
+    let fork_dead = manager.spawn(async move {
+        connect(2)
+            .await
+            .fork_cell(ForkCellRequest {
+                tenant: cell2.tenant,
+                cell: cell2.id,
+                version: vid2,
+                ..Default::default()
+            })
+            .await
+    });
+    madsim::time::timeout(Duration::from_secs(30), hit_dead)
+        .await
+        .expect("timed out waiting for checkpoint GET pause in deleted stall case")
+        .unwrap();
+    manager
+        .spawn(async move {
+            connect(1)
+                .await
+                .delete_cell(DeleteCellRequest { tenant: cell2.tenant, cell: cell2.id })
+                .await
+                .unwrap();
+        })
+        .await
+        .unwrap();
+    madsim::time::sleep(Duration::from_millis(PIN_STALE) + Duration::from_secs(30)).await;
+    let mut gc = Collector::new();
+    let _ = gc.collect(&own, 1).await.unwrap();
+    assert!(
+        list_pins(&own, cell2).await.is_empty(),
+        "collector must reap stale pin of paused host before resume"
+    );
+    node_local::resume(node_ids[1]);
+    let _ = rel_dead.send(());
+    let err = fork_dead
+        .await
+        .unwrap()
+        .expect_err("fork of deleted parent after stall must fail with ENOENT");
+    assert_eq!(
+        cladefs::cladefsd::control::errno(&err),
+        Some(Errno::ENOENT),
+        "expected ENOENT (not ESTALE/EIO) when parent was deleted and collected during stall: {err}"
+    );
+    assert!(
+        list_pins(&own, cell2).await.is_empty(),
+        "failed fork after stall must leave zero reader pins"
+    );
+
+    // --- 5. Kin path: `local_cell::upload::Shared::version` stalled past `PIN_LIVE` after pin ---
+    let hooked_for_pin = hooked.clone();
+    let n1 = node_ids[1];
+    let head_key = layout::head(cell1);
+    let (pin_written_tx, pin_written_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ver_hit_tx, ver_hit_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ver_rel_tx, ver_rel_rx) = tokio::sync::oneshot::channel::<()>();
+    hooked.arm_run(Op::Put, "reader-pins/", n1, move || {
+        let _ = pin_written_tx.send(());
+        *hooked_for_pin.hook.lock().unwrap() = Some(Hook {
+            op: Op::Get,
+            contains: head_key,
+            node: n1,
+            action: HookAction::Pause { hit: ver_hit_tx, release: ver_rel_rx },
+        });
+    });
+    let b_ver = Arc::new(ObjectBucket::new(hooked.clone(), ""));
+    let open_ver = node(1).spawn(async move {
+        let host = cladefs::Host::new();
+        let url = format!("memory:///madsim-pin-retry-{:p}", Arc::as_ptr(&b_ver));
+        let mut cfg = cladefs_config::Config::default();
+        cfg.bucket.url = Some(url.clone());
+        host.configure_with_vars(&cfg, [("CLADEFS_MASTER_KEY".to_owned(), master_key())]).unwrap();
+        cladefs_core::host_cell::use_bucket_on(&host, &url, b_ver);
+        let dir = std::path::PathBuf::from("/tmp/ver-pin-retry");
+        let desc = local_cell::Description {
+            block_size: cladefs::OpenCell::BLOCK_SIZE,
+            capacity: 1 << 24,
+            cell: cell1,
+        };
+        host_fs::may_block(|| {
+            host_fs::create_dir_all_durably(dir.parent().unwrap()).unwrap();
+            cladefs::OpenCell::create_at_version_with_on(
+                &host,
+                &dir,
+                (&url, bucket_cell::cell::Kind::Disk),
+                desc,
+                vid1,
+                || Ok(()),
+            )
+        })
+        .unwrap();
+        let keeping = cladefs_core::host_cell::keeping_on(&host).unwrap();
+        let arena = cladefs_core::pages::Arena::new_on(&host).unwrap();
+        let opened = cladefs_core::open_cell::Opening::keeping_on(
+            host,
+            keeping,
+            cladefs_core::ArenaChoice::Tenant(arena),
+        )
+        .for_host()
+        .open(&dir)
+        .await
+        .expect("at-version OpenCell stalled past PIN_LIVE after pin must retry and succeed");
+        let mut buf = vec![0u8; 4096];
+        opened.read_uncached(ext1, 0, &mut buf).await.unwrap();
+        opened.close().await;
+        buf
+    });
+    madsim::time::timeout(Duration::from_secs(30), pin_written_rx)
+        .await
+        .expect("timed out waiting for reader-pins PUT in Shared::version case")
+        .unwrap();
+    madsim::time::timeout(Duration::from_secs(30), ver_hit_rx)
+        .await
+        .expect("timed out waiting for post-pin head GET pause in Shared::version case")
+        .unwrap();
+    madsim::time::sleep(PIN_LIVE + Duration::from_secs(30)).await;
+    node_local::resume(node_ids[1]);
+    let _ = ver_rel_tx.send(());
+    assert_eq!(open_ver.await.unwrap(), expected1);
+    // Allow background best-effort pin release tasks to finish before asserting zero leaked pins.
+    madsim::time::sleep(Duration::from_secs(1)).await;
+    assert!(
+        list_pins(&own, cell1).await.is_empty(),
+        "version fork/open retries must leave zero leaked reader pins"
+    );
+}

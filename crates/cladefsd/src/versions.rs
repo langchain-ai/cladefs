@@ -28,6 +28,11 @@ use tokio::sync::Mutex as AsyncMutex;
 type Key = (CellId, u64);
 type Slot = Arc<AsyncMutex<Weak<VersionReader>>>;
 
+/// Maximum open/retry attempts when a [`ReaderPin`] lease expires mid-open or a shared cached
+/// [`VersionReader`] halts before a one-shot operation runs (matching `ReadOnlyCell::open`,
+/// board 19209).
+pub(super) const MAX_OPEN_RETRIES: usize = 8;
+
 /// Maximum simulated hold injected under BUGGIFY to widen the pin -> post-pin trusted-head check
 /// window.
 const BUGGIFY_HOLD: Duration = Duration::from_secs(2);
@@ -81,6 +86,39 @@ impl Versions {
         self.open_inner(daemon, key, tenant, true).await
     }
 
+    /// Runs a one-shot operation against a live [`VersionReader`], transparently reopening with a
+    /// fresh [`ReaderPin`] if a shared/cached reader halts (`ESTALE`) before mutating state
+    /// (board 19209). Retries only on `ESTALE` (never `EIO`) so fork operations that fail after
+    /// writing to the bucket are not re-executed with side effects.
+    pub(super) async fn with_live<T, F, Fut>(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+        tenant: Option<u64>,
+        mut op: F,
+    ) -> Result<T, CellError>
+    where
+        F: FnMut(Arc<VersionReader>) -> Fut,
+        Fut: std::future::Future<Output = Result<T, CellError>>,
+    {
+        for attempt in 0..MAX_OPEN_RETRIES {
+            let reader = self.open(daemon, key, tenant).await?;
+            let check = Arc::clone(&reader);
+            match op(reader).await {
+                Ok(val) => return Ok(val),
+                Err(err)
+                    if err.errno == Errno::ESTALE
+                        && check.halted() == Some(Errno::ESTALE)
+                        && attempt + 1 < MAX_OPEN_RETRIES =>
+                {
+                    continue;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        unreachable!()
+    }
+
     /// VM requests name uploaded versions only. A miss cannot force a writer to sync.
     pub(super) async fn open_uploaded(
         &self,
@@ -100,81 +138,109 @@ impl Versions {
         let (cell, version) = key;
         let slot = self.slot(key)?;
         let mut weak = slot.lock().await;
-        // A halted reader (revoked KMS ring, expired/reaped pin, or retired) cannot be revived:
-        // fall through to acquire a fresh ReaderPin and recover cleanly.
-        let existing = weak.upgrade().filter(|reader| !reader.is_halted());
-        let (head, origin) =
-            admitted(daemon, key, tenant, sync_local && existing.is_none()).await?;
-        if let Some(reader) = existing {
-            if reader.origin() != origin || Some(reader.kind()) != head.kind {
-                return Err(Errno::ESTALE.into());
+        for attempt in 0..MAX_OPEN_RETRIES {
+            // A halted reader (revoked KMS ring, expired/reaped pin, or retired) cannot be revived:
+            // fall through to acquire a fresh ReaderPin and recover cleanly.
+            let existing = weak.upgrade().filter(|reader| !reader.is_halted());
+            let (head, origin) =
+                admitted(daemon, key, tenant, attempt == 0 && sync_local && existing.is_none())
+                    .await?;
+            if let Some(reader) = existing {
+                if reader.origin() != origin || Some(reader.kind()) != head.kind {
+                    return Err(Errno::ESTALE.into());
+                }
+                match reader.info() {
+                    Ok(_) => return Ok(reader),
+                    // The cached reader halted while `admitted()` was in flight: acquire a fresh
+                    // ReaderPin and recover below rather than surfacing a spurious `ESTALE`.
+                    Err(Errno::ESTALE) => {}
+                    Err(errno) => return Err(errno.into()),
+                }
             }
-            reader.info()?;
+            let bucket = daemon_bucket_on(daemon)?;
+            let cache = part_cache(daemon)?;
+            let runtime = cladefs_core::bucket::runtime_on(&daemon.host).map_err(|failure| {
+                error_of(
+                    format_args!("opening bucket runtime for version {version:x} of {cell}"),
+                    cladefs_core::Error::from(failure),
+                )
+            })?;
+            let acquired_at = PinLease::now();
+            let pin =
+                ReaderPin::acquire(&*bucket, origin.parent, origin.at).await.map_err(|err| {
+                    error_of(
+                        format_args!("acquiring reader pin for version {version:x} of {cell}"),
+                        cladefs_core::Error::new(err),
+                    )
+                })?;
+            let pin_guard = PinGuard::new(runtime.handle.clone(), bucket.clone(), pin);
+            // BUGGIFY: widen the pin -> post-pin trusted-head check window so concurrent version
+            // drops and collector passes exercise post-pin verification and cleanup.
+            bucket_cell::buggify::maybe_yield("versions::after_pin").await;
+            if bucket_cell::buggify!(0.1) {
+                bucket_cell::buggify::hold(BUGGIFY_HOLD).await;
+            }
+            // Survey reads the trusted head before listing `refs/`. If this check still sees the
+            // name, every survey missing it must see our pin.
+            let (checked, current) = match admitted(daemon, key, tenant, false).await {
+                Ok(admitted) => admitted,
+                Err(err) => {
+                    pin_guard.release().await;
+                    return Err(err);
+                }
+            };
+            let lease = PinLease::new(acquired_at);
+            if origin != current
+                || checked.kind != head.kind
+                || lease.is_expired_at(PinLease::now())
+            {
+                pin_guard.release().await;
+                continue;
+            }
+            let pin = pin_guard.take();
+            let keeper = Arc::new(PinKeeper::start(&runtime.handle, bucket.clone(), pin, lease));
+            let status = Arc::clone(keeper.status());
+            let hold = local_cell::upload::VersionHold::pin(Arc::clone(&keeper));
+            let reader = match VersionReader::recover(
+                daemon.host.clone(),
+                bucket,
+                cell,
+                version,
+                checked,
+                cache,
+                hold,
+            )
+            .await
+            {
+                Ok(reader) => reader,
+                Err(err) => {
+                    let pin_lost = !status.is_live();
+                    PinKeeper::release_arc(keeper).await;
+                    // If our ReaderPin expired/halted during recovery (e.g. a host pause past
+                    // `PIN_LIVE`), re-verify `admitted()` on the next attempt: a deleted/dropped
+                    // version surfaces `ENOENT`/`EACCES`, while a live version acquires a fresh
+                    // pin and succeeds (board 19209).
+                    if err.errno() != Some(Errno::EACCES)
+                        && (err.errno() == Some(Errno::ESTALE) || pin_lost)
+                        && attempt + 1 < MAX_OPEN_RETRIES
+                    {
+                        continue;
+                    }
+                    return Err(error_of(
+                        format_args!("reading version {version:x} of {cell}"),
+                        err,
+                    ));
+                }
+            };
+            drop(keeper);
+            if let Some(arena) = reader.arena() {
+                crate::memory::register_version(daemon, cell.tenant, arena);
+            }
+            let reader = Arc::new(reader);
+            *weak = Arc::downgrade(&reader);
             return Ok(reader);
         }
-        let bucket = daemon_bucket_on(daemon)?;
-        let cache = part_cache(daemon)?;
-        let runtime = cladefs_core::bucket::runtime_on(&daemon.host).map_err(|failure| {
-            error_of(
-                format_args!("opening bucket runtime for version {version:x} of {cell}"),
-                cladefs_core::Error::from(failure),
-            )
-        })?;
-        let acquired_at = PinLease::now();
-        let pin = ReaderPin::acquire(&*bucket, origin.parent, origin.at).await.map_err(|err| {
-            error_of(
-                format_args!("acquiring reader pin for version {version:x} of {cell}"),
-                cladefs_core::Error::new(err),
-            )
-        })?;
-        let pin_guard = PinGuard::new(runtime.handle.clone(), bucket.clone(), pin);
-        // BUGGIFY: widen the pin -> post-pin trusted-head check window so concurrent version
-        // drops and collector passes exercise post-pin verification and cleanup.
-        bucket_cell::buggify::maybe_yield("versions::after_pin").await;
-        if bucket_cell::buggify!(0.1) {
-            bucket_cell::buggify::hold(BUGGIFY_HOLD).await;
-        }
-        // Survey reads the trusted head before listing `refs/`. If this check still sees the name,
-        // every survey missing it must see our pin.
-        let (checked, current) = match admitted(daemon, key, tenant, false).await {
-            Ok(admitted) => admitted,
-            Err(err) => {
-                pin_guard.release().await;
-                return Err(err);
-            }
-        };
-        let lease = PinLease::new(acquired_at);
-        if origin != current || checked.kind != head.kind || lease.is_expired_at(PinLease::now()) {
-            pin_guard.release().await;
-            return Err(Errno::ESTALE.into());
-        }
-        let pin = pin_guard.take();
-        let keeper = Arc::new(PinKeeper::start(&runtime.handle, bucket.clone(), pin, lease));
-        let hold = local_cell::upload::VersionHold::pin(Arc::clone(&keeper));
-        let reader = match VersionReader::recover(
-            daemon.host.clone(),
-            bucket,
-            cell,
-            version,
-            checked,
-            cache,
-            hold,
-        )
-        .await
-        {
-            Ok(reader) => reader,
-            Err(err) => {
-                PinKeeper::release_arc(keeper).await;
-                return Err(error_of(format_args!("reading version {version:x} of {cell}"), err));
-            }
-        };
-        drop(keeper);
-        if let Some(arena) = reader.arena() {
-            crate::memory::register_version(daemon, cell.tenant, arena);
-        }
-        let reader = Arc::new(reader);
-        *weak = Arc::downgrade(&reader);
-        Ok(reader)
+        Err(Errno::ESTALE.into())
     }
 }
 

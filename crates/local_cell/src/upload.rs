@@ -3152,75 +3152,130 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         &self,
         bucket: &Arc<B>,
         cell: CellId,
-        head: Head,
+        mut head: Head,
         id: u64,
     ) -> Result<(Recovered, Arc<Ring>), Failure> {
-        if head.deleted() {
-            return Err(Failure::VersionDropped);
-        }
-        if head.shredded {
-            return Err(bucket_cell::keys::shredded(cell).into());
-        }
-        let Some(version) = head.version(id).copied() else {
-            return Err(Failure::VersionDropped);
-        };
-        let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
-        let acquired_at = bucket_cell::reader_pin::PinLease::now();
-        let pin = bucket_cell::reader_pin::ReaderPin::acquire(&**bucket, cell, origin.at).await?;
-        // Stash immediately on `Shared` so cancellation during `trusted_waiting` (before
-        // `PinKeeper` starts) still releases the pin in `Shared::wind_up` (review 1478 #6349).
-        *self.pending_version_pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some((bucket.clone(), pin));
-        fail::fail_point!("upload::version_after_pin");
-        bucket_cell::buggify::maybe_yield("upload::version_after_pin").await;
-        if upload_site(5895, 0.25) {
-            bucket_cell::buggify::hold(Duration::from_secs(2)).await;
-        }
-        let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell).await;
-        let lease = bucket_cell::reader_pin::PinLease::new(acquired_at);
-        let verified = match trusted {
-            Err(err) => Err(Failure::from(err)),
-            Ok(Some(after)) if after.deleted() => Err(Failure::VersionDropped),
-            Ok(Some(after)) if after.forking().is_some() => Err(bucket_cell::Error::NoCell.into()),
-            Ok(Some(after)) if after.shredded => Err(bucket_cell::keys::shredded(cell).into()),
-            Ok(Some(after)) => {
-                let still_named = after
-                    .version(id)
-                    .is_some_and(|named| named.at == origin.at && named.epoch == origin.epoch);
-                if !still_named {
-                    Err(Failure::VersionDropped)
-                } else if lease.is_expired_at(bucket_cell::reader_pin::PinLease::now()) {
-                    Err(bucket_cell::Error::Stale.into())
-                } else {
-                    Ok(after)
+        const MAX_PIN_RETRIES: usize = 8;
+        for attempt in 0..MAX_PIN_RETRIES {
+            if attempt > 0 {
+                head = match bucket_cell::states::trusted_waiting(&**bucket, cell).await? {
+                    Some(after) => after,
+                    None => return Err(Failure::VersionDropped),
+                };
+            }
+            if head.deleted() {
+                return Err(Failure::VersionDropped);
+            }
+            if head.forking().is_some() {
+                return Err(bucket_cell::Error::NoCell.into());
+            }
+            if head.shredded {
+                return Err(bucket_cell::keys::shredded(cell).into());
+            }
+            let Some(version) = head.version(id).copied() else {
+                return Err(Failure::VersionDropped);
+            };
+            let origin = Origin { parent: cell, at: version.at, epoch: version.epoch };
+            let acquired_at = bucket_cell::reader_pin::PinLease::now();
+            let pin =
+                bucket_cell::reader_pin::ReaderPin::acquire(&**bucket, cell, origin.at).await?;
+            // Stash immediately on `Shared` so cancellation during `trusted_waiting` (before
+            // `PinKeeper` starts) still releases the pin in `Shared::wind_up` (review 1478 #6349).
+            *self.pending_version_pin.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some((bucket.clone(), pin));
+            fail::fail_point!("upload::version_after_pin");
+            bucket_cell::buggify::maybe_yield("upload::version_after_pin").await;
+            if upload_site(5895, 0.25) {
+                bucket_cell::buggify::hold(Duration::from_secs(2)).await;
+            }
+            let trusted = bucket_cell::states::trusted_waiting(&**bucket, cell).await;
+            let lease = bucket_cell::reader_pin::PinLease::new(acquired_at);
+            let verified = match trusted {
+                Err(err) => Err(Failure::from(err)),
+                Ok(Some(after)) if after.deleted() => Err(Failure::VersionDropped),
+                Ok(Some(after)) if after.forking().is_some() => {
+                    Err(bucket_cell::Error::NoCell.into())
+                }
+                Ok(Some(after)) if after.shredded => Err(bucket_cell::keys::shredded(cell).into()),
+                Ok(Some(after)) => {
+                    let still_named = after
+                        .version(id)
+                        .is_some_and(|named| named.at == origin.at && named.epoch == origin.epoch);
+                    if !still_named {
+                        Err(Failure::VersionDropped)
+                    } else if lease.is_expired_at(bucket_cell::reader_pin::PinLease::now()) {
+                        let pending = self
+                            .pending_version_pin
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        if let Some((b, pin)) = pending {
+                            pin.release_best_effort(&*b).await;
+                        }
+                        continue;
+                    } else {
+                        Ok(after)
+                    }
+                }
+                Ok(None) => Err(Failure::VersionDropped),
+            }?;
+            let (_, pin) = self
+                .pending_version_pin
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+                .expect("pending_version_pin set immediately after acquire");
+            let keeper = Arc::new(bucket_cell::reader_pin::PinKeeper::start_on(
+                |fut| (self.spawn)(fut),
+                bucket.clone(),
+                pin,
+                lease,
+            ));
+            let hold = VersionHold::pin(keeper);
+            // Store on `Shared` before `AtVersion::recover` so cancellation or error during
+            // recovery releases `PinKeeper` cleanly in `Shared::wind_up`.
+            *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+                Some(hold.clone());
+            match AtVersion::recover(bucket, cell, verified, id, &self.keys, &hold).await {
+                Ok((at_version, recovered, keys)) => {
+                    if hold.is_lost() {
+                        drop(hold);
+                        let old = self
+                            .version_hold
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        if let Some(old) = old {
+                            old.release().await;
+                        }
+                        continue;
+                    }
+                    assert!(
+                        self.at_version.set(at_version).is_ok(),
+                        "an uploader opens one version"
+                    );
+                    return Ok((recovered, keys));
+                }
+                Err(err) => {
+                    let pin_lost = hold.is_lost();
+                    let denied = matches!(err, Failure::Bucket(bucket_cell::Error::Kms(_)));
+                    if pin_lost && !denied && attempt + 1 < MAX_PIN_RETRIES {
+                        drop(hold);
+                        let old = self
+                            .version_hold
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .take();
+                        if let Some(old) = old {
+                            old.release().await;
+                        }
+                        continue;
+                    }
+                    return Err(err);
                 }
             }
-            Ok(None) => Err(Failure::VersionDropped),
-        }?;
-        let (_, pin) = self
-            .pending_version_pin
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take()
-            .expect("pending_version_pin set immediately after acquire");
-        let keeper = Arc::new(bucket_cell::reader_pin::PinKeeper::start_on(
-            |fut| (self.spawn)(fut),
-            bucket.clone(),
-            pin,
-            lease,
-        ));
-        let hold = VersionHold::pin(keeper);
-        // Store on `Shared` before `AtVersion::recover` so cancellation or error during recovery
-        // releases `PinKeeper` cleanly in `Shared::wind_up`.
-        *self.version_hold.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            Some(hold.clone());
-        let (at_version, recovered, keys) =
-            AtVersion::recover(bucket, cell, verified, id, &self.keys, &hold).await?;
-        if hold.is_lost() {
-            return Err(bucket_cell::Error::Stale.into());
         }
-        assert!(self.at_version.set(at_version).is_ok(), "an uploader opens one version");
-        Ok((recovered, keys))
+        Err(bucket_cell::Error::Stale.into())
     }
 
     /// Acknowledges what the writer has uploaded: the commits of the segments it acknowledges are

@@ -308,6 +308,7 @@ impl VersionReader {
     }
 
     pub async fn fork(&self, path: &std::path::Path, tenant: u64) -> Result<CellId, Error> {
+        self.check_live()?;
         let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
         self.fork_into(path, cell).await?;
         Ok(cell)
@@ -316,7 +317,7 @@ impl VersionReader {
     pub fn retire(&self) {
         // Every open view shares the snapshot (and its pin status) but has its own DAX halt state.
         self.snapshot.halt_pin_lost();
-        self.halt.halt(|| "version reader pin lost".to_owned());
+        self.halt.halt_with(Errno::ESTALE, || "version reader pin lost".to_owned());
     }
 
     pub(crate) fn source(&self) -> &local_cell::upload::VersionSource {
@@ -347,6 +348,7 @@ impl VersionReader {
         dir: &std::path::Path,
         tenant: u64,
     ) -> Result<(CellId, std::path::PathBuf), Error> {
+        self.check_live()?;
         let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
         let path = dir.join(base32_id::Padded(cell.id).to_string());
         self.ephemeral_to(&path, cell).await?;
@@ -358,6 +360,7 @@ impl VersionReader {
         path: &std::path::Path,
         tenant: u64,
     ) -> Result<CellId, Error> {
+        self.check_live()?;
         let cell = crate::host_cell::new_cell(self.source.bucket(), tenant).await?;
         self.ephemeral_to(path, cell).await?;
         Ok(cell)

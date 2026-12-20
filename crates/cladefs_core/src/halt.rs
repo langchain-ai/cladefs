@@ -119,6 +119,11 @@ impl Halt {
         self.0.halt(Errno::EIO, why);
     }
 
+    /// Halts the open cell with `errno`, as `why` says, unless it is already: logged once.
+    pub fn halt_with(&self, errno: Errno, why: impl FnOnce() -> String) {
+        self.0.halt(errno, why);
+    }
+
     /// Whether the open cell is halted.
     pub fn is_halted(&self) -> bool {
         self.0.why.get().is_some()
