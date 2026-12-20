@@ -266,12 +266,8 @@ impl MakingDirHandle {
 
 impl Drop for MakingDirHandle {
     fn drop(&mut self) {
-        let mut dirs = self
-            .host
-            .takings
-            .making_dirs
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut dirs =
+            self.host.takings.making_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         dirs.retain(|(_, entry)| !Arc::ptr_eq(entry, &self.state));
     }
 }
@@ -689,7 +685,12 @@ impl Takings {
     }
 
     /// Updates any in-flight making of `cell` whose directory moved from `from` to `to`.
-    pub(crate) fn move_making_dir(&self, cell: CellId, from: &std::path::Path, to: &std::path::Path) {
+    pub(crate) fn move_making_dir(
+        &self,
+        cell: CellId,
+        from: &std::path::Path,
+        to: &std::path::Path,
+    ) {
         let dirs = self.making_dirs.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut moved = false;
         for (entry_cell, state) in dirs.iter() {

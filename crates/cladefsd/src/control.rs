@@ -1364,8 +1364,8 @@ async fn commit_staged(
             match cells::blocking(move || {
                 Ok(pool.commit_staged(&local_for_commit, &disk, made, &staging_for_commit))
             })
-                .await
-                .map_err(status)?
+            .await
+            .map_err(status)?
             {
                 Ok(final_path) => {
                     // Clear any `UNMADE` ownership marker carried through staging publication now

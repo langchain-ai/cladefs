@@ -5860,9 +5860,9 @@ impl Ended {
     /// Of the making whose record `dir`, its cell's directory, holds.
     fn of<D: Dir>(host: Option<Arc<crate::Host>>, cell: CellId, dir: Arc<D>) -> Self {
         let initial_path = dir.host_path();
-        let tracked = host
-            .zip(initial_path.clone())
-            .map(|(host, path)| Arc::new(crate::takings::Takings::track_making_dir(&host, cell, path)));
+        let tracked = host.zip(initial_path.clone()).map(|(host, path)| {
+            Arc::new(crate::takings::Takings::track_making_dir(&host, cell, path))
+        });
         let tracked_for_remove = tracked.clone();
         Self {
             remove: Some(Arc::new(move || {
@@ -5871,8 +5871,10 @@ impl Ended {
                 let tracked = tracked_for_remove.clone();
                 async move {
                     let Some(tracked) = tracked else {
-                        return host_fs::blocking_async(move || crate::making_record::remove(&*dir))
-                            .await;
+                        return host_fs::blocking_async(move || {
+                            crate::making_record::remove(&*dir)
+                        })
+                        .await;
                     };
                     match tracked.current() {
                         crate::takings::MakingPath::Removed => Ok(()),

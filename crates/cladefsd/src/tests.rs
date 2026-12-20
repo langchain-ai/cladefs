@@ -1755,8 +1755,7 @@ fn staged_cell_making_record_is_removed_after_commit_staged() {
     entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
     assert!(staging.join(local_cell::making_record::MAKING).exists());
 
-    let final_path =
-        pool.commit_staged(daemon.host.local(), &disk, cell, &staging).unwrap();
+    let final_path = pool.commit_staged(daemon.host.local(), &disk, cell, &staging).unwrap();
     local_cell::made_host_on(daemon.host.local(), &final_path).unwrap();
     assert!(!staging.exists());
     assert!(final_path.join(local_cell::making_record::MAKING).exists());
