@@ -222,6 +222,11 @@ struct Segment<F> {
     /// the cell for the host's cache of objects once no extent's data is in it here (TASK-165.8),
     /// if the object there is its framed file, not stamped anew after a takeover (TASK-165.9).
     acknowledged: Option<Option<String>>,
+    /// Whether this bucket-backed segment was framed as `Encryption::Sectors` without running
+    /// compression sampling (under v21 `sector_in_place` backlog mode, or recovered from disk as
+    /// `Encryption::Sectors` on a bucket-backed cell; board 19224), so `upload::gather` must check
+    /// compressibility before uploading it verbatim via the dense fast path.
+    unchecked_sectors: bool,
 }
 
 impl<F> Segment<F> {
@@ -242,6 +247,7 @@ impl<F> Segment<F> {
             written_back: 0,
             ahead,
             acknowledged: None,
+            unchecked_sectors: false,
         }
     }
 
@@ -452,11 +458,14 @@ impl<F: File> Segments<F> {
                     "ephemeral segment {path} is not sector-encrypted"
                 );
             }
+            let unchecked_sectors = !ephemeral
+                && matches!(parts.frame.encryption, extent_frame::Encryption::Sectors { .. });
             let segment = Segment {
                 len: parts.frame.data_len,
                 size: parts.frame.size(),
                 ahead: None,
                 acknowledged: acked.then_some(None),
+                unchecked_sectors,
                 ..Segment::new(Phase::Closed, live)
             };
             segments.insert(id, segment);
@@ -537,6 +546,13 @@ impl<F: File> Segments<F> {
             punched: BTreeSet::new(),
             punches: Vec::new(),
         })
+    }
+
+    /// Whether segment `number` was framed as `Encryption::Sectors` without compression sampling
+    /// (v21 `sector_in_place` backlog framing or crash-recovered `Encryption::Sectors` segment on
+    /// a bucket-backed cell; board 19224).
+    pub fn is_unchecked_sectors(&self, number: SegmentId) -> bool {
+        self.tracked.get(&number).is_some_and(|s| s.unchecked_sectors)
     }
 
     /// Toggles in-place `Encryption::Sectors` framing for newly closed segments on v21
@@ -1237,6 +1253,7 @@ impl<F: File> Segments<F> {
             last: epoch,
             written: None,
         };
+        segment.unchecked_sectors = !self.ephemeral && self.sector_in_place;
         debug_assert!(
             segment.live > 0 || footer.contents.runs().next().is_none(),
             "{number:?} names runs, holding none"

@@ -106,6 +106,7 @@ impl<D: Dir> LocalCell<D> {
                     }
                     let keys = self.keys.clone();
                     let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
+                    let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
                     Ok(Closed {
                         number,
                         footer,
@@ -115,6 +116,7 @@ impl<D: Dir> LocalCell<D> {
                         keys,
                         data_len,
                         bucket_format,
+                        unchecked_sectors,
                     })
                 })();
                 match opened_one {
@@ -240,6 +242,7 @@ impl<D: Dir> LocalCell<D> {
                     }
                     let keys = self.keys.clone();
                     let bucket_format = bucket_layout_format(self.dir.host(), self.bucket_storage)?;
+                    let unchecked_sectors = state.segments.is_unchecked_sectors(segment);
                     closed.push(Closed {
                         number,
                         footer,
@@ -249,6 +252,7 @@ impl<D: Dir> LocalCell<D> {
                         keys,
                         data_len,
                         bucket_format,
+                        unchecked_sectors,
                     });
                 }
                 Ok(closed)
@@ -396,7 +400,7 @@ impl<D: Dir> LocalCell<D> {
                     for spec in specs {
                         match spec {
                             AckSpec::Continued => {}
-                            AckSpec::Single { number, shifted } => {
+                            AckSpec::Single { number, shifted, reencoded } => {
                                 if let Some((seg, epoch)) = *shifted {
                                     state.wal.set_shifted(*number, seg, epoch);
                                 }
@@ -414,7 +418,10 @@ impl<D: Dir> LocalCell<D> {
                                     let own = queued.own_locations(self.cell, self.paths);
                                     let segment =
                                         SegmentId { cell: self.cell.id, number: queued.number };
-                                    let at = (key.as_str(), !queued.restamped);
+                                    let was_reencoded = reencoded.as_ref().is_some_and(|flag| {
+                                        flag.load(std::sync::atomic::Ordering::Acquire)
+                                    });
+                                    let at = (key.as_str(), !queued.restamped && !was_reencoded);
                                     leaving.extend(state.acknowledge(
                                         segment,
                                         at,

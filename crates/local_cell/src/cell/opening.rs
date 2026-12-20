@@ -305,7 +305,7 @@ impl<D: Dir> Recovering<D> {
         let local_punch_enabled = bucket_storage
             .is_some_and(|s| s >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL)
             && crate::layout::format_for_dir(&*dir)? >= 21;
-        if local_punch_enabled && wal.segments().len() > 0 {
+        if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
         }
         let local_punch =

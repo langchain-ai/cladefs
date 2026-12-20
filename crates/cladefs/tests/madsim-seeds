@@ -75,3 +75,4 @@
 20261220000013 board 19209: ForkCell paused past PIN_LIVE during VersionReader::recover expired its ReaderPin and returned ESTALE instead of re-verifying the trusted head (ENOENT if deleted/dropped, fresh pin if live)
 20261220001490 board 19223: boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups published Decision::Abort while the target was still live, racing its 75s handover::reap tick before restart_host (dropped a0_s)
 20261220001042 board 19223: the same, with handover::reap waking mid-Abort (kept undecided a0, then dropped aborted follower a1_s)
+20261220001180 board 19224: wal::wal_block_device_overwrite_coalescing_and_snapshots uploaded 1.33 MiB uncompressed Encryption::Sectors verbatim on a single-segment MakeVersion group after punch_dead_local_segments prematurely set sector_in_place=true before gather() took the attach-loop segment and dense() skipped compression on unchecked Encryption::Sectors segments

@@ -205,6 +205,12 @@ pub fn set_zstd_level(level: i32) {
     ZSTD_LEVEL.store(level);
 }
 
+/// Returns the current zstd compression level configured on this host/node (0 = raw/uncompressed).
+#[cfg(feature = "crypto")]
+pub fn zstd_level() -> i32 {
+    level()
+}
+
 /// The zstd level parts are compressed at on this host/node ([`set_zstd_level`], or [`LEVEL`]).
 #[cfg(feature = "crypto")]
 fn level() -> i32 {

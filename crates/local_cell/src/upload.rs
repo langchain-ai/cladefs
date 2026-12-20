@@ -1905,6 +1905,18 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 GatherStep::Failed(err) => return self.fail(&writer, err),
             }
+            // Only scan for v21 local hole-punching (which flips `sector_in_place = true`) AFTER
+            // `gather_step` has taken any ready closed segments and only when uploads cannot take
+            // closed segments immediately (full `in_flight`, deferred retry, or `!upload_closed`),
+            // so healthy uploads never spuriously bypass Zstd compression (board 19224).
+            if !stop
+                && self.cell().local_punch_enabled()
+                && (state.in_flight.room() == 0
+                    || !self.options.upload_closed
+                    || state.gather_retry_wait.is_some())
+            {
+                self.punch_logged(&writer).await;
+            }
             self.schedule_work(&writer, &bucket, &mut state, stop);
             let happened = self.poll_next_event(&mut state, stop).await;
             if let Err(err) = self.handle_event(&writer, &mut state, happened, stop).await {
@@ -2131,8 +2143,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     async fn poll_next_event(&self, state: &mut UploadLoop, stop: bool) -> Happened {
+        let local_punch_backlog = !stop
+            && self.cell().local_punch_enabled()
+            && (state.in_flight.room() == 0
+                || !self.options.upload_closed
+                || state.gather_retry_wait.is_some());
         let watch_closed = state.waiting_for_ack_framing
-            || (!stop && self.cell().local_punch_enabled())
+            || local_punch_backlog
             || ((state.waiting_for_framing || (self.options.upload_closed && !state.more))
                 && state.gather_retry_wait.is_none());
         let mut wake = std::pin::pin!(self.wake.notified());
@@ -2181,25 +2198,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         stop: bool,
     ) -> Result<(), Failure> {
         match happened {
-            Happened::Woken => {
-                // When `Framer` finishes framing a newly rotated segment before `flush()`
-                // advances `local_durable` (the flush then wakes `self.wake`), re-run local
-                // hole-punching here so newly durable freeing commits punch dead runs promptly
-                // without waiting for another segment rotation (board 17310).
-                if !stop && self.cell().local_punch_enabled() {
-                    self.punch_logged(writer).await;
-                }
-                Ok(())
-            }
+            Happened::Woken => Ok(()),
             Happened::SegmentReady => {
                 let was_waiting = std::mem::replace(&mut state.waiting_for_framing, false);
                 state.waiting_for_ack_framing = false;
-                // On v21 (`storage >= 9`) cells, reclaim dead 4 KiB sectors in closed
-                // untaken segments off the guest `fsync` reply path whenever new segments
-                // finish framing during lag or outage (board 17310).
-                if !stop {
-                    self.punch_logged(writer).await;
-                }
                 if (self.options.upload_closed || was_waiting) && state.gather_retry_wait.is_none()
                 {
                     state.more = true;
@@ -2209,9 +2211,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Happened::Interval => {
                 state.interval_wait = None;
                 state.close = true;
-                if !stop && self.cell().local_punch_enabled() {
-                    self.punch_logged(writer).await;
-                }
                 Ok(())
             }
             Happened::AckDue => {
@@ -3630,7 +3629,7 @@ mod in_flight_window_tests {
         for seg in 0..MAX_UNACKNOWLEDGED_SEGMENTS as u64 {
             st.segments.push_back(Uploading {
                 segment: seg,
-                spec: crate::cell::AckSpec::Single { number: seg, shifted: None },
+                spec: crate::cell::AckSpec::Single { number: seg, shifted: None, reencoded: None },
                 tag: seg,
                 continues: false,
             });
@@ -3646,7 +3645,7 @@ mod in_flight_window_tests {
         for seg in 0..(MAX_UNACKNOWLEDGED_SEGMENTS as u64 + 5) {
             giant.segments.push_back(Uploading {
                 segment: seg,
-                spec: crate::cell::AckSpec::Single { number: seg, shifted: None },
+                spec: crate::cell::AckSpec::Single { number: seg, shifted: None, reencoded: None },
                 tag: seg,
                 continues: true,
             });
