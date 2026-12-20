@@ -714,3 +714,206 @@ fn daemon_reclaim_remap_preserves_live_sqlite_writes() {
         db.close().unwrap();
     }
 }
+
+/// Regression test (board 19196): `DaemonBlock::truncate` followed by sparse growth before `sync()`
+/// must never resurrect pre-truncate bytes—neither live in `WindowMem` (via stale `committed_size`
+/// faulting old daemon pages) nor on disk after reopen (via missing intermediate shrink/discard in
+/// `sync()`). Covers block-aligned truncates, sub-block / sub-host-page truncates, grow-via-truncate
+/// from zero, and partial host-page writes inside the truncated range.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[test]
+fn daemon_truncate_then_sparse_growth_zeroes_unmapped_blocks() {
+    use std::os::unix::net::UnixListener;
+
+    let sock_dir = tempfile::tempdir().unwrap();
+    let cell_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+
+    let host = cladefs::Host::new();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.bucket.url = Some("memory:///sqlite-daemon-truncate-sparse-growth".to_owned());
+    cfg.daemon.token = Some(1);
+    host.configure(&cfg).unwrap();
+    let daemon = cladefs::cladefsd::Daemon::with_host(host);
+    let socket = sock_dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = Arc::clone(&daemon);
+    std::thread::spawn(move || serving.serve(listener));
+
+    let open_db = |cell_dir: &std::path::Path| {
+        sqlite_cladefs::daemon::open(&socket, cell_dir, 64 << 20, 16 << 20, Options::default())
+            .unwrap()
+    };
+    let read_exact = |db: &Database, offset: u64, len: usize| -> Vec<u8> {
+        let mut buf = vec![0xEEu8; len];
+        let n = db.read(offset, &mut buf).unwrap();
+        assert_eq!(n, len, "short read at offset {offset}");
+        buf
+    };
+
+    // Case 1: Block-aligned truncate (4096) on unmapped blocks followed by sparse write at 12288
+    // without an intermediate sync.
+    {
+        let cell_dir = cell_root.path().join("case-block-aligned");
+        let block0 = vec![0xAAu8; 4096];
+        let block1 = vec![0xBBu8; 4096];
+        let block2 = vec![0xCCu8; 4096];
+        let block3 = vec![0xDDu8; 4096];
+        {
+            let db = open_db(&cell_dir);
+            db.write(0, &block0).unwrap();
+            db.write(4096, &block1).unwrap();
+            db.write(8192, &block2).unwrap();
+            db.write(12288, &block3).unwrap();
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen so blocks 0..4 start completely unmapped.
+        {
+            let db = open_db(&cell_dir);
+            db.truncate(4096).unwrap();
+            db.write(12288, b"NEW").unwrap();
+            assert_eq!(db.size().unwrap(), 12291);
+            assert_eq!(read_exact(&db, 0, 4096), block0);
+            assert_eq!(
+                read_exact(&db, 4096, 8192),
+                vec![0u8; 8192],
+                "live read after truncate(4096) + sparse write(12288) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 12288, 3), b"NEW");
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen again to verify the daemon persisted zeros across 4096..12288.
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 12291);
+            assert_eq!(read_exact(&db, 0, 4096), block0);
+            assert_eq!(
+                read_exact(&db, 4096, 8192),
+                vec![0u8; 8192],
+                "reopened read after truncate(4096) + sparse write(12288) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 12288, 3), b"NEW");
+            db.close().unwrap();
+        }
+    }
+
+    // Case 2: Sub-block / sub-host-page truncate (2000) on unmapped blocks followed by sparse
+    // write at 8192 without an intermediate sync.
+    {
+        let cell_dir = cell_root.path().join("case-sub-block");
+        let block0 = vec![0x11u8; 4096];
+        let block1 = vec![0x22u8; 4096];
+        let block2 = vec![0x33u8; 4096];
+        let block3 = vec![0x44u8; 4096];
+        {
+            let db = open_db(&cell_dir);
+            db.write(0, &block0).unwrap();
+            db.write(4096, &block1).unwrap();
+            db.write(8192, &block2).unwrap();
+            db.write(12288, &block3).unwrap();
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen so block 0..4 start completely unmapped.
+        {
+            let db = open_db(&cell_dir);
+            db.truncate(2000).unwrap();
+            db.write(8192, b"NEW").unwrap();
+            assert_eq!(db.size().unwrap(), 8195);
+            assert_eq!(
+                read_exact(&db, 0, 2000),
+                vec![0x11u8; 2000],
+                "live prefix 0..2000 before sub-block truncate must be preserved"
+            );
+            assert_eq!(
+                read_exact(&db, 2000, 6192),
+                vec![0u8; 6192],
+                "live read of 2000..8192 after sub-block truncate(2000) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 8192, 3), b"NEW");
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen again to verify on-disk state.
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 8195);
+            assert_eq!(
+                read_exact(&db, 0, 2000),
+                vec![0x11u8; 2000],
+                "reopened prefix 0..2000 before sub-block truncate must be preserved"
+            );
+            assert_eq!(
+                read_exact(&db, 2000, 6192),
+                vec![0u8; 6192],
+                "reopened read of 2000..8192 after sub-block truncate(2000) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 8192, 3), b"NEW");
+            db.close().unwrap();
+        }
+    }
+
+    // Case 3: Truncate to 0 then grow via truncate (no write), plus partial host-page write
+    // inside the previously-committed truncated range.
+    {
+        let cell_dir = cell_root.path().join("case-partial-hp-and-grow-truncate");
+        let host_ps = cladefs::pages::page_size();
+        let initial = vec![0x5Au8; (4 * host_ps) as usize];
+        {
+            let db = open_db(&cell_dir);
+            db.write(0, &initial).unwrap();
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen, shrink to `host_ps`, then do a partial host-page write at `2 * host_ps + 128`.
+        {
+            let db = open_db(&cell_dir);
+            db.truncate(host_ps).unwrap();
+            db.write(2 * host_ps + 128, b"PARTIAL").unwrap();
+            assert_eq!(db.size().unwrap(), 2 * host_ps + 135);
+            assert_eq!(read_exact(&db, 0, host_ps as usize), vec![0x5Au8; host_ps as usize]);
+            assert_eq!(
+                read_exact(&db, host_ps, (host_ps + 128) as usize),
+                vec![0u8; (host_ps + 128) as usize],
+                "live partial host-page write inside truncated range resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 2 * host_ps + 128, 7), b"PARTIAL");
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen, verify, then truncate to 0 and grow via truncate to `3 * host_ps`.
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 2 * host_ps + 135);
+            assert_eq!(read_exact(&db, 0, host_ps as usize), vec![0x5Au8; host_ps as usize]);
+            assert_eq!(
+                read_exact(&db, host_ps, (host_ps + 128) as usize),
+                vec![0u8; (host_ps + 128) as usize],
+                "reopened partial host-page write inside truncated range resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 2 * host_ps + 128, 7), b"PARTIAL");
+
+            db.truncate(0).unwrap();
+            db.truncate(3 * host_ps).unwrap();
+            assert_eq!(db.size().unwrap(), 3 * host_ps);
+            assert_eq!(
+                read_exact(&db, 0, (3 * host_ps) as usize),
+                vec![0u8; (3 * host_ps) as usize],
+                "live grow-via-truncate after truncate(0) resurrected stale bytes"
+            );
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 3 * host_ps);
+            assert_eq!(
+                read_exact(&db, 0, (3 * host_ps) as usize),
+                vec![0u8; (3 * host_ps) as usize],
+                "reopened grow-via-truncate after truncate(0) resurrected stale bytes"
+            );
+            db.close().unwrap();
+        }
+    }
+}

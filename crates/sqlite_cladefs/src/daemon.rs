@@ -573,6 +573,13 @@ struct WriteState {
     runs_scratch: Vec<BlockRun>,
     size_dirty: bool,
     anon_mapped_to: u64,
+    /// Lowest logical size reached by a `truncate` shrink since the last successful `sync()`, used
+    /// to discard intermediate truncated blocks on the daemon if the file grows before `sync()`.
+    truncated_below: Option<u64>,
+    /// Logical size last committed to `cladefsd` (distinct from `DaemonBlock::committed_size`,
+    /// which is clamped down immediately on `truncate` so unmapped blocks past `new_size` never
+    /// re-fault stale daemon data).
+    daemon_committed_size: u64,
 }
 
 /// Writable-DAX, daemon-managed block-image backend for SQLite cells served by `cladefsd`.
@@ -657,6 +664,8 @@ impl DaemonBlock {
                 runs_scratch: Vec::new(),
                 size_dirty: false,
                 anon_mapped_to: initial_committed_end,
+                truncated_below: None,
+                daemon_committed_size: attached.size,
             }),
         }))
     }
@@ -732,6 +741,12 @@ impl DaemonBlock {
     /// requests in `FAULT_CHUNK_BYTES` spans.
     fn fault_range(&self, offset: u64, end: u64) -> Result<(), Error> {
         let _guard = self.fault_lock.lock().unwrap();
+        self.fault_range_locked(offset, end)
+    }
+
+    /// Demand-faults any unmapped host pages in `offset..end` while the caller already holds
+    /// `self.fault_lock`.
+    fn fault_range_locked(&self, offset: u64, end: u64) -> Result<(), Error> {
         self.check()?;
         if self.all_mapped(offset, end) {
             return Ok(());
@@ -959,6 +974,19 @@ impl DaemonBlock {
         }
         let _fault = (new_size < old_size).then(|| self.fault_lock.lock().unwrap());
         if new_size < old_size {
+            let committed = self.committed_size.load(Ordering::Acquire);
+            // If shrinking into the middle of a host page that is still unmapped and covered by
+            // `committed_size`, fault that tail host page BEFORE clamping `committed_size` so
+            // bytes before `new_size` are preserved while `new_size..` is privatized and zeroed
+            // (and never later re-faulted from pre-truncate daemon state on sub-block or
+            // sub-host-page truncates; board 19196).
+            if !new_size.is_multiple_of(self.host_ps) {
+                let tail_hp = (new_size / self.host_ps) * self.host_ps;
+                let tail_end = (tail_hp + self.host_ps).min(self.window.len);
+                if tail_hp < committed && !self.all_mapped(tail_hp, tail_end) {
+                    self.fault_range_locked(tail_hp, tail_end)?;
+                }
+            }
             // Privatize every mapped host page in `new_size..old_size` before zeroing `WindowMem`
             // (lock order: `write_state -> fault_lock -> stage.inner`), so a subsequent
             // `STAGE_REMAP(Private::Keep)` never restores stale arena bytes over zeroed pages.
@@ -999,6 +1027,15 @@ impl DaemonBlock {
                     ws.dirty_pages.push(tail_pfn as u64);
                 }
             }
+            // Clamp `committed_size` down to `new_size` so subsequent `fault_range`/`write` past
+            // `new_size` maps anonymous zeros instead of faulting pre-truncate daemon blocks, and
+            // record the low-water mark so `sync()` discards those blocks on the daemon if the
+            // file grows before `sync()` (board 19196).
+            if new_size < committed {
+                self.committed_size.store(new_size, Ordering::Release);
+            }
+            ws.truncated_below =
+                Some(ws.truncated_below.map_or(new_size, |prev| prev.min(new_size)));
         }
         self.size.store(new_size, Ordering::Release);
         drop(_fault);
@@ -1014,7 +1051,7 @@ impl DaemonBlock {
         }
         self.check()?;
         let mut ws = self.write_state.lock().unwrap();
-        if ws.dirty_pages.is_empty() && !ws.size_dirty {
+        if ws.dirty_pages.is_empty() && !ws.size_dirty && ws.truncated_below.is_none() {
             self.has_dirty.store(false, Ordering::Release);
             return Ok(());
         }
@@ -1028,7 +1065,14 @@ impl DaemonBlock {
         // Coalesce sorted dirty blocks into contiguous `BlockRun`s using `runs_scratch` (zero
         // allocations on steady-state commits).
         let mut total_bytes = 0u64;
-        let WriteState { dirty_pages, runs_scratch, size_dirty, .. } = &mut *ws;
+        let WriteState {
+            dirty_pages,
+            runs_scratch,
+            size_dirty,
+            truncated_below,
+            daemon_committed_size,
+            ..
+        } = &mut *ws;
         runs_scratch.clear();
         for &pfn in dirty_pages.iter() {
             let start = pfn * bs;
@@ -1040,6 +1084,30 @@ impl DaemonBlock {
             match runs_scratch.last_mut() {
                 Some(last) if last.offset + last.len == start => last.len += len,
                 _ => runs_scratch.push(BlockRun { offset: start, len }),
+            }
+        }
+
+        // If an intermediate `truncate` shrunk below the daemon's last committed size and the file
+        // subsequently grew above that low-water mark before `sync()`, discard the truncated whole
+        // blocks ahead of `BLOCK_COMMIT`. `cladefsd`'s `apply_and_flush_batch` applies
+        // `pending_discards` before `runs` and `resize` in the same atomic batch, so newly written
+        // runs overwrite discarded blocks while unrewritten blocks become zeros (board 19196).
+        // Any partial leading block containing `low` was faulted, zeroed, and marked dirty during
+        // `truncate`, so `runs` rewrites it with its truncated tail zeroed.
+        if let Some(low) = *truncated_below
+            && low < *daemon_committed_size
+            && cur_size > low
+        {
+            let discard_start = low.next_multiple_of(bs);
+            let discard_end = (*daemon_committed_size).next_multiple_of(bs).min(self.window.len);
+            if discard_end > discard_start
+                && let Err(errno) =
+                    self.client.block_discard(discard_start, discard_end - discard_start)
+            {
+                if errno != Errno::ENOSPC || self.client.daemon_lost() {
+                    self.failed.store(true, Ordering::Release);
+                }
+                return Err(Error::new(errno).context("discarding truncated SQLite blocks"));
             }
         }
 
@@ -1123,6 +1191,8 @@ impl DaemonBlock {
         }
         ws.dirty_pages.clear();
         ws.size_dirty = false;
+        ws.truncated_below = None;
+        ws.daemon_committed_size = cur_size;
         self.has_dirty.store(false, Ordering::Release);
         self.committed_size.store(cur_size, Ordering::Release);
         Ok(())
