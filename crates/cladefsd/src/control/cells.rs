@@ -911,8 +911,12 @@ impl Control {
             return Err(status(Errno::EINVAL));
         }
         room_for_a_cell(&self.daemon)?;
-        if version == 0 && is_ephemeral {
-            return Err(status(Errno::EINVAL));
+        // Every fork requires an immutable version: live forks of mutable cells are not supported.
+        if version == 0 {
+            return Err(saying(
+                Errno::EINVAL,
+                "ForkCell requires a non-zero immutable version: call MakeVersion first".to_owned(),
+            ));
         }
         // cladefs: no placement but its host's holds an ephemeral cell (board 16305).
         if is_ephemeral && token.is_some() {
@@ -923,7 +927,7 @@ impl Control {
         }
         // cladefs: sized in the same call: a persistent fork of a version's alone (board 16305).
         let capacity = capacity.unwrap_or(0);
-        if capacity != 0 && (is_ephemeral || version == 0) {
+        if capacity != 0 && is_ephemeral {
             return Err(saying(
                 Errno::EINVAL,
                 "a capacity is given a persistent fork of a version alone".to_owned(),
@@ -932,7 +936,7 @@ impl Control {
         let explicit_tenant = target_tenant.filter(|&t| t != 0);
         let dest_tenant = explicit_tenant.unwrap_or(of.tenant);
         let pool = Arc::clone(self.disk_pool()?);
-        if version != 0 && is_ephemeral {
+        if is_ephemeral {
             let disk = pick_for_fsync(&self.daemon, fsync)?;
             let disk_dir = Arc::clone(&disk);
             let tenant_dir = cells::blocking(move || {
@@ -959,35 +963,11 @@ impl Control {
             }
             return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
         }
-        if version != 0 {
-            let disk = pick_for_fsync(&self.daemon, fsync)?;
-            let of_version = (of, version, explicit_tenant);
-            let into = (&disk, dest_tenant);
-            let asked = (token, capacity);
-            let forking =
-                cells::fork_version_with_fsync(&self.daemon, of_version, into, asked, fsync);
-            // Boxed (board 16216): it holds a cell's opening.
-            let forked = Box::pin(forking).await;
-            let (forked, path) = match forked {
-                Ok(forked) => forked,
-                Err(err) => return Err(self.status_for_cell(of, err).await),
-            };
-            pool.register_cell(forked, path);
-            if warm == Some(true) {
-                // Speculative warming only. Demand reads report their own failures.
-                let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
-            }
-            return Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }));
-        }
         let disk = pick_for_fsync(&self.daemon, fsync)?;
-        let (_, from_path) = self.resolve_cell(of.tenant, of.id).await?;
-        let forking = cells::fork_live_with_fsync(
-            &self.daemon,
-            from_path,
-            (&disk, dest_tenant),
-            token,
-            fsync,
-        );
+        let of_version = (of, version, explicit_tenant);
+        let into = (&disk, dest_tenant);
+        let asked = (token, capacity);
+        let forking = cells::fork_version_with_fsync(&self.daemon, of_version, into, asked, fsync);
         // Boxed (board 16216): it holds a cell's opening.
         let forked = Box::pin(forking).await;
         let (forked, path) = match forked {
@@ -995,6 +975,10 @@ impl Control {
             Err(err) => return Err(self.status_for_cell(of, err).await),
         };
         pool.register_cell(forked, path);
+        if warm == Some(true) {
+            // Speculative warming only. Demand reads report their own failures.
+            let _ = cells::warm_version(&self.daemon, of, version, explicit_tenant).await;
+        }
         Ok(Response::new(ForkCellResponse { tenant: forked.tenant, cell: forked.id }))
     }
 

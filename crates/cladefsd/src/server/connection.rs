@@ -1411,11 +1411,11 @@ impl Connection {
                 return Err(Errno::EIO);
             }
             match &request {
-                // Disk versions have their own grant set, checked before pinning in open().
-                Request::Open { opening: codec::Opening::DiskVersion(_), .. } => {}
-                Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
-                    self.named(path).map(drop)?;
-                }
+                // Named versions have their own grant/tenant check before opening in open().
+                Request::Open {
+                    opening: codec::Opening::DiskVersion(_) | codec::Opening::SqliteVersion(_),
+                    ..
+                } => {}
                 #[cfg(not(madsim))]
                 Request::Open { path, opening: codec::Opening::Existing, .. }
                     if self.tenant.policy.pinned_version.is_some() =>

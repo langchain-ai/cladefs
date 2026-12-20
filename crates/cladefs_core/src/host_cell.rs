@@ -1922,53 +1922,6 @@ pub fn version_made_of_on(host: &crate::Host, cell: CellId, version: u64) -> Opt
     host.host_cells().versions_made.lock().unwrap().get(&(cell, version)).cloned()
 }
 
-/// Forks `local`, its cell's version `version` made and uploaded, directly in the bucket to
-/// `child` on `host`, without materializing a temporary version directory on disk (board 11701).
-pub async fn fork_through_on(
-    host: &crate::Host,
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    version: u64,
-    path: &Path,
-    child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-) -> Result<(), Error> {
-    let forked = fork_with_on(
-        host,
-        ChildBase::local(local)?,
-        ForkSource::Local(local, uploader),
-        path,
-        child,
-        prepare,
-        |child, inheriting| uploader.fork_version(version, child, inheriting),
-    )
-    .await;
-    // Drop the temporary scratch version synchronously right after the fork completes or fails.
-    let dropped = uploader.drop_versions(&std::collections::BTreeSet::from([version])).await;
-    if let Err(failure) = dropped {
-        log::error!(
-            "cladefs: live fork of {:?} to {:?} {} and its scratch version {version:x} was not \
-             dropped: {failure}",
-            local.description().cell,
-            child.cell,
-            if forked.is_ok() { "succeeded" } else { "failed" },
-        );
-    }
-    forked
-}
-
-#[cfg(test)]
-pub async fn fork_through(
-    local: &LocalCell<HostDir>,
-    uploader: &Uploader<HostDir>,
-    version: u64,
-    path: &Path,
-    child: Child,
-    prepare: impl FnOnce(&mut Making<'_, HostDir>) -> anyhow::Result<()> + Send,
-) -> Result<(), Error> {
-    fork_through_on(crate::Host::process(), local, uploader, version, path, child, prepare).await
-}
-
 /// cladefs: the error of a fork to `cell` that failed with `err`: `EEXIST` for an ID another cell
 /// has, `ENOENT` for a version deleted, `EACCES` for another tenant's version not shared; and
 /// `ESTALE` for an ephemeral fork of a host whose incarnation was decommissioned (board 8519).

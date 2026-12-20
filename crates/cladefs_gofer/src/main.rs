@@ -42,6 +42,7 @@ fn main() {
     let mut root: Option<PathBuf> = None;
     let mut vm_socket: Option<PathBuf> = None;
     let mut cell: Option<CellId> = None;
+    let mut version: Option<u64> = None;
     let mut kernel: Option<PathBuf> = None;
     let mut memory_mib: u64 = 256;
     let mut cpus: u32 = 2;
@@ -58,11 +59,33 @@ fn main() {
             "--root" => root = args.next().map(PathBuf::from),
             "--vm-socket" => vm_socket = args.next().map(PathBuf::from),
             "--cell" => {
-                let s = args.next().unwrap_or_else(|| usage("missing --cell TENANT/CELL"));
-                cell = Some(
-                    CellId::from_str(&s)
-                        .unwrap_or_else(|e| usage(&format!("invalid --cell {s:?}: {e}"))),
-                );
+                let s =
+                    args.next().unwrap_or_else(|| usage("missing --cell TENANT/CELL[@VERSION]"));
+                match s.rsplit_once('@') {
+                    Some((cell_part, ver_part)) => {
+                        cell = Some(
+                            CellId::from_str(cell_part)
+                                .unwrap_or_else(|e| usage(&format!("invalid --cell {s:?}: {e}"))),
+                        );
+                        if ver_part.is_empty() || !ver_part.bytes().all(|b| b.is_ascii_digit()) {
+                            usage(&format!("invalid --cell version in {s:?}"));
+                        }
+                        let v: u64 = ver_part.parse().unwrap_or_else(|e| {
+                            usage(&format!("invalid --cell version in {s:?}: {e}"))
+                        });
+                        if v == 0 {
+                            usage(&format!("invalid --cell version 0 in {s:?}"));
+                        }
+                        version = Some(v);
+                    }
+                    None => {
+                        cell = Some(
+                            CellId::from_str(&s)
+                                .unwrap_or_else(|e| usage(&format!("invalid --cell {s:?}: {e}"))),
+                        );
+                        version = None;
+                    }
+                }
             }
             "--kernel" => kernel = args.next().map(PathBuf::from),
             "--initrd" | "--lisafsd-bin" => usage(&format!(
@@ -192,7 +215,10 @@ fn main() {
     }
 
     let vm_socket = vm_socket.unwrap_or_else(|| usage("missing --vm-socket PATH (or --root DIR)"));
-    let cell = cell.unwrap_or_else(|| usage("missing --cell TENANT/CELL"));
+    let cell = cell.unwrap_or_else(|| usage("missing --cell TENANT/CELL[@VERSION]"));
+    if version.is_some() && !read_only {
+        usage("--cell TENANT/CELL@VERSION requires --read-only");
+    }
     let kernel = kernel.unwrap_or_else(|| usage("missing --kernel PATH"));
 
     let mut cfg = GoferVmConfig::new(kernel);
@@ -200,6 +226,7 @@ fn main() {
     cfg.cpus = cpus;
     cfg.dax_private_mib = dax_private_mib;
     cfg.read_only = read_only;
+    cfg.version = version;
     cfg.vsock_port = vsock_port;
 
     let endpoint = Endpoint::open(listen_sock, io_fd).unwrap_or_else(|err| {

@@ -300,7 +300,7 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     let read_disk = |host: &Daemon| {
         let reader = cladefs::DaemonConnection::connect(&host.vms)
             .unwrap()
-            .open_disk_read_only(cell)
+            .open_disk_version(cell.to_string(), v2.version)
             .unwrap();
         assert!(reader.is_read_only());
         assert_eq!(reader.root().unwrap(), b"v2");
@@ -308,14 +308,17 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
         reader
     };
     let local_reader = read_disk(&host_a);
-    let standalone = host_a
-        .runtime
-        .block_on(cladefs::Storage::read_disk_on(host_a.inner.host(), &host_a.cell_path(cell)))
-        .unwrap();
-    assert!(standalone.is_read_only());
-    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
     let after = epoch(&host_a);
     assert_eq!(after, before);
+
+    // ForkCell with version == 0 (live fork of mutable cell) is refused with INVALID_ARGUMENT.
+    let live_fork = host_a.runtime.block_on(host_a.client.fork_cell(ForkCellRequest {
+        tenant: cell.tenant,
+        cell: cell.id,
+        version: 0,
+        ..Default::default()
+    }));
+    assert_eq!(failure(live_fork), (Code::InvalidArgument, Errno::EINVAL));
 
     // A higher placement on the cold host fences the old epoch. Listing must
     // still work when it needs to recover that unfinished take.
@@ -350,8 +353,6 @@ fn list_versions_from_bucket_without_local_copy_and_fork_ephemeral() {
     host_a.wait_closed(cell);
     host_a.sync(cell).unwrap();
 
-    assert_eq!(host_a.runtime.block_on(standalone.root()).unwrap(), b"v2");
-    drop(standalone);
     for reader in [local_reader, remote_reader] {
         assert_eq!(reader.root().unwrap(), b"v2");
         let mut bytes = vec![0; payload_v2.len()];

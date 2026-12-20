@@ -141,13 +141,14 @@ impl Guest {
         self.opening(Path::new(&cell.to_string()), Opening::ExistingSqlite).await
     }
 
-    /// Opens an existing SQLite cell `cell` strictly read-only at its latest uploaded bucket state
-    /// without placing it or modifying its head (`Opening::ReadOnlySqlite`, board 16957).
-    pub async fn open_sqlite_cell_read_only(
+    /// Opens an uploaded immutable SQLite version strictly read-only without placing its cell
+    /// (`Opening::SqliteVersion`).
+    pub async fn open_sqlite_version(
         &self,
         cell: cladefs_core::CellId,
+        version: u64,
     ) -> Result<u64, Errno> {
-        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlySqlite).await
+        self.opening(Path::new(&cell.to_string()), Opening::SqliteVersion(version)).await
     }
 
     /// Creates and opens a new managed cell for `tenant` with `capacity` bytes on a daemon-chosen

@@ -7,7 +7,7 @@
 use super::device::MadsimGuestDevice;
 use super::{CreateCellRequest, Ended, connect, guest, hosts, manager, restart_host, world};
 use block_device::BlockDevice;
-use cladefs::cladefsd::control::proto::CellKind;
+use cladefs::cladefsd::control::proto::{CellKind, MakeVersionRequest};
 use cladefs::cladefsd::guest::Guest;
 use cladefs::{CellId, Commit};
 use extent_device::DeviceHolder;
@@ -46,9 +46,9 @@ fn check(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-async fn read_snapshot(cell: CellId) {
+async fn read_snapshot(cell: CellId, version: u64) {
     let g = Arc::new(guest().await);
-    g.open_sqlite_cell_read_only(cell).await.unwrap();
+    g.open_sqlite_version(cell, version).await.unwrap();
     let bytes = run(device(&g, cell, true), Options::default(), |db| {
         check(db)?;
         let error = db.execute("DELETE FROM items", []).unwrap_err();
@@ -170,7 +170,8 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(3, &bucket);
     let ended = Ended(nodes.iter().map(|n| n.id()).collect());
-    let cell = manager()
+    let mgr = manager();
+    let cell = mgr
         .spawn(async {
             let made = connect(1)
                 .await
@@ -193,6 +194,22 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
         .spawn(async move { madsim::task::spawn_local(write(cell)).await.unwrap() })
         .await
         .unwrap();
+    let version = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .make_version(MakeVersionRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    keep_last: 0,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .version
+        })
+        .await
+        .unwrap();
     restart_host(nodes[0].id()).await;
     let writer = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
     let recovered = writer.spawn(async move {
@@ -205,12 +222,12 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
         .await
         .unwrap();
     });
-    // Interleave independent SQLite stacks, including two cold bucket readers.
+    // Interleave independent SQLite stacks, including two cold immutable version readers.
     let readers = nodes[1..]
         .iter()
         .map(|node| {
             node.spawn(async move {
-                madsim::task::spawn_local(read_snapshot(cell)).await.unwrap();
+                madsim::task::spawn_local(read_snapshot(cell, version)).await.unwrap();
             })
         })
         .collect::<Vec<_>>();

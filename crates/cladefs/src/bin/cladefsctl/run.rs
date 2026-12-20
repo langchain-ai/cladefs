@@ -152,17 +152,6 @@ impl Command {
                     println!("{cell}");
                 }
             }
-            Self::Fork { src, target_tenant, .. } => {
-                let cell = src;
-                let request = ForkCellRequest {
-                    tenant: cell.tenant,
-                    cell: cell.id,
-                    target_tenant,
-                    ..Default::default()
-                };
-                let made = call!(format!("forking cell {cell}"), fork_cell, request);
-                println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
-            }
             Self::Version { target } => {
                 let cell = target;
                 let request =
@@ -798,7 +787,6 @@ impl Command {
             | Self::Take { .. }
             | Self::Place { .. }
             | Self::Sync { .. }
-            | Self::Fork { .. }
             | Self::Version { .. }
             | Self::Versions { .. }
             | Self::DropVersions { .. }

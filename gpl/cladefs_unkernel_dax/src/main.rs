@@ -211,13 +211,40 @@ fn main() {
         let mut dax_read_thread = None;
         let mut stop_faults = None;
         let dax_dev: Box<dyn DaxDevice> = if let Some(sock_path) = vm_socket {
-            let cell_text = cell_str.context("--cell TENANT/ID is required with --vm-socket")?;
-            let cell: CellId = cell_text
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
-            let mut disk = ExternalDaxDisk::open(&sock_path, cell, read_only)
-                .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?;
-            disk.set_read_only_cell(read_only_cell);
+            let cell_text =
+                cell_str.context("--cell TENANT/ID[@VERSION] is required with --vm-socket")?;
+            let (cell, version) = match cell_text.rsplit_once('@') {
+                Some((cell_part, ver_part)) => {
+                    let cell: CellId = cell_part
+                        .parse()
+                        .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
+                    ensure!(
+                        !ver_part.is_empty() && ver_part.bytes().all(|b| b.is_ascii_digit()),
+                        "invalid --cell version in {cell_text:?}"
+                    );
+                    let version: u64 = ver_part
+                        .parse()
+                        .with_context(|| format!("invalid --cell version in {cell_text:?}"))?;
+                    ensure!(version != 0, "invalid --cell version 0 in {cell_text:?}");
+                    ensure!(read_only, "--cell TENANT/ID@VERSION requires --read-only");
+                    (cell, Some(version))
+                }
+                None => {
+                    let cell: CellId = cell_text
+                        .parse()
+                        .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
+                    (cell, None)
+                }
+            };
+            let mut disk = match version {
+                Some(version) => ExternalDaxDisk::open_version(&sock_path, cell, version)
+                    .with_context(|| {
+                        format!("opening version {cell}@{version} on {}", sock_path.display())
+                    })?,
+                None => ExternalDaxDisk::open(&sock_path, cell, read_only)
+                    .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?,
+            };
+            disk.set_read_only_cell(read_only_cell || version.is_some());
             disk.set_max_private_bytes(dax_private_mib.saturating_mul(1024 * 1024));
             stop_faults = Some(disk.fault_stopper());
             if let Some(read_fd) = dax_read_owned {

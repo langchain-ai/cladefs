@@ -154,7 +154,8 @@ async fn forks_and_takes_cells_in(url: &str) {
     parent.commit(Some(b"root")).unwrap();
     drop(parent);
 
-    let child = cell_once_closed(&daemon, &["fork", &parent_str]);
+    let version = cell_once_closed(&daemon, &["version", &parent_str]);
+    let child = cell(&daemon, &["fork", &parent_str, &version]);
     let child_cell: CellId = child.parse().unwrap();
     let forked = CellClient::connect_cell(&daemon.vms, child_cell).unwrap();
     assert_eq!(forked.cell(), child_cell.id);

@@ -343,8 +343,9 @@ impl EmbeddedCell {
         cladefs_fs::OpenCellDevice::holding_cached(self.open_cell().clone(), self.clone())
     }
 
-    /// Makes an immutable version of this embedded cell ([`OpenCell::make_version`]), returning
-    /// its [`cladefs_core::CellVersion`] for forking.
+    /// Makes an immutable, uploaded and epoch-fenced version of this embedded cell
+    /// ([`OpenCell::make_version_uploaded`]), returning its [`cladefs_core::CellVersion`] for
+    /// forking.
     pub async fn make_version(
         &self,
         keep_last: Option<u32>,
@@ -353,7 +354,7 @@ impl EmbeddedCell {
         let id = open_cell.cell();
         let version = self
             .daemon
-            .run(async move { open_cell.make_version(keep_last).await })
+            .run(async move { open_cell.make_version_uploaded(keep_last).await })
             .await
             .map_err(|err| err.errno().unwrap_or(Errno::EIO))?;
         Ok(cladefs_core::CellVersion { tenant: id.tenant, cell: id.id, version })

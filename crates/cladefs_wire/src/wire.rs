@@ -579,16 +579,17 @@ const _: () = {
 /// exact orphan recovery matching `OpenCellDevice` (review 550 #3555).
 /// Version 39: [`OPEN_SQLITE`] alone opens an existing cell only if it is a SQLite cell
 /// (`codec::Opening::ExistingSqlite`, board 16904).
-/// Version 40: [`OPEN_SQLITE`] | [`OPEN_READ_ONLY`] opens a SQLite cell strictly read-only at its
-/// latest uploaded bucket state without placing it or taking a fencing token
-/// (`codec::Opening::ReadOnlySqlite`, board 16957).
+/// Version 40: [`OPEN_SQLITE`] | [`OPEN_READ_ONLY`] opens a SQLite cell strictly read-only.
 /// Version 41: OPEN_DISK | OPEN_READ_ONLY names an uploaded version in cell_version.
 /// Version 42: OPEN_DISK alone requests an existing disk for reading. OPENED_SNAPSHOT
 /// tells the client to use non-copying windows for a pinned reader.
 /// Version 43: daemon-managed block-image mode on the VM socket ([`BLOCK_ATTACH`],
 /// [`BLOCK_FAULT`], [`BLOCK_COMMIT`], [`BLOCK_DISCARD`]): moves `BlockDevice` and coalesced
 /// async commits into the daemon for direct SQLite and unkernel DAX clients.
-pub const VERSION: u64 = 43;
+/// Version 44: [`OPEN_SQLITE`] | [`OPEN_READ_ONLY`] requires a non-zero `cell_version`
+/// (`codec::Opening::SqliteVersion`), unifying all read-only opens on immutable versions;
+/// unversioned live read-only opens removed.
+pub const VERSION: u64 = 44;
 
 /// cladefs: a flag of any request, which says the guest request it is a call for, the guest's
 /// number of it (`crate::request`, TASK-260): little-endian, not 0, in the first

@@ -1301,8 +1301,9 @@ struct Names {
     given: u64,
     given_version: u64,
     given_tenant: u64,
-    /// Mallory's tenant's SQLite cell, which it opens read-only, as its daemon names it.
+    /// Mallory's tenant's SQLite cell and uploaded version, which it opens read-only.
     read_only: PathBuf,
+    read_only_version: u64,
     /// Mallory's tenant's arena, whose cached pages a flood of page-ins evicts first.
     arena: ArenaId,
 }
@@ -1853,7 +1854,11 @@ fn run_hostile(
             .into(),
         Opens::ReadOnly => {
             let open = Header::new(OPEN, id())
-                .with_body(&OpenBody { version: VERSION, ..Default::default() })
+                .with_body(&OpenBody {
+                    cell_version: names.read_only_version,
+                    version: VERSION,
+                    ..Default::default()
+                })
                 .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
             vec![(open, names.read_only.clone())]
         }
@@ -2103,8 +2108,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     std::thread::spawn(move || serve(listener));
     std::os::unix::fs::symlink(&alices, vms.join("link")).unwrap();
 
-    // Mallory's own SQLite cell, its extents uploaded, which its VM processes open read-only.
-    let read_only = {
+    // Mallory's own SQLite cell with an uploaded version, which its VM processes open read-only.
+    let (read_only, read_only_version) = {
         let stream = UnixStream::connect(&mallory_socket).unwrap();
         let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
         let client = CellClient::over(stream, &vms.join("sqlite"), opening).unwrap();
@@ -2113,7 +2118,13 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             write(&client, extent, 0, &vec![0x6d; 2 * BLOCK]).unwrap();
         }
         client.commit(None).unwrap();
-        PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: client.cell() }.to_string())
+        let path =
+            PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: client.cell() }.to_string());
+        drop(client);
+        let version =
+            control(crate::cells::make_version(crate::Daemon::process(), vms.join("sqlite"), None))
+                .unwrap();
+        (path, version)
     };
     // Alice's cell she closed, which mallory names every way it can.
     let archive = alices.join("archive");
@@ -2212,6 +2223,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                 given_version: given_version.version,
                 given_tenant: given_version.tenant,
                 read_only: read_only.clone(),
+                read_only_version,
                 arena: mallory.arena(),
             });
             *CASE.lock().unwrap() = format!("case {case}: {hostiles:#?}");
@@ -3104,9 +3116,9 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
     let dir = tempfile::tempdir().unwrap();
     let (cells, socket, _mallory) = served_tenant(dir.path(), "mallory", MALLORY);
     let ps = page_size();
-    // A SQLite cell of mallory's, its two extents uploaded, which a VM process may open
+    // A SQLite cell of mallory's with an uploaded version, which a VM process may open
     // read-only.
-    let sqlite = {
+    let (sqlite, sqlite_version) = {
         let stream = UnixStream::connect(&socket).unwrap();
         let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
         let client = CellClient::over(stream, &cells.join("sqlite"), opening).unwrap();
@@ -3115,13 +3127,27 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
             write(&client, extent, 0, &vec![0x5a; 2 * ps as usize]).unwrap();
         }
         client.commit(None).unwrap();
-        client.cell()
+        let cell = client.cell();
+        drop(client);
+        let version = control(crate::cells::make_version(
+            crate::Daemon::process(),
+            cells.join("sqlite"),
+            None,
+        ))
+        .unwrap();
+        (cell, version)
     };
     let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
     let opened = [
         (
             "a read-only cell's",
-            super::raw_opening(&socket, &read_only, OPEN_SQLITE | OPEN_READ_ONLY, 0),
+            super::raw_opening_version(
+                &socket,
+                &read_only,
+                OPEN_SQLITE | OPEN_READ_ONLY,
+                0,
+                sqlite_version,
+            ),
             false,
         ),
         ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),

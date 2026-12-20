@@ -6,13 +6,6 @@
 
 use super::*;
 
-/// The cell a fork forks ([`Here`]), and whether it is open elsewhere: its writer's, live, or
-/// others', rather than opened here.
-pub(super) struct Forked {
-    pub(super) here: Here,
-    pub(super) live: bool,
-}
-
 /// Authorizes a cross-tenant restore/fork against the immutable bucket head BEFORE touching any
 /// kept cache entry, syncing victim writers, waiting for victim closes, allocating a child ID, or
 /// mutating host directories (TASK-664, board 2770, review 417 #2594). Returns `Ok(None)` for
@@ -544,148 +537,6 @@ pub(super) async fn held_at_version(
     Ok(())
 }
 
-/// cladefs: whether a fork that failed with `errno` may have failed by the cell it forks.
-pub(super) fn cell_at_fault(errno: Errno) -> bool {
-    !matches!(errno, Errno::EEXIST | Errno::EACCES | Errno::EINVAL | Errno::ECONNABORTED)
-}
-
-/// cladefs: acquires the source cell at `from` (whose canonical key is `key`) for a live fork,
-/// preferring a kept handle, then an active VM writer or open instance. Otherwise opens and
-/// keeps the cell.
-pub(super) async fn acquire_for_fork(
-    daemon: &Arc<Daemon>,
-    from: &Path,
-    key: &Path,
-) -> Result<Forked, CellError> {
-    match kept(daemon, key) {
-        Some(kept) => Ok(Forked { here: Here::kept(daemon, kept), live: false }),
-        None => Ok(daemon
-            .table
-            .fork_cell(
-                key,
-                CLOSE_WAIT,
-                |connection| async move {
-                    let open_cell = connection.cell().ok_or(Errno::EBUSY)?.clone();
-                    Ok(Ok(Forked { here: Here::of(daemon, open_cell, None), live: true }))
-                },
-                |hold| async move {
-                    if let Some(open_cell) = daemon.table.instance(key) {
-                        Ok(Ok(Forked { here: Here::of(daemon, open_cell, hold), live: true }))
-                    } else if let Some(kept) = kept(daemon, key) {
-                        // Opened by a restore that held it before.
-                        Ok(Ok(Forked { here: Here::kept(daemon, kept), live: false }))
-                    } else {
-                        if let Some(hold) = &hold {
-                            hold.wait_closed_async(CLOSE_WAIT).await?;
-                        }
-                        // Map actual source absence (missing directory or tombstoned `store`) to
-                        // `ENOENT` under `hold` while preserving disk I/O and corrupt-description
-                        // errors from `open_here_detailed` (review 897 #5268, review 902 #5310).
-                        let desc_path = from.join("store");
-                        let present = entry_exists(&desc_path).await?;
-                        if !present {
-                            return Ok(Err(Errno::ENOENT.into()));
-                        }
-                        let open_cell = match open_here_detailed(daemon, from).await {
-                            Ok(open_cell) => open_cell,
-                            Err(err) => return Ok(Err(err)),
-                        };
-                        // Hold let go of once kept.
-                        let here = match hold {
-                            Some(hold) => Here::kept(daemon, keep(daemon, &hold, open_cell)),
-                            None => Here::of(daemon, Arc::new(open_cell), None),
-                        };
-                        Ok(Ok(Forked { here, live: false }))
-                    }
-                },
-            )
-            .await??),
-    }
-}
-
-/// Synchronously forks the live cell at `from` into a new managed cell on `disk`, committing and
-/// uploading a temporary scratch version, running the bucket fork protocol, and dropping the
-/// scratch version before returning.
-pub(crate) async fn fork_live_with_fsync(
-    daemon: &Arc<Daemon>,
-    from: PathBuf,
-    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
-    token: Option<u64>,
-    fsync: bucket_cell::layout::Fsync,
-) -> Result<(CellId, PathBuf), CellError> {
-    let key = cell_dir_key(&from);
-    let was_kept = kept(daemon, &key).is_some();
-    match fork_live_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await {
-        Err(err) if was_kept && cell_at_fault(err.errno) => {
-            fork_live_held(daemon, &from, &key, (disk, child_tenant), token, fsync).await
-        }
-        forked => forked,
-    }
-}
-
-/// cladefs: [`fork_live_with_fsync`]'s attempt on one acquired parent handle.
-pub(super) async fn fork_live_held(
-    daemon: &Arc<Daemon>,
-    from: &Path,
-    key: &Path,
-    (disk, child_tenant): (&Arc<crate::disks::ManagedDisk>, u64),
-    token: Option<u64>,
-    fsync: bucket_cell::layout::Fsync,
-) -> Result<(CellId, PathBuf), CellError> {
-    let forking = acquire_for_fork(daemon, from, key).await?;
-    let (held, live) = (forking.here.held().clone(), forking.live);
-    let weak = Arc::downgrade(&held);
-    let forked = async {
-        cladefs_core::caller::until_gone(uploaded(&held)).await.ok_or(Errno::ECONNABORTED)??;
-        fail::fail_point!("cladefsd::fork_uploaded", |_| Err(Errno::EIO.into()));
-        if bucket_cell::buggify_fault!("cells::fork_uploaded_err", 0.10) {
-            return Err(Errno::EIO.into());
-        }
-        held.open_cell.may_fork_into(child_tenant).map_err(|err| {
-            error_of(format_args!("forking {} to tenant {child_tenant}", from.display()), err)
-        })?;
-        let (path, child) =
-            new_managed_cell_in(held.open_cell.bucket(), disk, child_tenant).await?;
-        let child_held = hold_to_fork(daemon, &path).await?;
-        let fresh = !exists(&path).await?;
-        let res =
-            held.open_cell.fork_into_quiescent(&path, child, live).await.map_err(|err| {
-                error_of(format_args!("forking {} to {child}", from.display()), err)
-            });
-        drop(child_held);
-        if let Err(err) = res {
-            if fresh {
-                retire_failed_fork(daemon, child, path, &err).await;
-            }
-            return Err(err);
-        }
-        if let Some(token) = token
-            && let Err(err) = place(daemon, path.clone(), token).await
-        {
-            if fresh {
-                retire_failed_fork(daemon, child, path, &err).await;
-            }
-            return Err(err);
-        }
-        if fsync == bucket_cell::layout::Fsync::Wal
-            && let Err(err) = set_fsync_wal(daemon, path.clone()).await
-        {
-            if fresh {
-                retire_failed_fork(daemon, child, path, &err).await;
-            }
-            return Err(err);
-        }
-        Ok((child, path))
-    }
-    .await;
-    drop(held);
-    drop(forking.here);
-    if forked.as_ref().is_err_and(|err| cell_at_fault(err.errno)) {
-        let_go_failed(daemon, key, weak).await;
-    }
-    forked
-}
-
 /// Runs a mutation on a live or newly opened writer, preserving detailed [`CellError`] reasons for control API calls (board
 /// 14314). Waits for a going connection's close upload/checkpoint via [`CLOSE_WAIT`] (aborting
 /// promptly on caller disconnect via `until_gone`, board 16427) and uses any live non-going writer
@@ -726,15 +577,26 @@ pub(super) async fn with_cell_detailed<T>(
     finish_here_detailed(here, done).await
 }
 
-/// cladefs: makes a version of the cell at `path` on `daemon` ([`OpenCell::make_version`]).
+/// Cuts an immutable version of the cell at `path` on `daemon` and waits until the bucket has
+/// uploaded and epoch-fenced (`states::count`) that exact cut ([`OpenCell::make_version_at`],
+/// [`OpenCell::uploaded_detailed`]).
 pub(crate) async fn make_version(
     daemon: &Arc<Daemon>,
     path: PathBuf,
     keep_last: Option<u32>,
 ) -> Result<u64, CellError> {
     with_cell_detailed(daemon, &path, async |open_cell| {
-        let made = open_cell.make_version(keep_last).await;
-        made.map_err(|err| error_of(format_args!("making a version of {}", path.display()), err))
+        let (id, epoch) = open_cell
+            .make_version_at(keep_last)
+            .await
+            .map_err(|err| error_of(format_args!("making a version of {}", path.display()), err))?;
+        cladefs_core::caller::until_gone(open_cell.uploaded_detailed(epoch))
+            .await
+            .ok_or(Errno::ECONNABORTED)?
+            .map_err(|err| {
+                error_of(format_args!("uploading version {id:x} of {}", path.display()), err)
+            })?;
+        Ok(id)
     })
     .await
 }

@@ -1454,7 +1454,7 @@ emit a single JSON object; otherwise `name value` lines.
 | Category | Commands |
 |---|---|
 | Cell lifecycle | `create [--tenant T] [--kind disk\|sqlite\|memory] [--fsync ordered\|wal] CAP`, `take [--kind ...] [--fsync ordered\|wal] [--force-drop-wal] CAP T/C [TOKEN]`, `place T/C TOKEN`, `sync T/C`, `resize T/C CAP`, `delete T/C`, `drop T/C`, `public T/C`, `stat [--json] T/C` |
-| Images & versions | `import [--fs xfs\|ext4\|raw] [--version] [--ephemeral] [--tenant T] CAP IMAGE [REF]`, `import-memory [--version] [--tenant T] FILE`, `fork [--tenant T] T/C`, `fork-version [--ephemeral] [--tenant T] T/C VER`, `version T/C`, `versions T/C`, `drop-versions T/C VER...`, `share T/C VER`, `unshare T/C VER` |
+| Images & versions | `import [--fs xfs\|ext4\|raw] [--version] [--ephemeral] [--tenant T] CAP IMAGE [REF]`, `import-memory [--version] [--tenant T] FILE`, `fork [--ephemeral] [--tenant T] T/C VER` (alias `fork-version`), `version T/C`, `versions T/C`, `drop-versions T/C VER...`, `share T/C VER`, `unshare T/C VER` |
 | Host & tenant inspection/limits | `stats [--json] [--wait S] [--leave-out histograms\|guests\|vms]...`, `cells [--json]`, `counters [--json]`, `disks [--json]`, `set-disk ID [--cap ...] [--cache-cap ...] [--headroom ...] [--dirty-budget ...] [--placement read_write\|drain\|read_only]`, `memory-limit [--tenant T] BYTES\|none`, `memory-weight T WEIGHT`, `in-flight [--tenant T] BYTES\|default`, `shrink-memory [--tenant T] TARGET`, `disk-limit [--tenant T] BYTES\|none`, `disk-weight T WEIGHT`, `tenant-disk [--tenant T] [--json]` |
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
@@ -1479,7 +1479,7 @@ cladefs-gc URL --explain 1/2f --drop-version a
 ```
 
 Both commands are read-only. The second models removing just the name `a`. Neither command
-contacts the writer, takes a collector lease, writes a probe or reader pin, starts a mirror, or sweeps.
+contacts the writer, takes a collector lease, writes a probe, starts a mirror, or sweeps.
 Each prints one JSON object. To find what keeps a segment, look up its key under `objects`.
 
 - `data` names the states with live extents there. `recovery` shows which states need the object
@@ -1488,7 +1488,7 @@ Each prints one JSON object. To find what keeps a segment, look up its key under
   `references` with the selected cell as `parent` and `at` equal to 7. Follow `child` to its
   references for nested forks. Even a deleted child can retain its parent through a grandchild.
   A standing reference keeps the whole origin regardless of what its child has since freed.
-- An expired reader pin no longer counts. A decommissioned host's reference or a reference
+- A decommissioned host's reference or a reference
   marked retired still keeps the origin during the pass that retires it. A mirror hold keeps
   the original until the copy's collector releases it. Another tenant's child is shown as
   `other tenant` and its descendants are omitted. Another tenant's recording has a null key.

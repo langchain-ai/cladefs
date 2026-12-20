@@ -35,7 +35,6 @@ use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
 use crate::dax::{Dax, DaxMapping, DaxWindow, SecondStage, Source, WindowChangeKind};
 use crate::error::{Errno, Error, Result};
-use crate::faults::failpoint;
 use crate::halt::{CellRwLock, Halt};
 use crate::host_cell;
 #[cfg(not(madsim))]

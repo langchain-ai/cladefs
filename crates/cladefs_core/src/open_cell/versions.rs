@@ -67,12 +67,19 @@ impl VersionInfo {
 
 impl OpenCell {
     /// cladefs: makes a version of the cell (doc-18, doc-20): a name for its state as of its
-    /// last commit, once nothing is open, as [`OpenCell::fork_quiescent`] checks. One local
-    /// commit closing its segment, durable here when this returns; nothing goes to the bucket on
-    /// the way: the cell's head names it once its segment is uploaded, behind. Of the versions,
-    /// the newest `keep_last` are kept then, if given, the rest dropped. Returns its ID.
-    /// `ENOTSUP` without an uploader, which names versions.
+    /// last commit, once nothing is open. One local commit closing its segment, durable here when
+    /// this returns; nothing goes to the bucket on the way: the cell's head names it once its
+    /// segment is uploaded, behind. Of the versions, the newest `keep_last` are kept then, if
+    /// given, the rest dropped. Returns its ID. `ENOTSUP` without an uploader, which names
+    /// versions.
     pub async fn make_version(&self, keep_last: Option<u32>) -> Result<u64, Error> {
+        Ok(self.make_version_at(keep_last).await?.0)
+    }
+
+    /// Cuts a local version as [`Self::make_version`] does and returns `(version_id, commit_epoch)`,
+    /// where `commit_epoch` is the exact local commit number to wait on via
+    /// [`Self::uploaded_detailed`] for the bucket to acknowledge and epoch-fence the cut.
+    pub async fn make_version_at(&self, keep_last: Option<u32>) -> Result<(u64, u64), Error> {
         let admitted = self.admit(Changing::Versions)?;
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
         // Serialize version-source bookkeeping with `drop_versions` (board 15845) before taking
@@ -84,15 +91,42 @@ impl OpenCell {
         // and source-path bookkeeping without pruning a newer maker's record (board 15829,
         // review 460 #2931).
         self.at_rest(&admitted, async {
-            self.within_versions(keep_last).await?;
-            let id = self.commit_version(&admitted, keep_last, true).await?;
+            self.within_versions(keep_last)?;
+            let (id, epoch) = self.commit_version(&admitted, keep_last, true).await?;
             let named = self.versions().into_iter().map(|version| version.id).collect();
             #[cfg(test)]
             self.pause_before_made_version().await;
             host_cell::made_version_on(&self.host, self.cell(), id, &self.path, &named);
-            Ok(id)
+            Ok((id, epoch))
         })
         .await
+    }
+
+    /// Waits for commits up to `epoch` to be uploaded and epoch-fenced (`states::count`) by the
+    /// bucket, preserving the detailed [`Error`] reason.
+    pub fn uploaded_detailed(
+        &self,
+        epoch: u64,
+    ) -> impl std::future::Future<Output = Result<(), Error>> + Send + use<> {
+        let waiting = self.uploader.as_ref().map(|uploader| uploader.uploaded(epoch));
+        async move {
+            match waiting {
+                Some(waiting) => upload_wait(epoch).run_async(waiting).await.map_err(Error::from),
+                None => Err(Errno::ENOTSUP.into()),
+            }
+        }
+    }
+
+    /// Cuts an immutable version at the writer's current committed state and waits until the
+    /// bucket has uploaded and epoch-fenced (`states::count`) that exact cut.
+    ///
+    /// Unlike [`Self::make_version`] (which returns as soon as the cut is durable locally so VM
+    /// pause snapshots incur no bucket round-trip), any version ID returned here is already
+    /// durable, immutable, and readable or forkable from any host.
+    pub async fn make_version_uploaded(&self, keep_last: Option<u32>) -> Result<u64, Error> {
+        let (id, epoch) = self.make_version_at(keep_last).await?;
+        self.uploaded_detailed(epoch).await?;
+        Ok(id)
     }
 
     #[cfg(test)]
@@ -110,7 +144,7 @@ impl OpenCell {
     /// a version made would be named, past it, by every state published after, whose writes
     /// serialize them all (TASK-570). Checked where versions are made, not named: a version made is
     /// told made, and named once uploaded, whatever.
-    pub(super) async fn within_versions(&self, keep_last: Option<u32>) -> Result<(), Error> {
+    pub(super) fn within_versions(&self, keep_last: Option<u32>) -> Result<(), Error> {
         let most = bucket_cell::layout::MAX_VERSIONS;
         if keep_last.is_some_and(|keep| (keep as usize) <= most) {
             return Ok(());
@@ -124,37 +158,23 @@ impl OpenCell {
     }
 
     /// cladefs: commits a version as [`OpenCell::make_version`] does, of the open cell quiescent if
-    /// `quiescent` (`LocalCell::commit_version`), and returns its ID.
+    /// `quiescent` (`LocalCell::commit_version`), and returns `(version_id, commit_epoch)`.
     pub(super) async fn commit_version(
         &self,
         admitted: &Admitted<'_>,
         keep_last: Option<u32>,
         quiescent: bool,
-    ) -> Result<u64, Error> {
-        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
-        self.commit_version_with_id(admitted, id, keep_last, quiescent).await?;
-        Ok(id)
-    }
-
-    /// cladefs: commits a version with a caller-chosen `id` (used by [`Self::fork_live_local`] so
-    /// the scratch ID is pinned in `pending_drops.held` before `LocalCell` makes it listable;
-    /// review 902 #5308).
-    pub(super) async fn commit_version_with_id(
-        &self,
-        admitted: &Admitted<'_>,
-        id: u64,
-        keep_last: Option<u32>,
-        quiescent: bool,
-    ) -> Result<(), Error> {
+    ) -> Result<(u64, u64), Error> {
         admitted.uploader().ok_or(Errno::ENOTSUP)?;
+        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
         let version = bucket_cell::layout::NewVersion { id, keep_last };
-        admitted.local().commit_version(version, quiescent).await.map_err(|err| match err
-            .is::<NotQuiescent>(
-        ) {
-            true => Error::new(anyhow::Error::new(Errno::EBUSY).context(err)),
-            false => Error::new(err),
+        let epoch = admitted.local().commit_version(version, quiescent).await.map_err(|err| {
+            match err.is::<NotQuiescent>() {
+                true => Error::new(anyhow::Error::new(Errno::EBUSY).context(err)),
+                false => Error::new(err),
+            }
         })?;
-        Ok(())
+        Ok((id, epoch))
     }
 
     /// cladefs: the versions of the cell, oldest first: those its head names, uploaded,

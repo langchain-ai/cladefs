@@ -966,54 +966,6 @@ impl<D: Dir> Uploader<D> {
         self.version_source()?.forked(child, inheriting).await
     }
 
-    /// cladefs: forks an uploaded version `version` of this writable cell directly in the bucket
-    /// without materializing a temporary version directory on disk (board 11701).
-    pub async fn fork_version(
-        &self,
-        version: u64,
-        child: Child,
-        mut inheriting: keys::Inheriting,
-    ) -> Result<(), Failure> {
-        failing!("upload::forked");
-        let cell = self.cell().description().cell;
-        let writer = self
-            .shared
-            .writer_or_failed()?
-            .ok_or_else(|| Failure::msg("no writer: no versions"))?;
-        let named = writer
-            .versions()
-            .into_iter()
-            .find(|v| v.id == version)
-            .ok_or(Failure::VersionDropped)?;
-        let origin = Origin { parent: cell, at: named.at, epoch: named.epoch };
-        let sealing = self.cell().keys().clone();
-        let keys = keys::Parents::Held(&sealing);
-        // Reuse the writer's in-memory `State` captured at `named.at` so live forks do not
-        // re-read checkpoints or segment footers from the bucket (board 16540).
-        let state = writer.version_state(version, named.at);
-        let hint = match &state {
-            Some(state) => lifecycle::CheckpointHint::State(state),
-            None => lifecycle::CheckpointHint::Ensure,
-        };
-        let forking = lifecycle::fork_version_keyed_with(
-            &*self.bucket,
-            child.cell,
-            version,
-            origin,
-            (child.owner, Some(&mut inheriting)),
-            keys,
-            hint,
-        );
-        match forking.await {
-            Err(bucket_cell::Error::Deleted) => return Err(Failure::VersionDropped),
-            Err(err) => return Err(err.into()),
-            Ok(()) => {}
-        }
-        inheriting.made();
-        mirror_wanted(&self.shared.spawn, &self.bucket, child.cell, origin);
-        Ok(())
-    }
-
     /// cladefs: forks the version the cell is at to `child`, an ephemeral cell kept on the host of
     /// incarnation `incarnation` alone (doc-25, TASK-698.3): its reference written in the bucket
     /// before the cell's head is read, which must name the version still

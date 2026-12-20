@@ -33,10 +33,6 @@ impl WindowSlot {
         Self::new(Owner::ReadOnly, "version dax", "version window changes")
     }
 
-    pub(crate) fn read_only() -> Self {
-        Self::new(Owner::ReadOnly, "readonly dax", "readonly window changes")
-    }
-
     fn new(owner: Owner, dax: &'static str, changes: &'static str) -> Self {
         Self {
             owner,

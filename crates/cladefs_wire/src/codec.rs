@@ -139,13 +139,11 @@ pub enum Opening {
     /// To write, if it exists and is a SQLite cell ([`OPEN_SQLITE`] alone, board 16904): `EINVAL`
     /// if it is of another kind, which a SQLite VFS would read as a database.
     ExistingSqlite,
-    /// Strictly read-only at the cell's latest uploaded bucket state ([`OPEN_SQLITE`] |
-    /// [`OPEN_READ_ONLY`], board 16957): requires no placement or fencing token, writes nothing to
-    /// the cell's head, and refuses non-SQLite cells (`EINVAL`).
-    ReadOnlySqlite,
-    /// An existing disk for reading, including any locally committed data.
-    ReadOnlyDisk,
-    /// An uploaded disk version, strictly read-only.
+    /// An uploaded SQLite version, strictly read-only (`OPEN_SQLITE | OPEN_READ_ONLY` with a
+    /// non-zero `cell_version`).
+    SqliteVersion(u64),
+    /// An uploaded disk version, strictly read-only (`OPEN_DISK | OPEN_READ_ONLY` with a non-zero
+    /// `cell_version`).
     DiskVersion(u64),
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
@@ -414,9 +412,6 @@ impl<'a> Request<'a> {
                     Opening::ExistingSqlite => {
                         (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
                     }
-                    Opening::ReadOnlyDisk => {
-                        (OPEN_DISK, OpenBody { version: VERSION, ..Default::default() })
-                    }
                     Opening::DiskVersion(cell_version) => (
                         OPEN_DISK | OPEN_READ_ONLY,
                         OpenBody {
@@ -425,9 +420,13 @@ impl<'a> Request<'a> {
                             ..Default::default()
                         },
                     ),
-                    Opening::ReadOnlySqlite => (
+                    Opening::SqliteVersion(cell_version) => (
                         OPEN_SQLITE | OPEN_READ_ONLY,
-                        OpenBody { version: VERSION, ..Default::default() },
+                        OpenBody {
+                            version: VERSION,
+                            cell_version: *cell_version,
+                            ..Default::default()
+                        },
                     ),
                     Opening::Create(capacity, kind) => {
                         let flags = OPEN_CREATE
@@ -716,17 +715,13 @@ impl<'a> Request<'a> {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::ExistingSqlite
                     }
-                    OPEN_DISK => {
-                        unused(&[capacity, cell, cell_version, tenant])?;
-                        Opening::ReadOnlyDisk
-                    }
                     flags if flags == OPEN_DISK | OPEN_READ_ONLY && cell_version != 0 => {
                         unused(&[capacity, cell, tenant])?;
                         Opening::DiskVersion(cell_version)
                     }
-                    flags if flags == OPEN_SQLITE | OPEN_READ_ONLY => {
-                        unused(&[capacity, cell, cell_version, tenant])?;
-                        Opening::ReadOnlySqlite
+                    flags if flags == OPEN_SQLITE | OPEN_READ_ONLY && cell_version != 0 => {
+                        unused(&[capacity, cell, tenant])?;
+                        Opening::SqliteVersion(cell_version)
                     }
                     OPEN_CREATE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -2182,8 +2177,7 @@ mod tests {
         vec![
             open(Opening::Existing),
             open(Opening::ExistingSqlite),
-            open(Opening::ReadOnlySqlite),
-            open(Opening::ReadOnlyDisk),
+            open(Opening::SqliteVersion(a.max(1))),
             open(Opening::DiskVersion(a.max(1))),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
@@ -2542,10 +2536,12 @@ mod tests {
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
-        // OPEN_DISK alone reads the current disk. Adding OPEN_READ_ONLY selects a named version.
+        // OPEN_READ_ONLY selects a named immutable version (non-zero cell_version) on disk or
+        // SQLite cells; version 0 is refused.
         refused(OPEN, OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_DISK | OPEN_READ_ONLY, b"store\0abc");
+        refused(OPEN, OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(WRITE, WRITE_UPLOADED, b"data");
         // Retired `WRITE_LOCAL` (wire version 31).
         refused(WRITE, 1 << 5, b"data");

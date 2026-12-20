@@ -2418,9 +2418,13 @@ mod tests {
         let others = others(&dir.path().join("other"), &bucket, other).await;
         write(&parent, 1, &pattern(1, BLOCK)).await;
         parent.commit(Some(b"root")).await.unwrap();
+        let version_dir = dir.path().join("version");
+        parent.uploaded_version_at(&version_dir).await.unwrap();
+        let at_version = reopened(&version_dir, idle()).await.unwrap();
         let path = dir.path().join("child");
-        let forked = parent.fork_to(&path, other).await.map_err(|err| err.errno());
+        let forked = at_version.fork_to(&path, other).await.map_err(|err| err.errno());
         assert_eq!((forked, path.exists()), (Err(Some(crate::Errno::EEXIST)), false));
+        drop(at_version);
 
         // The parent commits and uploads on, its cell naming no fork.
         parent.commit(Some(b"later")).await.unwrap();

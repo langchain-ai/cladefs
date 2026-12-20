@@ -11,9 +11,9 @@
 
 use super::{Healed, Round};
 use crate::{Blocks, Profile, block_of, connect, current_daemon, guest};
-use bucket_cell::layout::{self, CellId, Kind};
+use bucket_cell::layout::CellId;
 use bucket_cell::object_bucket::ZOMBIE_HOLD;
-use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest};
+use cladefs::cladefsd::control::proto::{CellKind, CreateCellRequest, MakeVersionRequest};
 use madsim::rand::Rng as _;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -23,27 +23,9 @@ use std::time::Duration;
 /// + `before_delete` (2 s) + `before_delete_batch` (5 s) + slack (matching `madsim/wal.rs`).
 const CLEANUP_WITHIN: Duration = Duration::from_secs(2 * ZOMBIE_HOLD.as_secs() + 2 + 2 + 5 + 5);
 
-/// Exact virtual-time upper bound for a clean read-only close to finish an in-flight pin refresh
-/// (`BUGGIFY_HOLD` 2 s + `ZOMBIE_HOLD` 8 s) and delete its `ReaderPin` on a fault-free bucket.
-const PIN_RELEASE_WITHIN: Duration = Duration::from_secs(ZOMBIE_HOLD.as_secs() + 2 + 5);
-
 /// Exact virtual-time upper bound for a clean writer close (shutdown checkpoint + state create
 /// under `ZOMBIE_HOLD`) to finish releasing its cell table hold.
 const CLOSE_WITHIN: Duration = Duration::from_secs(2 * ZOMBIE_HOLD.as_secs() + 5);
-
-async fn count_reader_pins(
-    bucket: &bucket_cell::object_bucket::RoutedBucket,
-    cell: CellId,
-) -> usize {
-    bucket_cell::bucket::list(bucket, &layout::references(cell))
-        .await
-        .unwrap()
-        .into_iter()
-        .filter(
-            |m| matches!(layout::kind(&m.key), Kind::ReaderPin { parent, .. } if parent == cell),
-        )
-        .count()
-}
 
 /// A version reader opened during `during()` and kept alive until `healed()` so every block
 /// (including dropped versions) is verified byte-for-byte on the fault-free bucket where `EIO`
@@ -214,8 +196,24 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                 .await;
             let Ok(Some((writer_guest, pinned))) = initial else { return };
 
-            // Reader on another host opens the SQLite cell read-only (creating a `ReaderPin`)
-            // and registers it in `told.cleanup.read_only` for fault-free verification in `healed`.
+            // Cut an immutable uploaded version before opening a read-only SQLite version reader
+            // on another host.
+            let Ok(ver) = connect(writer_host_num)
+                .await
+                .make_version(MakeVersionRequest {
+                    tenant: sqlite_cell.tenant,
+                    cell: sqlite_cell.id,
+                    keep_last: 0,
+                })
+                .await
+            else {
+                return;
+            };
+            let version = ver.into_inner().version;
+
+            // Reader on another host opens the SQLite version read-only (holding a shared
+            // `VersionReader` host-ref) and registers it in `told.cleanup.read_only` for
+            // fault-free verification in `healed`.
             let Some(ro_node) = madsim::runtime::Handle::current().get_node(ro_node_id) else {
                 return;
             };
@@ -227,7 +225,7 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                         return false;
                     };
                     let g = guest().await;
-                    if g.open_sqlite_cell_read_only(sqlite_cell).await.is_err() {
+                    if g.open_sqlite_version(sqlite_cell, version).await.is_err() {
                         return false;
                     }
                     told_for_ro.cleanup.read_only.lock().unwrap().push(PinnedReadOnly {
@@ -244,8 +242,8 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
                 return;
             }
 
-            // Writer frees the pinned blocks and commits new ones so checkpoint rounds + inline
-            // cleanup run while the read-only open holds its `ReaderPin`.
+            // Writer frees the versioned blocks and commits new ones so checkpoint rounds + inline
+            // cleanup run while the read-only version open holds its `VersionReader`.
             let Some(writer_node) = madsim::runtime::Handle::current().get_node(writer_node_id)
             else {
                 return;
@@ -283,9 +281,9 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
 ///    byte-for-byte, treating ANY read error other than `ESTALE` (reader's own monotonic lease
 ///    expiry during a long outage) as a hard failure, then drop the handle to release its
 ///    `ReaderPin`.
-/// 2. Verify every pinned read-only SQLite open from `during()` byte-for-byte, treating ANY read
-///    error other than `ESTALE` (reader's own monotonic lease expiry) as a hard failure, then
-///    close the handle to release its `ReaderPin`.
+/// 2. Verify every pinned read-only SQLite version open from `during()` byte-for-byte, treating
+///    ANY read error other than `ESTALE` (reader's own monotonic lease expiry) as a hard failure,
+///    then close the handle to release its `VersionReader`.
 /// 3. Verify every still-named version of `healed.cell` via a fresh version reader on host 1.
 pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
     let handle = madsim::runtime::Handle::current();
@@ -328,7 +326,7 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         .unwrap()?;
     }
 
-    // 2. Verify all open read-only SQLite handles from `during()` against the fault-free bucket.
+    // 2. Verify all open read-only SQLite version handles from `during()` against the fault-free bucket.
     let pinned_ro = std::mem::take(&mut *healed.told.cleanup.read_only.lock().unwrap());
     for pinned in pinned_ro {
         let PinnedReadOnly { host, daemon, guest, cell, pinned: blocks } = pinned;
@@ -338,9 +336,7 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
             continue;
         }
         let node = handle.get_node(node_id).unwrap();
-        let bucket = healed.bucket.clone();
         node.spawn(async move {
-            let mut expired = false;
             for (seq, expected) in &blocks {
                 let ext = cladefs::ExtentId { cell: cell.id, sequence: *seq };
                 match guest.read(ext, 0, expected.len() as u64).await {
@@ -352,10 +348,7 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                         ));
                     }
                     // Reader pin expired past PIN_LIVE during a long outage: expected halt.
-                    Err(cladefs::Errno::ESTALE) => {
-                        expired = true;
-                        break;
-                    }
+                    Err(cladefs::Errno::ESTALE) => break,
                     Err(errno) => {
                         guest.close();
                         return Err(format!(
@@ -365,22 +358,7 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
                     }
                 }
             }
-            let pins_before = if expired { 0 } else { count_reader_pins(&*bucket, cell).await };
             guest.close();
-            // Verify clean close on a surviving host actually deletes its ReaderPin on the
-            // fault-free bucket before `collector::healed` fences non-owner hosts.
-            if !expired && pins_before > 0 {
-                let deadline = madsim::time::Instant::now() + PIN_RELEASE_WITHIN;
-                while count_reader_pins(&*bucket, cell).await >= pins_before {
-                    if madsim::time::Instant::now() >= deadline {
-                        return Err(format!(
-                            "clean close of read-only SQLite {cell} did not release its ReaderPin \
-                             within {PIN_RELEASE_WITHIN:?}"
-                        ));
-                    }
-                    madsim::time::sleep(Duration::from_millis(50)).await;
-                }
-            }
             Ok::<_, String>(())
         })
         .await
@@ -605,7 +583,12 @@ async fn unforked_writer_cleans_up_inline_and_take_clears_leftovers() {
     let head_epoch = head.epoch;
     let old_epoch_states: Vec<&str> = listed
         .iter()
-        .filter(|m| matches!(layout::kind(&m.key), Kind::State { epoch, .. } if epoch < head_epoch))
+        .filter(|m| {
+            matches!(
+                bucket_cell::layout::kind(&m.key),
+                bucket_cell::layout::Kind::State { epoch, .. } if epoch < head_epoch
+            )
+        })
         .map(|m| m.key.as_str())
         .collect();
     assert!(

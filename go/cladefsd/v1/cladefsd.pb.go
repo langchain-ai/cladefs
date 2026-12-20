@@ -2962,11 +2962,11 @@ func (x *ImportMemoryResponse) GetVersion() uint64 {
 	return 0
 }
 
-// Forks a cell (or a version of a cell). The daemon chooses the managed JBOD disk automatically.
+// Forks an immutable version of a cell. The daemon chooses the managed JBOD disk automatically.
 type ForkCellRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// If not 0, the version to fork of `(tenant, cell)` on this host or any other; if 0, forks the
-	// local cell `(tenant, cell)` directly.
+	// Required non-zero immutable version ID of `(tenant, cell)` to fork on this host or any other.
+	// Passing 0 is refused with INVALID_ARGUMENT (EINVAL).
 	Version uint64 `protobuf:"varint,6,opt,name=version,proto3" json:"version,omitempty"`
 	// The source cell's tenant.
 	Tenant uint64 `protobuf:"varint,7,opt,name=tenant,proto3" json:"tenant,omitempty"`

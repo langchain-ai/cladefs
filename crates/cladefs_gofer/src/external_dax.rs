@@ -1404,10 +1404,24 @@ impl ExternalDaxDisk {
         let conn = DaemonConnection::connect(vm_socket)
             .with_context(|| format!("connecting to cladefsd VM socket {}", vm_socket.display()))?;
         let client = Arc::new(
-            if read_only { conn.open_disk_read_only(cell) } else { conn.open_cell(cell) }
-                .with_context(|| format!("opening cell {cell} on cladefsd"))?,
+            conn.open_cell(cell).with_context(|| format!("opening cell {cell} on cladefsd"))?,
         );
         Self::from_client(client, read_only, host_ps)
+    }
+
+    /// Connects to `cladefsd`'s tenant VM socket at `vm_socket` and opens an immutable uploaded
+    /// `version` of `cell` strictly read-only via `Opening::DiskVersion` (shared `VersionReader`,
+    /// no local placement).
+    pub fn open_version(vm_socket: &Path, cell: CellId, version: u64) -> Result<Self> {
+        ensure!(version != 0, "disk version must be non-zero");
+        let host_ps = slabs::page_size().max(DAX_PAGE_SIZE);
+        let conn = DaemonConnection::connect(vm_socket)
+            .with_context(|| format!("connecting to cladefsd VM socket {}", vm_socket.display()))?;
+        let client = Arc::new(
+            conn.open_disk_version(cell.to_string(), version)
+                .with_context(|| format!("opening version {cell}@{version} on cladefsd"))?,
+        );
+        Self::from_client(client, true, host_ps)
     }
 
     /// What tells this disk's demand faults to stop waiting out storage trouble.

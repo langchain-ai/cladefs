@@ -273,8 +273,8 @@ pub(super) struct Connection {
     /// Its cell, once open: set once, as its `OPEN` is, before its phase says how it has it;
     /// read by its every request, without a lock.
     open_cell: OnceLock<Arc<OpenCell>>,
-    /// Pure in-memory read-only bucket snapshot, once open via `Opening::ReadOnlySqlite`
-    /// (board 16957): holds no local directory, no write hold, and no head taking.
+    /// Pure in-memory read-only immutable version snapshot (`Opening::DiskVersion` /
+    /// `Opening::SqliteVersion`): holds no local directory, no write hold, and no head taking.
     read_only_cell: OnceLock<Arc<cladefs_core::ReadOnlyCell>>,
     disk_version: OnceLock<Arc<Tenant>>,
     /// Where it is in its life: whether it has its cell, and how (TASK-160.8). Its locks are
@@ -1038,7 +1038,8 @@ impl Connection {
     }
 
     /// Serves `request` against a pure in-memory [`cladefs_core::ReadOnlyCell`] snapshot
-    /// (`Opening::ReadOnlySqlite`, board 16957). Every mutating operation returns `EROFS`.
+    /// (`Opening::DiskVersion` / `Opening::SqliteVersion`). Every mutating operation returns
+    /// `EROFS`.
     async fn handle_read_only(
         &self,
         ro: &Arc<cladefs_core::ReadOnlyCell>,
@@ -1103,13 +1104,43 @@ impl Connection {
                 })
             }
             Request::Window { size, copying, .. } => {
-                // Version disks can only map the VM's registered pmem window.
-                if self.disk_version.get().is_some() {
-                    return Err(Errno::ENOTSUP);
-                }
                 if *copying {
-                    return Err(Errno::EROFS);
+                    return Err(if self.disk_version.get().is_some() {
+                        Errno::ENOTSUP
+                    } else {
+                        Errno::EROFS
+                    });
                 }
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                struct ReadOnlyWindowGuard<'a>(&'a Connection);
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                impl Drop for ReadOnlyWindowGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0
+                            .guest_stream
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .window_attaching = false;
+                    }
+                }
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                let _attaching = {
+                    let mut state =
+                        self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !matches!(state.stream, stream::GuestStream::Unstarted) {
+                        return Err(if self.disk_version.get().is_some() {
+                            Errno::ENOTSUP
+                        } else {
+                            Errno::EEXIST
+                        });
+                    }
+                    if state.window_attaching || self.window.with(Mutex::lock).is_some() {
+                        return Err(Errno::EEXIST);
+                    }
+                    state.window_attaching = true;
+                    ReadOnlyWindowGuard(self)
+                };
+                #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
                 if self.window.with(Mutex::lock).is_some() {
                     return Err(Errno::EEXIST);
                 }

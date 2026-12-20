@@ -179,12 +179,10 @@ type CladefsdClient interface {
 	// Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
 	// zeros discarded as holes, committed at once, and optionally a version made of it.
 	ImportMemory(ctx context.Context, in *ImportMemoryRequest, opts ...grpc.CallOption) (*ImportMemoryResponse, error)
-	// Forks a cell to a new cell sharing its data: live, if a VM has it open, at a
-	// moment nothing is open on it (as with its guest's filesystem frozen), FAILED_PRECONDITION
-	// (EBUSY) otherwise. A fork of a cell with a writer is a commit of it, made where that
-	// writer is, one host at a time; a fork of a version (`version`) is its child's record alone,
-	// made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
-	// full, as CreateCell.
+	// Forks an immutable version (`version`, required non-zero) of `(tenant, cell)` to a new cell
+	// sharing its data on any host; live forks of mutable cells (`version == 0`) are refused with
+	// INVALID_ARGUMENT (EINVAL) — call MakeVersion first. RESOURCE_EXHAUSTED (ENOMEM) while the
+	// host's memory is full, as CreateCell.
 	ForkCell(ctx context.Context, in *ForkCellRequest, opts ...grpc.CallOption) (*ForkCellResponse, error)
 	// Best-effort hint: schedules background Stage 2 whole-segment hydration of a version's parent
 	// segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
@@ -260,11 +258,11 @@ type CladefsdClient interface {
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
 	MakePublic(ctx context.Context, in *MakePublicRequest, opts ...grpc.CallOption) (*MakePublicResponse, error)
-	// Makes a version of a cell: a name for its state as of its last commit, with nothing
-	// open on it (FAILED_PRECONDITION, EBUSY, otherwise), as with its guest's filesystem frozen. It
-	// is one commit on this host, durable once this returns, and asks nothing of the daemon's
-	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
-	// version on any host (ForkCell's `version`, a VM snapshot's restores).
+	// Cuts an immutable version of a cell at its writer's current committed state (with nothing
+	// uncommitted open on it; FAILED_PRECONDITION, EBUSY, otherwise) and waits until the cut is
+	// uploaded and epoch-fenced in the bucket (`states::count`) before returning. Any returned
+	// version ID is immediately durable, immutable, and readable or forkable on any host. Fails
+	// fenced (FAILED_PRECONDITION, EROFS) if the writer was taken over before the cut counted.
 	MakeVersion(ctx context.Context, in *MakeVersionRequest, opts ...grpc.CallOption) (*MakeVersionResponse, error)
 	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
 	// those its head names followed by those made here not yet uploaded. When this host has no local
@@ -1234,12 +1232,10 @@ type CladefsdServer interface {
 	// Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
 	// zeros discarded as holes, committed at once, and optionally a version made of it.
 	ImportMemory(context.Context, *ImportMemoryRequest) (*ImportMemoryResponse, error)
-	// Forks a cell to a new cell sharing its data: live, if a VM has it open, at a
-	// moment nothing is open on it (as with its guest's filesystem frozen), FAILED_PRECONDITION
-	// (EBUSY) otherwise. A fork of a cell with a writer is a commit of it, made where that
-	// writer is, one host at a time; a fork of a version (`version`) is its child's record alone,
-	// made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
-	// full, as CreateCell.
+	// Forks an immutable version (`version`, required non-zero) of `(tenant, cell)` to a new cell
+	// sharing its data on any host; live forks of mutable cells (`version == 0`) are refused with
+	// INVALID_ARGUMENT (EINVAL) — call MakeVersion first. RESOURCE_EXHAUSTED (ENOMEM) while the
+	// host's memory is full, as CreateCell.
 	ForkCell(context.Context, *ForkCellRequest) (*ForkCellResponse, error)
 	// Best-effort hint: schedules background Stage 2 whole-segment hydration of a version's parent
 	// segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
@@ -1315,11 +1311,11 @@ type CladefsdServer interface {
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
 	MakePublic(context.Context, *MakePublicRequest) (*MakePublicResponse, error)
-	// Makes a version of a cell: a name for its state as of its last commit, with nothing
-	// open on it (FAILED_PRECONDITION, EBUSY, otherwise), as with its guest's filesystem frozen. It
-	// is one commit on this host, durable once this returns, and asks nothing of the daemon's
-	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
-	// version on any host (ForkCell's `version`, a VM snapshot's restores).
+	// Cuts an immutable version of a cell at its writer's current committed state (with nothing
+	// uncommitted open on it; FAILED_PRECONDITION, EBUSY, otherwise) and waits until the cut is
+	// uploaded and epoch-fenced in the bucket (`states::count`) before returning. Any returned
+	// version ID is immediately durable, immutable, and readable or forkable on any host. Fails
+	// fenced (FAILED_PRECONDITION, EROFS) if the writer was taken over before the cut counted.
 	MakeVersion(context.Context, *MakeVersionRequest) (*MakeVersionResponse, error)
 	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
 	// those its head names followed by those made here not yet uploaded. When this host has no local

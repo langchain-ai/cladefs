@@ -107,31 +107,6 @@ pub(crate) async fn sync(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), Errn
     }
 }
 
-/// Sets a newly forked cell's bucket head `level` to `Fsync::Wal` by opening and cleanly closing
-/// it with `fsync: Fsync::Wal` (board 16717).
-pub(crate) async fn set_fsync_wal(daemon: &Arc<Daemon>, path: PathBuf) -> Result<(), CellError> {
-    let _hold = hold_alone(daemon, &path).await?;
-    let open_cell = attached_detailed(daemon, &path, async |keeping| {
-        let keeping = local_cell::upload::Options {
-            fsync: bucket_cell::layout::Fsync::Wal,
-            // Opening solely to stamp `Head::level = Fsync::Wal` and immediately closing: avoid
-            // an eager attach + close detach round trip (board 17272).
-            wal_detach_idle: Some(local_cell::upload::WAL_DETACH_IDLE),
-            ..keeping
-        };
-        let opening = Opening::keeping_on(
-            daemon.host.clone(),
-            keeping,
-            cladefs_core::ArenaChoice::BypassCache,
-        )
-        .guest(false);
-        OpenCell::open_with(&path, opening).await
-    })
-    .await?;
-    open_cell.close().await;
-    Ok(())
-}
-
 /// Spawns the background durable-volume startup/reattach drainer task tracked under `cleanup_work`
 /// (boards 16717, 16996, 17273, 17308).
 pub(crate) fn spawn_wal_drainer(

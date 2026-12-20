@@ -46,26 +46,6 @@ pub(crate) async fn new_managed_cell(
     Ok((path, cell))
 }
 
-/// cladefs: like [`new_managed_cell`], allocating the child ID from `bucket` (e.g. a live source
-/// cell's own routed bucket, TASK-165.6) and preserving typed [`CellError`] errnos such as
-/// `EACCES`/`ENOTSUP` instead of collapsing them to `EIO` (board 16541, review 897 #5265, #5266).
-pub(super) async fn new_managed_cell_in(
-    bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
-    disk: &Arc<crate::disks::ManagedDisk>,
-    tenant: u64,
-) -> Result<(PathBuf, CellId), CellError> {
-    let cell = cladefs_core::host_cell::new_cell(&**bucket, tenant).await.map_err(|err| {
-        error_of(format_args!("allocating a new cell of tenant {tenant}"), err.into())
-    })?;
-    let disk = Arc::clone(disk);
-    let path = blocking_detailed(move || {
-        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
-        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
-    })
-    .await?;
-    Ok((path, cell))
-}
-
 /// cladefs: the directory of `cell`, a cell kept on one of `pool`'s disks (`ENOENT` if none).
 pub(crate) async fn managed_cell_dir(
     pool: &Arc<crate::disks::DiskPool>,

@@ -290,100 +290,6 @@ impl Drop for BlockingReadGuard {
     }
 }
 
-/// Maximum recent version snapshots retained in memory per [`Writer`] so live forks pass
-/// `CheckpointHint::State` without unbounded retention (board 16540, review 826 #4876/#4877).
-const MAX_VERSION_STATES: usize = 8;
-
-/// Maximum disjoint `Spent` runs cloned eagerly under the writer mutex when caching a version
-/// snapshot; above this bound `retire` skips eager copying and `version_state` still serves
-/// immediate live forks while `state.through == Some(at)` (review 826 #4877).
-const MAX_VERSION_STATE_SPENT_RUNS: usize = 4096;
-
-/// Maximum root payload bytes cloned eagerly under the writer mutex when caching a version
-/// snapshot (review 826 #4877).
-const MAX_VERSION_STATE_ROOT_BYTES: usize = 64 * 1024;
-
-/// Structurally shared snapshot of [`State`] captured at a version's cutting segment: `extents`
-/// and `lengths` use `imbl::OrdMap` (O(1) clone), and `spent` / `root` share `Arc` buffers across
-/// unchanged version cuts so acknowledgments never duplicate them per version (review 826 #4877).
-#[derive(Clone)]
-struct VersionSnapshot {
-    cell: CellId,
-    extents: crate::recovery::Extents,
-    next_sequence: u64,
-    root: Option<Arc<[u8]>>,
-    last_commit: Option<u64>,
-    through: Option<u64>,
-    spent: Arc<extent_frame::spent::Spent>,
-    capacity: Option<u64>,
-    begun: Option<crate::recovery::Begun>,
-    lengths: crate::recovery::Lengths,
-}
-
-impl VersionSnapshot {
-    fn into_state(self) -> Arc<State> {
-        Arc::new(State {
-            cell: self.cell,
-            extents: self.extents,
-            next_sequence: self.next_sequence,
-            root: self.root.map(|bytes| bytes.to_vec()),
-            last_commit: self.last_commit,
-            through: self.through,
-            spent: (*self.spent).clone(),
-            capacity: self.capacity,
-            begun: self.begun,
-            lengths: self.lengths,
-        })
-    }
-}
-
-fn capture_version_snapshot(inner: &mut Inner) -> Option<VersionSnapshot> {
-    if inner.state.spent.len() > MAX_VERSION_STATE_SPENT_RUNS
-        || inner.state.root.as_ref().map_or(0, Vec::len) > MAX_VERSION_STATE_ROOT_BYTES
-    {
-        return None;
-    }
-    let spent =
-        Arc::clone(inner.cached_spent.get_or_insert_with(|| Arc::new(inner.state.spent.clone())));
-    let root =
-        inner.cached_root.get_or_insert_with(|| inner.state.root.as_deref().map(Arc::from)).clone();
-    Some(VersionSnapshot {
-        cell: inner.state.cell,
-        extents: inner.state.extents.clone(),
-        next_sequence: inner.state.next_sequence,
-        root,
-        last_commit: inner.state.last_commit,
-        through: inner.state.through,
-        spent,
-        capacity: inner.state.capacity,
-        begun: inner.state.begun.clone(),
-        lengths: inner.state.lengths.clone(),
-    })
-}
-
-fn insert_version_snapshot(inner: &mut Inner, id: u64, snapshot: VersionSnapshot) {
-    if inner.version_states.insert(id, snapshot).is_some() {
-        inner.version_state_order.retain(|&existing| existing != id);
-    }
-    inner.version_state_order.push_back(id);
-    while inner.version_states.len() > MAX_VERSION_STATES {
-        let Some(oldest) = inner.version_state_order.pop_front() else {
-            break;
-        };
-        inner.version_states.remove(&oldest);
-    }
-}
-
-fn prune_version_states(inner: &mut Inner, head: &layout::Head) {
-    inner.version_states.retain(|id, snap| {
-        !inner.dropped.contains(id)
-            && (snap.through.is_some_and(|at| at >= head.end)
-                || head.version(*id).is_some()
-                || inner.cuts.iter().any(|(_, cut)| cut.id == *id))
-    });
-    inner.version_state_order.retain(|id| inner.version_states.contains_key(id));
-}
-
 struct Inner {
     /// As of the last segment acknowledged.
     state: State,
@@ -424,16 +330,6 @@ struct Inner {
     /// calls do not mistake its in-flight `uncounted_pub` for a cancelled publication and stall on
     /// `self.held` (board 16672).
     in_flight_state: bool,
-    /// cladefs: bounded, structurally shared snapshots captured when each version's cutting
-    /// segment is acknowledged and pruned on explicit drops, rolling `keep_last` retention, and
-    /// FIFO cap so live forks (`Uploader::fork_version`) pass `CheckpointHint::State` without
-    /// re-reading checkpoints or segments or leaking memory (board 16540, review 826 #4876/#4877).
-    version_states: BTreeMap<u64, VersionSnapshot>,
-    version_state_order: std::collections::VecDeque<u64>,
-    /// Shared copy of `state.spent` reused across version cuts while no own extent is freed.
-    cached_spent: Option<Arc<extent_frame::spent::Spent>>,
-    /// Shared copy of `state.root` reused across version cuts while `root` is unchanged.
-    cached_root: Option<Option<Arc<[u8]>>>,
     /// Mirror of `held.head.wal` for lock-free/sync reads (`Writer::wal`).
     wal: Option<[u8; 16]>,
     /// True after a `Writer::set_wal` future was dropped while its `head::swap` was in flight
@@ -686,10 +582,6 @@ impl<B: Bucket> Writer<B> {
                 cut_at: BTreeMap::new(),
                 uncounted_pub: None,
                 in_flight_state: false,
-                version_states: BTreeMap::new(),
-                version_state_order: std::collections::VecDeque::new(),
-                cached_spent: None,
-                cached_root: None,
                 wal: initial_wal,
                 wal_uncertain: false,
                 prior_level,
@@ -788,33 +680,6 @@ impl<B: Bucket> Writer<B> {
     /// The cell's state as of the last segment acknowledged.
     pub fn state(&self) -> State {
         self.inner().state.clone()
-    }
-
-    /// Returns the authenticated [`State`] bound to `(self.cell, at)` for `version`, if this
-    /// writer holds it in memory within the bounded snapshot caps (either captured when
-    /// `version`'s cutting segment was acknowledged, or because `self.state()` is still at `at`)
-    /// (board 16540).
-    ///
-    /// Only bounded, structurally shared [`VersionSnapshot`] clones occur under the writer mutex;
-    /// materializing owned `Spent` / `root` buffers happens after releasing the lock, and states
-    /// exceeding the inline caps return `None` so callers fall back to bucket recovery outside the
-    /// lock (review 826 #4877, review 834 #4915).
-    pub fn version_state(&self, version: u64, at: u64) -> Option<Arc<State>> {
-        let snapshot = {
-            let mut inner = self.inner();
-            if let Some(snap) = inner
-                .version_states
-                .get(&version)
-                .filter(|snap| snap.cell == self.cell && snap.through == Some(at))
-            {
-                Some(snap.clone())
-            } else if inner.state.cell == self.cell && inner.state.through == Some(at) {
-                capture_version_snapshot(&mut inner)
-            } else {
-                None
-            }
-        }?;
-        Some(snapshot.into_state())
     }
 
     /// The tag of the cell's last commit, as of the last segment acknowledged.
@@ -1310,23 +1175,8 @@ impl<B: Bucket> Writer<B> {
                 break;
             }
             let Pending { footer, data_len, .. } = entry.remove();
-            if footer.contents.frees.iter().any(|extent| extent.cell == self.cell.id) {
-                inner.cached_spent = None;
-            }
-            if footer.contents.root.is_some() {
-                inner.cached_root = None;
-            }
             inner.state.apply(&footer, data_len, self.paths);
             inner.since_state = inner.since_state.saturating_add(1);
-            if !footer.contents.versions.is_empty()
-                && let Some(snapshot) = capture_version_snapshot(inner)
-            {
-                for cut in &footer.contents.versions {
-                    if !inner.dropped.contains(&cut.id) {
-                        insert_version_snapshot(inner, cut.id, snapshot.clone());
-                    }
-                }
-            }
         }
         Ok(())
     }
@@ -1774,7 +1624,6 @@ impl<B: Bucket> Writer<B> {
             inner.dropped.remove(&id);
             inner.inherited_dropped.remove(&id);
         }
-        prune_version_states(inner, &held.head);
         Ok(())
     }
 
@@ -1888,8 +1737,6 @@ impl<B: Bucket> Writer<B> {
                 entry.remove();
             }
             inner.state = state;
-            inner.cached_spent = None;
-            inner.cached_root = None;
             inner.checkpoint = inner.checkpoint.max(Some(through));
             inner.track_data(checkpoint_key);
         }
@@ -1963,14 +1810,7 @@ impl<B: Bucket> Writer<B> {
     /// all the same: a swap that took effect, its answer lost, and the head taken over before its
     /// retry found it its own, fails as one that didn't (TASK-499); the head says which.
     pub async fn drop_versions(&self, ids: &BTreeSet<u64>) -> Result<(), Error> {
-        {
-            let mut inner = self.inner();
-            inner.dropped.extend(ids);
-            for id in ids {
-                inner.version_states.remove(id);
-            }
-            inner.version_state_order.retain(|id| !ids.contains(id));
-        }
+        self.inner().dropped.extend(ids);
         self.change_versions(|head| head.without(ids)).await
     }
 
