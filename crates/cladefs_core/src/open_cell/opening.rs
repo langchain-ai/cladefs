@@ -150,14 +150,11 @@ impl Opening {
         let span = trace::Span::start("store.inspect");
         span.set_with(trace::STORE, || path.display().to_string());
         let inspected = async {
-            let (ephemeral, busy) = host_fs::blocking_async(|| -> Result<_, Error> {
-                let ephemeral = host_cell::is_ephemeral(path)?;
-                let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
-                    || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
-                        .map_err(Error::new)?;
-                Ok((ephemeral, busy))
-            })
-            .await?;
+            let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
+            let busy = host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
+                || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
+                    .await
+                    .map_err(Error::new)?;
             if busy {
                 return Err(Errno::EBUSY.into());
             }
@@ -173,10 +170,7 @@ impl Opening {
             if crate::bucket::is_forgotten_on(&self.host, meta.cell) {
                 return Err(Errno::EACCES.into());
             }
-            let public = host_fs::blocking_async(|| -> Result<_, Error> {
-                Ok(cell_dir::public_cells(path)?.contains(&meta.cell.id))
-            })
-            .await?;
+            let public = cell_dir::public_cells_async(path).await?.contains(&meta.cell.id);
             let cell = InspectedCell {
                 cell: meta.cell,
                 kind: meta.kind,
@@ -266,14 +260,11 @@ impl Opening {
             // given up to a live migration or mid-promotion opens here no more (TASK-698.4, board
             // 11369, board 14975). A `stat` of its marker that fails refuses the opening: a cell
             // given up opened again here, beside its target's, is two owners (board 14722).
-            let (ephemeral, busy) = host_fs::blocking_async(|| -> Result<_, Error> {
-                let ephemeral = host_cell::is_ephemeral(path)?;
-                let busy = host_fs::exists(path.join("migrating")).map_err(Error::new)?
-                    || host_fs::exists(path.join(local_cell::PROMOTING_MARKER))
-                        .map_err(Error::new)?;
-                Ok((ephemeral, busy))
-            })
-            .await?;
+            let ephemeral = host_fs::blocking_async(|| host_cell::is_ephemeral(path)).await?;
+            let busy = host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
+                || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
+                    .await
+                    .map_err(Error::new)?;
             if busy {
                 return Err(Errno::EBUSY.into());
             }
@@ -394,20 +385,23 @@ impl Opening {
         let path = path.as_ref();
         // cladefs: an open cell made here is opened once, as made, not made, closed and opened
         // again (TASK-449).
-        let existing = host_fs::blocking_async(|| -> Result<Option<CellId>, Error> {
-            if !host_fs::exists(path).map_err(Error::new)? {
-                return Ok(None);
-            }
+        let existing = if !host_fs::aio::exists(path).await.map_err(Error::new)? {
+            None
+        } else if host_fs::aio::exists(path.join("migrating")).await.map_err(Error::new)?
+            || host_fs::aio::exists(path.join(local_cell::PROMOTING_MARKER))
+                .await
+                .map_err(Error::new)?
+        {
             // cladefs: given up to a live migration or mid-promotion, it opens or takes here no
             // more (board 11530, board 14975).
-            if host_fs::exists(path.join("migrating")).map_err(Error::new)?
-                || host_fs::exists(path.join(local_cell::PROMOTING_MARKER)).map_err(Error::new)?
-            {
-                return Err(Errno::EBUSY.into());
-            }
-            Ok(Some(local_cell::host_cell(path).map_err(Error::new)?))
-        })
-        .await?;
+            return Err(Errno::EBUSY.into());
+        } else {
+            Some(
+                host_fs::blocking_async(|| local_cell::host_cell(path))
+                    .await
+                    .map_err(Error::new)?,
+            )
+        };
         let opened = if existing.is_none() {
             let kept = self.keeping.clone();
             let of = CellOf::Taken(cell);
@@ -570,12 +564,12 @@ impl OpenCell {
             .map(|f| f.origin)
             .or_else(|| uploader.as_ref().and_then(|u| u.at_version_origin()));
         // cladefs: what may fail of it first, its open cell closed if it does (TASK-685.3).
-        let made = host_fs::blocking_async(|| -> Result<_, Error> {
+        let made: Result<_, Error> = async {
             // An opening failing once its uploader started, a fork's making perhaps begun (hotbed
             // review 701 #4352).
             fail::fail_point!("open_cell::assembling", |_| Err(Errno::EMFILE.into()));
             opening.host.cache().relieve_pressure();
-            let public = cell_dir::public_cells(path)?;
+            let public = cell_dir::public_cells_async(path).await?;
             let cell = local.description().cell;
             if matches!(opening.arena, ArenaChoice::PublicOnly)
                 && cell.tenant != host_cell::DEFAULT_TENANT
@@ -583,17 +577,20 @@ impl OpenCell {
             {
                 return Err(Errno::EACCES.into());
             }
-            let forked_from = Arc::new(cell_dir::ancestry(path)?);
+            let forked_from = Arc::new(cell_dir::ancestry_async(path).await?);
             let cache = opening.keeping.cache.clone();
-            let fetcher = crate::bucket::HostFetcher::new_for_origin_on(
-                &opening.host,
-                bucket.clone(),
-                cache,
-                origin,
-                Some(local.description().cell.id),
-            )?;
+            let fetcher = host_fs::blocking_async(|| {
+                crate::bucket::HostFetcher::new_for_origin_on(
+                    &opening.host,
+                    bucket.clone(),
+                    cache,
+                    origin,
+                    Some(local.description().cell.id),
+                )
+            })
+            .await?;
             Ok((public, forked_from, fetcher))
-        })
+        }
         .await;
         let (public, forked_from, fetcher) = match made {
             Ok(made) => made,

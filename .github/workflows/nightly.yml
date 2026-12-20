@@ -106,6 +106,7 @@ jobs:
         with:
           submodules: true
       - uses: ./.github/actions/guest-host
+      - uses: ./.github/actions/bazel
       - uses: ./.github/actions/guest-kernel
         id: kernel
       # In a tarball, which keeps their modes, as an artifact's files alone don't.

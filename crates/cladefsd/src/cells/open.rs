@@ -37,12 +37,8 @@ pub(crate) async fn new_managed_cell(
     tenant: u64,
 ) -> Result<(PathBuf, CellId), Errno> {
     let cell = new_cell(daemon, tenant).await?;
-    let disk = Arc::clone(disk);
-    let path = blocking(move || {
-        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
-        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
-    })
-    .await?;
+    drop(crate::disks::DiskPool::ensure_tenant_dir(disk, cell.tenant).await?);
+    let path = crate::disks::DiskPool::cell_path(disk, cell);
     Ok((path, cell))
 }
 
@@ -59,8 +55,7 @@ pub(crate) async fn find_managed_cell(
     pool: &Arc<crate::disks::DiskPool>,
     cell: CellId,
 ) -> Result<Option<PathBuf>, Errno> {
-    let pool = Arc::clone(pool);
-    blocking(move || pool.find_cell(cell)).await
+    pool.find_cell(cell).await
 }
 
 #[cfg(madsim)]

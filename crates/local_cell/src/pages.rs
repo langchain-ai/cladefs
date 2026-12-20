@@ -302,7 +302,7 @@ impl PageCache {
                 loop {
                     tokio::time::sleep(interval).await;
                     let Some(cache) = ticking.upgrade() else { return };
-                    host_fs::may_block(|| cache.flush_pass(Instant::now()));
+                    host_fs::blocking_async(|| cache.flush_pass(Instant::now())).await;
                 }
             }));
             cache

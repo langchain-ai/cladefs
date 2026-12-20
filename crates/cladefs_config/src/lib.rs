@@ -26,6 +26,7 @@ pub const CONFIG_ENV: &str = "CLADEFS_CONFIG";
 /// Parses a `KEY=VALUE` environment file (such as `secrets/cladefsd.env`), skipping blank lines
 /// and `#` comments and trimming optional surrounding single/double quotes from values.
 pub fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>, String> {
+    // sync host_fs: synchronous CLI/startup env-file loader called outside the async runtime.
     let bytes =
         host_fs::read(path).map_err(|err| format!("reading env file {}: {err}", path.display()))?;
     let text = String::from_utf8(bytes)
@@ -1086,6 +1087,7 @@ impl Config {
 
     /// Reads, parses, and validates a [`Config`] from `path`.
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {
+        // sync host_fs: synchronous CLI/startup TOML config loader called outside the async runtime.
         let bytes = host_fs::read(path)
             .map_err(|err| format!("reading config {}: {err}", path.display()))?;
         let content = String::from_utf8(bytes)

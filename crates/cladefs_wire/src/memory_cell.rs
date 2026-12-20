@@ -393,6 +393,7 @@ impl MemoryCell {
         // Validate every diff file up front before writing anything to the cell.
         let mut opened = Vec::with_capacity(diff_files.len());
         for path in diff_files {
+            // sync host_fs: synchronous `MemoryCell::apply_diff_files` overlay before window creation.
             let file = host_fs::File::open(path).map_err(|err| {
                 Error::new(err).context(format!("opening diff {}", path.display()))
             })?;
@@ -411,6 +412,7 @@ impl MemoryCell {
         // later diff files win and each modified page is written at most once (writes begin only
         // after every diff file's ranges are read).
         let spans = overlay_diff_file_ranges(
+            // sync host_fs: synchronous `MemoryCell::apply_diff_files` SEEK_DATA range scan.
             opened.iter().map(|file| host_fs::data_ranges(file, self.size).map_err(Error::new)),
             self.size,
             page,

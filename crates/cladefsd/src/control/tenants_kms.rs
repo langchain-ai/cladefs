@@ -30,8 +30,11 @@ impl Control {
         let GrantRequest { tenant, uid, gid } = request.into_inner();
         let pool = Arc::clone(self.disk_pool()?);
         let grants = self.grants.clone();
+        let all_dirs = match pool.ensure_tenant_dirs(tenant).await {
+            Ok(dirs) => dirs,
+            Err(errno) => return reply(Err(errno)),
+        };
         let granted = cells::blocking(move || {
-            let all_dirs = pool.ensure_tenant_dirs(tenant)?;
             let socket = grants.grant_many(tenant, &all_dirs, (uid, gid))?;
             let socket = socket.into_os_string().into_string().map_err(|_| Errno::EINVAL)?;
             Ok(GrantResponse { socket })

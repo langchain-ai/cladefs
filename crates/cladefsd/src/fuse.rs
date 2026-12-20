@@ -797,7 +797,7 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 /// The directory of `cell` on the daemon's disks: `ENOENT` if none keeps it.
 fn cell_dir(daemon: &Daemon, cell: CellId) -> Result<PathBuf, Errno> {
-    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_cell(cell)?.ok_or(Errno::ENOENT)
+    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_cell_sync(cell)?.ok_or(Errno::ENOENT)
 }
 
 /// `Ok` if `cell` is a disk cell on the daemon's disks, else `ENOENT`.

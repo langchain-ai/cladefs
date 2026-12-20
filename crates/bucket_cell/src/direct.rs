@@ -17,6 +17,8 @@
 //! the part cache, rather than run in the host's page cache, a second memory no budget counts
 //! (TASK-433.6). Its setup is to be fixed: a file system that bypasses it.
 
+// sync host_fs: low-level synchronous O_DIRECT/F_NOCACHE block-aligned pread/pwrite primitive over
+// open `host_fs::File` descriptors.
 use host_fs::File;
 use host_fs::FileExt as _;
 use std::alloc::{Layout, alloc_zeroed, dealloc};

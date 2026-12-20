@@ -43,7 +43,7 @@ opentelemetry = { version = "0.33.1", default-features = false, features = ["tra
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "reqwest-rustls", "trace"] }
 opentelemetry_sdk = { version = "0.33.1", default-features = false, features = ["trace"] }
 pin-project-lite.workspace = true
-pprof = { version = "0.15.0", default-features = false, features = ["prost-codec", "flamegraph", "frame-pointer"] }
+pprof = { version = "0.15.0", default-features = false, features = ["frame-pointer"] }
 prost = "0.14.4"
 rand.workspace = true
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }

@@ -102,6 +102,8 @@ impl Tenant {
         let (dirs, disk) = local_cell::upload::blocking(|| -> std::io::Result<_> {
             let mut canon = Vec::with_capacity(dirs.len());
             for dir in dirs {
+                // sync host_fs: synchronous `Tenant::new_many_on` directory canonicalization called
+                // under `cells::blocking` / `upload::blocking`.
                 canon.push(host_fs::canonicalize(dir)?);
             }
             canon.sort();

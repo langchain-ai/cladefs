@@ -152,7 +152,7 @@ impl VersionReader {
         let fetcher =
             crate::bucket::HostFetcher::new_on(&host, bucket, cache).map_err(failure_err)?;
         let public = match crate::host_cell::version_made_of_on(&host, cell, version) {
-            Some(path) => host_fs::blocking_async(|| crate::cell_dir::public_cells(&path)).await?,
+            Some(path) => crate::cell_dir::public_cells_async(&path).await?,
             None => Default::default(),
         };
         let state = source.state().clone();

@@ -333,11 +333,8 @@ impl Connection {
                         (final_path, how, Some(cell), Some(cell), false)
                     }
                     codec::Opening::CreateEphemeral(capacity, kind) => {
-                        let disk_for_stage = Arc::clone(&disk);
-                        let staging = cells::blocking(move || {
-                            crate::disks::DiskPool::staging_path(&disk_for_stage, req_cell.tenant)
-                        })
-                        .await?;
+                        let staging =
+                            crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
                         let made = cells::create(
                             daemon,
                             staging.clone(),
@@ -353,15 +350,10 @@ impl Connection {
                                 return Err(err.errno);
                             }
                         };
-                        let pool_commit = Arc::clone(pool);
-                        let disk_commit = Arc::clone(&disk);
-                        let staging_commit = staging.clone();
-                        let final_path = match cells::blocking(move || {
-                            pool_commit
-                                .commit_staged(&disk_commit, made, &staging_commit)
-                                .map_err(|err| err.errno())
-                        })
-                        .await
+                        let final_path = match pool
+                            .commit_staged(&disk, made, &staging)
+                            .await
+                            .map_err(|err| err.errno())
                         {
                             Ok(final_path) => final_path,
                             Err(err) => {
@@ -381,15 +373,8 @@ impl Connection {
                             named => named,
                         };
                         let child = cells::new_cell(daemon, child_tenant).await?;
-                        let disk_prep = Arc::clone(&disk);
-                        let final_path = cells::blocking(move || {
-                            drop(crate::disks::DiskPool::ensure_tenant_dir(
-                                &disk_prep,
-                                child.tenant,
-                            )?);
-                            Ok(crate::disks::DiskPool::cell_path(&disk_prep, child))
-                        })
-                        .await?;
+                        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, child.tenant).await?);
+                        let final_path = crate::disks::DiskPool::cell_path(&disk, child);
                         (final_path, how, Some(child), Some(child), false)
                     }
                 }

@@ -130,7 +130,7 @@ pub(super) struct ManagedWal {
     /// `volume.lock`).
     pub(super) wal: Arc<local_cell::wal_volume::WalVolume>,
     /// Open directory descriptor for periodic `fstatvfs` space sampling.
-    pub(super) dir: Option<host_fs::File>,
+    pub(super) dir: Option<host_fs::aio::File>,
     /// Most recent cached `fstatvfs` sample of this volume directory (read by `/metrics` without
     /// syscalls).
     pub(super) device_space: Mutex<Option<bucket_cell::host_disk::Sample>>,
@@ -698,9 +698,8 @@ impl Daemon {
     }
 
     /// Installs all opened durable volumes and their directory descriptors for periodic `fstatvfs`
-    /// sampling (boards 16717, 16996, 17308). Must be called on a blocking thread / inside
-    /// `host_fs::blocking_async`.
-    pub(super) fn set_wals(
+    /// sampling (boards 16717, 16996, 17308).
+    pub(super) async fn set_wals(
         &self,
         entries: Vec<(
             Option<String>,
@@ -711,7 +710,7 @@ impl Daemon {
     ) {
         let mut managed = Vec::with_capacity(entries.len());
         for (disk_id, cells_dir, wal_dir, wal) in entries {
-            let dir = match host_fs::File::open(&wal_dir) {
+            let dir = match host_fs::aio::File::open(&wal_dir).await {
                 Ok(file) => Some(file),
                 Err(err) => {
                     log::warn!(
@@ -731,7 +730,7 @@ impl Daemon {
         }
         // Once initialized, keep the first registration.
         let _ = self.wals.set(managed.into());
-        self.sample_wal_devices();
+        host_fs::blocking_async(|| self.sample_wal_devices()).await;
         self.refresh_host_disk_wal_bytes();
     }
 
@@ -888,7 +887,7 @@ impl Daemon {
     /// Returns the daemon-owned host directory for `cell` in this daemon's [`super::disks::DiskPool`],
     /// if configured and known (for white-box tests inspecting encryption at rest or footprint).
     pub fn cell_path(&self, cell: cladefs_core::CellId) -> Option<PathBuf> {
-        let found = self.disk_pool.get()?.find_cell(cell);
+        let found = self.disk_pool.get()?.find_cell_sync(cell);
         found.unwrap_or_else(|errno| panic!("finding cell {cell}'s directory: {errno}"))
     }
 
@@ -902,8 +901,13 @@ impl Daemon {
 
     /// Initializes the daemon's managed [`super::disks::DiskPool`] from `roots` (for tests or
     /// embedded daemons that serve the control API without calling [`Self::boot_with_config`]).
+    #[cfg(not(madsim))]
     pub fn configure_disks(&self, roots: &[PathBuf]) -> Result<(), String> {
-        let pool = Arc::new(crate::disks::DiskPool::from_roots(self.host.bucket_host(), roots)?);
+        // Synchronous test helper outside the simulation (#[cfg(not(madsim))]).
+        let pool = Arc::new(futures::executor::block_on(crate::disks::DiskPool::from_roots(
+            self.host.bucket_host(),
+            roots,
+        ))?);
         let cell_roots: Arc<[PathBuf]> = pool.cell_roots().into();
         // OnceLock: repeated test calls keep the first configured roots.
         let _ = self.roots.set(Ok(Some(cell_roots)));
@@ -1094,15 +1098,12 @@ impl Daemon {
         let pool = Arc::clone(self.disk_pool().ok_or(cladefs_core::Errno::ENOTSUP)?);
         let lookup: Vec<_> =
             cells.into_iter().filter(|g| !versions.contains_key(&g.cell)).collect();
-        let resolved: Vec<(cladefs_core::CellId, PathBuf, bool)> = cells::blocking(move || {
-            let mut out = Vec::with_capacity(lookup.len());
-            for grant in lookup {
-                let dir = pool.find_cell(grant.cell)?.ok_or(cladefs_core::Errno::ENOENT)?;
-                out.push((grant.cell, dir, grant.read_only));
-            }
-            Ok(out)
-        })
-        .await?;
+        let mut resolved: Vec<(cladefs_core::CellId, PathBuf, bool)> =
+            Vec::with_capacity(lookup.len());
+        for grant in lookup {
+            let dir = pool.find_cell(grant.cell).await?.ok_or(cladefs_core::Errno::ENOENT)?;
+            resolved.push((grant.cell, dir, grant.read_only));
+        }
         let owner = match tenant {
             cladefs_core::host_cell::DEFAULT_TENANT => server::default_tenant_on(self)?,
             t => crate::memory::tenant_on(self, t).ok_or(cladefs_core::Errno::EPERM)?,
@@ -1201,8 +1202,7 @@ impl Daemon {
         tenants: PathBuf,
     ) -> anyhow::Result<tonic::service::Routes> {
         use anyhow::Context;
-        let made = tenants.clone();
-        host_fs::blocking_async(move || host_fs::create_dir_all_durably(&made))
+        host_fs::aio::create_dir_all_durably(&tenants)
             .await
             .with_context(|| format!("making {}", tenants.display()))?;
         Ok(control::routes(Arc::clone(self), tenants).await)

@@ -279,11 +279,9 @@ pub(crate) async fn pre_copy(
                 let tmp = match scratch(d, m.cell, p.live) {
                     Some(tmp) => tmp,
                     None => {
-                        let tmp = host_fs::blocking_async(|| {
-                            DiskPool::staging_path(&install.disk, m.cell.tenant)
-                        })
-                        .await
-                        .map_err(errno)?;
+                        let tmp = DiskPool::staging_path(&install.disk, m.cell.tenant)
+                            .await
+                            .map_err(errno)?;
                         aio::create_dir(&tmp).await.map_err(failed)?;
                         state.scratch.lock().unwrap().insert(
                             m.cell,

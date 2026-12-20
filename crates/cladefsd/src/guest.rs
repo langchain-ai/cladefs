@@ -37,10 +37,10 @@ impl Guest {
 
     /// The simulated counterpart of a granted VM socket. Use the real
     /// tenant, including its disk allotment and its own arena.
-    pub fn connect_tenant(daemon: &Arc<Daemon>, id: u64) -> Result<Self, Errno> {
+    pub async fn connect_tenant(daemon: &Arc<Daemon>, id: u64) -> Result<Self, Errno> {
         crate::grants::check_tenant(id)?;
         let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?;
-        let mut dirs = pool.ensure_tenant_dirs(id)?;
+        let mut dirs = pool.ensure_tenant_dirs(id).await?;
         dirs.sort();
         let tenant = match crate::memory::alive_on(daemon, id, &dirs) {
             Some(tenant) => tenant,

@@ -18,15 +18,15 @@ from script import SCRIPTS
 
 LINES = [f"line {i}" for i in range(1, 21)]
 
-# A cargo whose loom model fails, as nextest exits for a failed test, if the file has a weakened
-# line in it, and passes otherwise; saying what it ran.
-FAKE_CARGO = textwrap.dedent("""\
+# A fake bazel whose loom test fails (exit 3, Bazel's TESTS_FAILED status) if the file has a
+# weakened line in it, and passes otherwise; saying what it ran.
+FAKE_BAZEL = textwrap.dedent("""\
     #!/bin/bash
-    echo "cargo $*" >> "$FAKE_CARGO_RAN"
+    echo "bazel $*" >> "$FAKE_BAZEL_RAN"
     if grep -q weak crates/c/src/f.txt; then
         echo "thread 'loom::m' panicked at crates/c/src/f.txt:11:1:"
         echo "    the weak line let the model fail"
-        exit 100
+        exit 3
     fi
     exit 0
 """)
@@ -58,13 +58,13 @@ class LoomMutants(unittest.TestCase):
         (self.tree / "crates/c/src/f.txt").write_text("".join(f"{line}\n" for line in LINES))
         bin_dir = self.tree / "bin"
         bin_dir.mkdir()
-        (bin_dir / "cargo").write_text(FAKE_CARGO)
-        (bin_dir / "cargo").chmod(0o755)
+        (bin_dir / "bazel").write_text(FAKE_BAZEL)
+        (bin_dir / "bazel").chmod(0o755)
         self.ran = self.tree / "ran"
         self.env = dict(
             os.environ,
             PATH=f"{bin_dir}:{os.environ['PATH']}",
-            FAKE_CARGO_RAN=str(self.ran),
+            FAKE_BAZEL_RAN=str(self.ran),
             CLADEFS_MUTANTS_LOGS=str(self.tree / "logs"),
         )
 
@@ -107,7 +107,7 @@ class LoomMutants(unittest.TestCase):
         )
         self.assertEqual(
             self.ran.read_text().splitlines(),
-            ["cargo nextest run -p c --features loom --lib --no-fail-fast -E test(=loom::m)"] * 4,
+            ["bazel test //crates/c:c_loom_test --test_arg=--exact --test_arg=loom::m --test_output=all --nocache_test_results"] * 4,
         )
 
     def test_a_run_whose_mutants_all_have_their_fates_passes(self):

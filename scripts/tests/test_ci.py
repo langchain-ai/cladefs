@@ -1013,8 +1013,11 @@ RUNS_BAZEL = re.compile(r"^[^#\n]*\bbazel\s+(?:build|test|run|query|cquery|aquer
 
 def named_files(text):
     """The texts of the scripts and local actions `text` names (not those they name in turn)."""
+    non_comments = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
     for name in dict.fromkeys(re.findall(r"(scripts/[\w./-]+\.(?:sh|py)|\.github/actions/[\w-]+)",
-                                         text)):
+                                         non_comments)):
         path = ROOT / name
         path = path / "action.yml" if path.is_dir() else path
         if path.is_file():

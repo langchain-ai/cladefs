@@ -167,8 +167,7 @@ impl Shard {
             _ => {}
         }
         bypassed(&self.files.dir).await?;
-        let disk =
-            host_fs::blocking_async(|| HostDisk::of_disks(&self.disks, &self.files.dir)).await?;
+        let disk = HostDisk::of_disks_async(&self.disks, &self.files.dir).await?;
         let sample_size = disk.sample().map_or(1, |s| s.size.max(1));
         let mut found = Vec::new();
         self.files.walk(Path::new(""), &mut found).await?;

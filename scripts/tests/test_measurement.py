@@ -137,10 +137,8 @@ class Guard(unittest.TestCase):
         self.assertEqual(self.bash(f"{sweep} {work} {results}"),
                          (2, "", refusal("Building cladefs-gc")))
         # What --prepare made is swept; with nothing made, refused before a sweep.
-        uname = os.uname()
-        release_sub = f"{uname.machine}-unknown-linux-musl/release" if uname.sysname == "Linux" else "release"
         self.assertEqual(self.bash(f"{sweep} --prepared {work} {results} a={SCRIPTS.parent}"),
-                         (2, "", f"{work}/target-a/{release_sub} holds no cladefs-gc and "
+                         (2, "", f"{work}/bins-a holds no cladefs-gc and "
                                  "cladefs-gc-fill: --prepare builds them\n"))
 
 

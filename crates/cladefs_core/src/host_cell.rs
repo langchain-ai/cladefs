@@ -828,6 +828,7 @@ fn bucket_named(host: Option<String>, path: &Path) -> anyhow::Result<String> {
         return Ok(url);
     }
     let path = upload::blocking(|| -> std::io::Result<PathBuf> {
+        // sync host_fs: synchronous `bucket_for` path canonicalization for non-host-bucket cells.
         match host_fs::canonicalize(path) {
             Ok(path) => Ok(path),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -835,6 +836,7 @@ fn bucket_named(host: Option<String>, path: &Path) -> anyhow::Result<String> {
                     (Some(parent), Some(name)) => {
                         let parent =
                             if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+                        // sync host_fs: synchronous `bucket_for` parent canonicalization.
                         Ok(host_fs::canonicalize(parent)?.join(name))
                     }
                     _ => Err(err),
@@ -1135,30 +1137,19 @@ pub async fn create_unmade_with_kind_staged_on(
                 // follows symlinks) so dangling symlinks still fail `AlreadyExists` immediately
                 // before consulting the bucket (board 14867, hotbed review 261).
                 let check_target = publish_to.unwrap_or(path);
-                match host_fs::blocking_async(|| {
-                    for p in [path, check_target] {
-                        match host_fs::symlink_metadata(p) {
-                            Ok(_) => {
-                                return Err(Failure::local(
-                                    std::io::Error::from(std::io::ErrorKind::AlreadyExists),
-                                    format!("creating {}", p.display()),
-                                ));
-                            }
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(err) => {
-                                return Err(Failure::local(
-                                    err,
-                                    format!("a stat of {}", p.display()),
-                                ));
-                            }
+                for p in [path, check_target] {
+                    match host_fs::aio::symlink_metadata(p).await {
+                        Ok(_) => {
+                            return Err(Failure::local(
+                                std::io::Error::from(std::io::ErrorKind::AlreadyExists),
+                                format!("creating {}", p.display()),
+                            ));
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => {
+                            return Err(Failure::local(err, format!("a stat of {}", p.display())));
                         }
                     }
-                    Ok(())
-                })
-                .await
-                {
-                    Ok(()) => {}
-                    Err(err) => return Err(err),
                 }
             }
         }
@@ -1247,7 +1238,7 @@ pub async fn create_unmade_with_kind_staged_on(
         let intended_holder = owned_bucket_child.then(next_holder);
         created_owned_head =
             intended_holder.map(|holder| bucket_cell::lifecycle::UnmadeHead::OwnedBy { holder });
-        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
+        host_fs::blocking_async(|| -> Result<(), Failure> {
             let description = Description { block_size: BLOCK_SIZE, capacity, cell };
             if let Some(head) = created_owned_head {
                 local_cell::create_host_owned_head_with_on(
@@ -1262,19 +1253,23 @@ pub async fn create_unmade_with_kind_staged_on(
             } else {
                 local_cell::create_host_on(host.local(), path, description, &url, kind)?;
             }
-            if let Some(final_path) = publish_to {
-                host_fs::rename(path, final_path).map_err(|err| {
-                    Failure::local(
-                        err,
-                        format!("publishing {} to {}", path.display(), final_path.display()),
-                    )
-                })?;
-                active_path = final_path;
-            }
-            let parent = active_path.parent().filter(|parent| !parent.as_os_str().is_empty());
-            let synced = host_fs::File::open(parent.unwrap_or(Path::new(".")))
-                .and_then(|parent| parent.sync_all());
-            synced.map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
+            Ok(())
+        })
+        .await?;
+        if let Some(final_path) = publish_to {
+            host_fs::aio::rename(path, final_path).await.map_err(|err| {
+                Failure::local(
+                    err,
+                    format!("publishing {} to {}", path.display(), final_path.display()),
+                )
+            })?;
+            active_path = final_path;
+        }
+        let parent = active_path.parent().filter(|parent| !parent.as_os_str().is_empty());
+        host_fs::aio::sync_dir(parent.unwrap_or(Path::new(".")))
+            .await
+            .map_err(|err| Failure::local(err, "syncing a cell directory's parent"))?;
+        let recovering = host_fs::blocking_async(|| -> Result<_, Failure> {
             Ok(LocalCell::recover_unmade(host_dir_on(host, active_path)?)?)
         })
         .await?;
@@ -2268,6 +2263,8 @@ fn make_child_on(
 fn durable_in_parent(making: &mut Making<'_, HostDir>, path: &Path) {
     let parent = path.parent().filter(|parent| !parent.as_os_str().is_empty());
     let parent = parent.unwrap_or(Path::new(".")).to_owned();
+    // sync host_fs: `Making::also` takes a synchronous callback for parent-dir fsync during sync
+    // cell creation.
     making.also("the cell directory's parent", move || host_fs::File::open(&parent)?.sync_all());
 }
 
@@ -2375,9 +2372,8 @@ pub async fn delete_on_target(
     }
     // Retry of an ephemeral deletion whose `store` was already renamed to `store.deleted`:
     // idempotently ensure `<cell>head` is ended, then remove the local directory.
-    let described = host_fs::blocking_async(|| host_fs::exists(path.join(local_cell::DESCRIPTION)))
-        .await
-        .map_err(Error::new)?;
+    let described =
+        host_fs::aio::exists(path.join(local_cell::DESCRIPTION)).await.map_err(Error::new)?;
     if !described
         && let Some((cell, bucket_url)) =
             host_fs::blocking_async(|| local_cell::host_deleted_ephemeral_cell(path))
@@ -2574,7 +2570,7 @@ async fn delete_live_with_on(
     path: &Path,
     elsewhere: impl AsyncFnOnce(&Path, local_cell::LiveCellMeta) -> Result<(), Failure>,
 ) -> Result<bool, Error> {
-    if !host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
+    if !host_fs::aio::exists(path).await.map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
     let cell_id = std::sync::Mutex::new(None);
@@ -2625,7 +2621,7 @@ async fn delete_with_known_on(
     known_cell: Option<CellId>,
     elsewhere: impl AsyncFnOnce(&Path, CellId) -> Result<(), Failure>,
 ) -> Result<(), Error> {
-    if !host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
+    if !host_fs::aio::exists(path).await.map_err(Error::new)? {
         return Err(Errno::ENOENT.into());
     }
     let cell_id = std::sync::Mutex::new(None);

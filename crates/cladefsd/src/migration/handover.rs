@@ -818,11 +818,8 @@ impl Install {
             let tmp = match pre_copy::scratch(d, m.cell, p.live) {
                 Some(tmp) => tmp,
                 None => {
-                    let tmp = host_fs::blocking_async(|| {
-                        DiskPool::staging_path(&self.disk, m.cell.tenant)
-                    })
-                    .await
-                    .map_err(errno)?;
+                    let tmp =
+                        DiskPool::staging_path(&self.disk, m.cell.tenant).await.map_err(errno)?;
                     aio::create_dir(&tmp).await.map_err(failed)?;
                     tmp
                 }

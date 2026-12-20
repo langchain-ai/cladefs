@@ -254,7 +254,7 @@ pub async fn import_disk_keeping_on(
         let ref_owned = reference.map(str::to_owned);
         if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
             Storage::delete_on(host, path).await?;
-        } else if host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
+        } else if host_fs::aio::exists(path).await.map_err(Error::new)? {
             return Err(Error::new(Errno::EEXIST));
         }
 
@@ -309,10 +309,15 @@ pub async fn import_disk_keeping_on(
                 Err(Error::new(Errno::ENOTSUP))
             }
         };
+        // sync host_fs: non-madsim blocking-pool offload of synchronous disk-image population;
+        // madsim uses `blocking_async` below.
+        #[cfg(not(madsim))]
         let written = tokio::task::spawn_blocking(move || host_fs::may_block(populate))
             .await
             .map_err(Error::new)
             .and_then(|res| res);
+        #[cfg(madsim)]
+        let written = host_fs::blocking_async(populate).await;
         if let Err(err) = written {
             cladefs_core::open_cell::release(open_cell).await;
             unfinished.delete().await;

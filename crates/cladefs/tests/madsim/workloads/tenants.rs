@@ -84,8 +84,8 @@ async fn tenants_keep_private_versions_across_host_loss_and_shredding() {
     let (writer, cell) = nodes[1]
         .spawn(async move {
             let daemon = crate::current_daemon().unwrap();
-            let guest = host_fs::may_block(|| Guest::connect_tenant(&daemon, 1)).unwrap();
-            let other = host_fs::may_block(|| Guest::connect_tenant(&daemon, 2)).unwrap();
+            let guest = Guest::connect_tenant(&daemon, 1).await.unwrap();
+            let other = Guest::connect_tenant(&daemon, 2).await.unwrap();
             let cell = guest.open_new(1, 64 << 20).await.unwrap();
             assert_eq!(other.open_cell(CellId { tenant: 1, id: cell }).await, Err(Errno::EACCES));
             other.close();

@@ -1187,7 +1187,8 @@ async fn delete_host_inner(
     use crate::upload::blocking;
     // A `stat` of its description that fails is no deletion part way: the cell's bucket side
     // would be left for good (board 14795).
-    let described = blocking(|| host_fs::exists(path.join(DESCRIPTION)))
+    let described = host_fs::aio::exists(path.join(DESCRIPTION))
+        .await
         .with_context(|| format!("a stat of {}'s description", path.display()))?;
     if !described {
         if !remove_if_undescribed {
@@ -1232,6 +1233,8 @@ async fn delete_host_inner(
                 flock_exclusive_nb(fd.as_raw_fd())?;
                 let (dev, ino, _) = fstat_dev_ino_nlink(fd.as_raw_fd())?;
                 let id = (dev, ino);
+                // sync host_fs: non-madsim fd-bound flock+fstat+lstat check before taking directory
+                // claim.
                 match host_fs::symlink_metadata(path) {
                     Ok(meta) if (meta.dev(), meta.ino()) == id => {}
                     Ok(_) => return Err(io_ebusy("directory was replaced before locking").into()),
@@ -1249,17 +1252,15 @@ async fn delete_host_inner(
     #[cfg(not(all(unix, not(madsim))))]
     let id = {
         use host_fs::MetadataExt as _;
-        let Some(id) = blocking(|| -> Result<Option<(u64, u64)>, Error> {
-            match host_fs::symlink_metadata(path) {
-                Ok(meta) => {
-                    let id = (meta.dev(), meta.ino());
-                    host.dirs.take_id(id);
-                    Ok(Some(id))
-                }
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-                Err(err) => Err(err.into()),
+        let Some(id) = (match host_fs::aio::symlink_metadata(path).await {
+            Ok(meta) => {
+                let id = (meta.dev(), meta.ino());
+                host.dirs.take_id(id);
+                Ok(Some(id))
             }
-        })?
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err.into()),
+        } as Result<Option<(u64, u64)>, Error>)?
         else {
             return Ok(false);
         };
@@ -1340,19 +1341,24 @@ async fn delete_host_inner(
     };
 
     before(live_meta).await?;
-    blocking(|| -> Result<(), Error> {
+    {
         use host_fs::MetadataExt as _;
         failpoint!("delete::cell");
         // Verify `path` still names the exact claimed `(dev, ino)` immediately before removal so a
         // replacement directory at `path` can never be deleted (hotbed review 407 #2488).
-        match host_fs::symlink_metadata(path) {
+        match host_fs::aio::symlink_metadata(path).await {
             Ok(meta) if (meta.dev(), meta.ino()) == id => {}
             Ok(_) => return Err(io_ebusy("directory at path was replaced").into()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                drop(guard);
+                #[cfg(all(unix, not(madsim)))]
+                drop(fd);
+                return Ok(true);
+            }
             Err(err) => return Err(err.into()),
         }
-        remove_cell_dir_on(host, path)
-    })?;
+        host_fs::blocking_async(|| remove_cell_dir_on(host, path)).await?;
+    }
     drop(guard);
     #[cfg(all(unix, not(madsim)))]
     drop(fd);

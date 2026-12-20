@@ -397,32 +397,10 @@ ASYNC_HOST_FS_ALLOWED_IMPORTS = frozenset({
 # — including any newly added file — is denied synchronous `host_fs` by default. Never add files
 # here (guarded by `scripts/test-weakening.py`); remove entries as each legacy file migrates.
 SYNC_HOST_FS_LEGACY_FILES = (
-    "/bucket_cell/src/direct.rs",
-    "/bucket_cell/src/gcs/mod.rs",
-    "/bucket_cell/src/gcs/write.rs",
-    "/bucket_cell/src/host_disk.rs",
-    "/bucket_cell/src/local.rs",
-    "/bucket_cell/src/object_bucket.rs",
-    "/cladefs_config/src/lib.rs",
-    "/cladefs_core/src/bucket/lifecycle.rs",
-    "/cladefs_core/src/cell_dir.rs",
-    "/cladefs_core/src/host_cell.rs",
-    "/cladefs_core/src/open_cell/opening.rs",
-    "/cladefs_fs/src/import.rs",
-    "/cladefs_fs/src/import/disk.rs",
-    "/cladefs_wire/src/memory_cell.rs",
-    "/cladefsd/src/boot.rs",
-    "/cladefsd/src/daemon.rs",
-    "/cladefsd/src/disks.rs",
-    "/cladefsd/src/run.rs",
-    "/cladefsd/src/server.rs",
-    "/cladefsd/src/telemetry.rs",
     "/local_cell/src/deferral.rs",
     "/local_cell/src/dir.rs",
     "/local_cell/src/footprint.rs",
     "/local_cell/src/host.rs",
-    "/local_cell/src/pages.rs",
-    "/local_cell/src/pool.rs",
 )
 
 

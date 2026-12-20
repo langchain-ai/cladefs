@@ -423,9 +423,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let total_raw_data: u64 = group.iter().map(|s| s.data_len).sum();
             // Also detect intra-segment overwrites already elided from `footer.contents.extents`
             // by `Window::try_fold` while the segment was still open: when the framed file holds
-            // >= 25% dead bytes (and > 64 KiB wasted), repack to upload only live runs (board 17309).
+            // >= 25% dead bytes (and >= 64 KiB wasted), repack to upload only live runs (board 17309).
             let dead_min = if upload_site(5880, 0.25) { 4 << 10 } else { 64 << 10 };
-            let dead_intra_segment = total_raw_data > surviving_bytes.saturating_add(dead_min)
+            let dead_intra_segment = total_raw_data.saturating_sub(surviving_bytes) >= dead_min
                 && surviving_bytes.saturating_mul(4) <= total_raw_data.saturating_mul(3);
             let must_repack = any_punched
                 || folded.elided_runs > 0

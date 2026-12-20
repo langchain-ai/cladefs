@@ -4,7 +4,7 @@
 # found in the LICENSE file.
 
 # Run cladefs's guest tests (guest/tests) on this host, Linux with KVM, or an arm64 Mac (below;
-# elsewhere, use scripts/test-host.sh, which runs them on a test host). Arguments select the test cases, by name or
+# elsewhere, use `hotbed run --kvm -- scripts/test-e2e.sh`). Arguments select the test cases, by name or
 # by suite, `--tag SUITE` (the guest tests' runner's `list`, whose --help names the suites;
 # default: --tag e2e), which boot cladefs's Firecracker (vendor/firecracker,
 # with its cladefs feature), which this builds, and the guest kernel
@@ -47,14 +47,14 @@
 # cladefs: on an arm64 Mac (board 14336), the guests boot on libmachine's Firecracker-compatible VMM
 # on Hypervisor.framework (crates/libmachine_firecracker, which this builds, unless
 # CLADEFS_FIRECRACKER names a VMM), one level of guest, served by cladefsd, natively; the guest
-# agent cross-built for aarch64-unknown-linux-musl (Homebrew's musl-cross: scripts/lib/musl.sh);
+# agent cross-built for aarch64-unknown-linux-musl hermetically via Bazel (--config=musl-aarch64);
 # the arm64 guest kernel CLADEFS_GUEST_KERNEL's, else target/arm64-guest/Image
 # (crates/libmachine/scripts/arm64-guest.sh fetches it, built on Linux); the root filesystems made
 # with Homebrew's e2fsprogs, the cases' images built with podman or docker (OrbStack's), whichever
 # runs; the results on a case-sensitive volume (scripts/lib/e2e-macos.sh). What is Linux's alone,
 # Firecracker's seccomp filter and jailer, prebuilt artifacts, huge pages and the host's sysctls, it
 # refuses; the cases that need Linux say so as they skip (`Test::linux_only`). Needs `brew install
-# musl-cross e2fsprogs`.
+# e2fsprogs`.
 set -euo pipefail
 root=$(cd "${CLADEFS_E2E_ROOT:-$(dirname "$0")/..}" && pwd)
 harness="$root/guest/tests"
@@ -145,7 +145,7 @@ PY
         export TMPDIR=/tmp
         results_in=$(e2e_macos_volume) guest_arch=aarch64
         ;;
-    *) echo "cladefs's guests run on Linux and arm64 macOS only: use scripts/test-host.sh" >&2; exit 2 ;;
+    *) echo "cladefs's guests run on Linux and arm64 macOS only: use hotbed run --kvm -- scripts/test-e2e.sh" >&2; exit 2 ;;
 esac
 if [[ -n ${CLADEFS_E2E_RESULTS:-} ]]; then
     results=$CLADEFS_E2E_RESULTS
@@ -185,14 +185,13 @@ if [[ -z $build_only && -z ${CLADEFS_GUEST_KERNEL:-} ]]; then
     export CLADEFS_GUEST_KERNEL
 fi
 
-# The directory cargo builds into, run in directory $1 as `$2` (default cargo): its workspace's
-# target directory, CARGO_TARGET_DIR's if set, as cargo metadata says, not a path guessed here, so
-# that a host's target directory of its own (CARGO_TARGET_DIR) is where binaries are taken from
-# (TASK-305). Each build below runs in its workspace's directory, as this does, so that cargo
-# reads the configuration there.
-target_dir() {
-    (cd "$1" && "${2:-cargo}" metadata --format-version 1 --no-deps) |
-        python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])'
+# Resolve the first output file path of a Bazel target in `$root` with optional `--config=...` flags.
+bazel_output() {
+    local out
+    out=$(cd "$root" && bazel cquery "$@" --output=files 2>/dev/null | head -n 1)
+    [[ -n $out ]] || { echo "test-e2e.sh: bazel cquery returned no output for $*" >&2; exit 1; }
+    [[ $out == /* ]] || out="$root/$out"
+    printf '%s\n' "$out"
 }
 
 # The harness's runner, which boots a VM for each test, and says which cases the arguments select,
@@ -200,9 +199,8 @@ target_dir() {
 if [[ -n $prebuilt ]]; then
     runner="$harness_artifacts/runner"
 else
-    (cd "$harness" && cargo build -q --locked -p runner)
-    harness_target=$(target_dir "$harness")
-    runner="$harness_target/debug/runner"
+    (cd "$root" && bazel build //guest/tests/runner:runner)
+    runner=$(bazel_output //guest/tests/runner:runner)
 fi
 tests=()
 if [[ -z $build_only ]]; then
@@ -227,7 +225,7 @@ fi
 # none set, for cases that set their own daemons' (fxfs-guest-soak, TASK-67): in the sim profile
 # (release with debug assertions), a test's build, as a release build, a measurement's, refuses
 # failpoints (bucket_cell, TASK-320).
-cladefsd_features=() cladefsd_profile=release
+cladefsd_want_failpoints=0
 seccomp=${CLADEFS_FIRECRACKER_SECCOMP:-real}
 if [[ -n $prebuilt ]]; then
     cladefsd_bin="$prebuilt/cladefsd"
@@ -242,7 +240,7 @@ if [[ -n $prebuilt ]]; then
     fi
 fi
 if [[ -z $prebuilt && -n ${CLADEFS_FAILPOINTS:-}${CLADEFS_FAULT_SEED:-}${CLADEFSD_FAILPOINTS:-} ]]; then
-    cladefsd_features=(--features failpoints) cladefsd_profile=sim
+    cladefsd_want_failpoints=1
 fi
 # The run's directory, by which a case that goes on from repeat to repeat keys what it keeps
 # (fxfs-guest-soak).
@@ -250,78 +248,84 @@ export CLADEFS_E2E_RUN="$results"
 source "$root/scripts/lib/musl.sh"
 if [[ $os == Darwin ]]; then
     # cladefs: the daemon and its tools, native (board 13065); the VMM, libmachine's, signed with
-    # the hypervisor entitlement as it links (scripts/macos-link.sh), unless CLADEFS_FIRECRACKER
+    # the hypervisor entitlement by Bazel (`hvf_entitlement = True`), unless CLADEFS_FIRECRACKER
     # names one.
-    (cd "$root" && cargo build --locked --profile "$cladefsd_profile" -p cladefs --bin cladefsd \
-        --bin cladefsctl ${cladefsd_features[@]+"${cladefsd_features[@]}"})
-    (cd "$root" && cargo build --locked --release -p bucket_cell --bin cladefs-gc)
-    root_target=$(target_dir "$root")
-    cladefsd_bin="$root_target/$cladefsd_profile/cladefsd"
-    export CLADEFSCTL_BIN="$root_target/$cladefsd_profile/cladefsctl"
-    export CLADEFS_GC_BIN="$root_target/release/cladefs-gc"
+    cladefsd_cfg=release
+    (( cladefsd_want_failpoints )) && cladefsd_cfg=sim
+    (cd "$root" && bazel build --config="$cladefsd_cfg" //crates/cladefs:cladefsd //crates/cladefs:cladefsctl)
+    (cd "$root" && bazel build --config=release //crates/bucket_cell:cladefs-gc)
+    cladefsd_bin=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsd)
+    CLADEFSCTL_BIN=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsctl)
+    CLADEFS_GC_BIN=$(bazel_output --config=release //crates/bucket_cell:cladefs-gc)
+    export CLADEFSCTL_BIN CLADEFS_GC_BIN
     if [[ -z ${CLADEFS_FIRECRACKER:-} ]]; then
-        (cd "$root" && cargo build --locked -p libmachine_firecracker)
-        export CLADEFS_FIRECRACKER="$root_target/debug/libmachine-firecracker"
+        (cd "$root" && bazel build //crates/libmachine_firecracker:libmachine-firecracker)
+        CLADEFS_FIRECRACKER=$(bazel_output //crates/libmachine_firecracker:libmachine-firecracker)
+        export CLADEFS_FIRECRACKER
     fi
     # mkfs.ext4, for the cases' root filesystems and images.
     PATH=$(e2e_macos_e2fsprogs):$PATH
 fi
 if [[ -z $prebuilt && $os == Linux ]]; then
-musl_setup
-(cd "$root" && env "${MUSL_ENV[@]}" cargo build --locked --profile "$cladefsd_profile" \
-    --target "$MUSL_TARGET" -p cladefs --bin cladefsd --bin cladefsctl \
-    ${cladefsd_features[@]+"${cladefsd_features[@]}"})
-root_target=$(target_dir "$root")
-cladefsd_bin="$root_target/$MUSL_TARGET/$cladefsd_profile/cladefsd"
+musl_cfg="musl-$(uname -m)"
+cladefsd_cfg=$musl_cfg
+(( cladefsd_want_failpoints )) && cladefsd_cfg="musl-sim-$(uname -m)"
+if [[ $cladefsd_cfg == "$musl_cfg" ]]; then
+    (cd "$root" && bazel build --config="$musl_cfg" \
+        //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //crates/bucket_cell:cladefs-gc)
+else
+    (cd "$root" && bazel build --config="$cladefsd_cfg" \
+        //crates/cladefs:cladefsd //crates/cladefs:cladefsctl)
+    (cd "$root" && bazel build --config="$musl_cfg" //crates/bucket_cell:cladefs-gc)
+fi
+cladefsd_bin=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsd)
 # cladefs: cladefsctl, beside it, for cases that run it against the daemon (fxfs-guest-stats,
 # TASK-111.4); and the bucket's collector, cladefs-gc, for those that collect their bucket
 # (fxfs-guest-soak). All Linux binaries are static musl builds.
-export CLADEFSCTL_BIN="$root_target/$MUSL_TARGET/$cladefsd_profile/cladefsctl"
-(cd "$root" && env "${MUSL_ENV[@]}" cargo build --locked --release --target "$MUSL_TARGET" \
-    -p bucket_cell --bin cladefs-gc)
-export CLADEFS_GC_BIN="$root_target/$MUSL_TARGET/release/cladefs-gc"
+CLADEFSCTL_BIN=$(bazel_output --config="$cladefsd_cfg" //crates/cladefs:cladefsctl)
+CLADEFS_GC_BIN=$(bazel_output --config="$musl_cfg" //crates/bucket_cell:cladefs-gc)
+export CLADEFSCTL_BIN CLADEFS_GC_BIN
 musl_verify_static "$cladefsd_bin" "$CLADEFSCTL_BIN" "$CLADEFS_GC_BIN"
 # cladefs: SQLite's loadable extension, libsqlite_cladefs_ext.so, built for this host as a program
 # here loads it, for sqlite-xfs-dax-disk, which measures SQLite through it (SQLITE_CLADEFS_EXT):
 # only for a run selecting that case, as no other loads it, unless SQLITE_CLADEFS_EXT names one.
 if [[ -z ${SQLITE_CLADEFS_EXT:-} ]] && printf '%s\n' ${tests[@]+"${tests[@]}"} | grep -qx sqlite-xfs-dax-disk; then
-    (cd "$root" && cargo build --locked --release -p sqlite_cladefs_ext)
-    export SQLITE_CLADEFS_EXT="$root_target/release/libsqlite_cladefs_ext.so"
+    (cd "$root" && bazel build --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
+    SQLITE_CLADEFS_EXT=$(bazel_output --config=release //crates/sqlite_cladefs_ext:sqlite_cladefs_ext)
+    export SQLITE_CLADEFS_EXT
 fi
-# As cladefs builds it, with its cladefs feature (scripts/firecracker-cargo.sh), in the copy of
-# vendor/firecracker that builds in, whose .cargo/config.toml sets its target directory, unless
-# CARGO_TARGET_DIR does, and build environment. CLADEFS_FIRECRACKER_SECCOMP builds Firecracker as production does, for musl, which compiles in its
-# filter (TASK-50.1): `real`, the default, runs under that; `log` under a copy of it that allows
-# what it would refuse, logging it, which $results/seccomp-log.txt lists afterwards, by thread and
-# system call; `none` for the host's target, with no filter of its own, allowing every system
-# call. Real by default: copy-on-write DAX's private memory needed three system calls the filter
-# lacked, and only jailed runs, which ask for it, would have shown it (TASK-164).
-firecracker_cargo="$root/scripts/firecracker-cargo.sh"
-firecracker_dir=$("$firecracker_cargo" --tree)
-firecracker_target=$(target_dir "$root" "$firecracker_cargo")
+# Firecracker built via Bazel (`//vendor:firecracker`, with its cladefs feature and merged seccomp
+# BPF compiled by `//tools/bazel:firecracker_seccomp_build.rs`). CLADEFS_FIRECRACKER_SECCOMP builds
+# Firecracker as production does, for musl, which compiles in its filter (TASK-50.1): `real`, the
+# default, runs under that; `log` under a copy of it that allows what it would refuse, logging it,
+# which $results/seccomp-log.txt lists afterwards, by thread and system call; `none` for the host's
+# glibc target, with no filter of its own, allowing every system call. Real by default:
+# copy-on-write DAX's private memory needed three system calls the filter lacked, and only jailed
+# runs, which ask for it, would have shown it (TASK-164).
 case "$seccomp" in
     none)
-        "$firecracker_cargo" build --release -p firecracker --features cladefs
-        export CLADEFS_FIRECRACKER="$firecracker_target/release/firecracker"
+        (cd "$root" && bazel build --config=release //vendor:firecracker)
+        CLADEFS_FIRECRACKER=$(bazel_output --config=release //vendor:firecracker)
+        export CLADEFS_FIRECRACKER
         ;;
     real | log)
         musl="$(uname -m)-unknown-linux-musl"
-        # musl-gcc's headers lack the kernel's, which userfaultfd-sys includes: the host's, after
-        # musl's own (Firecracker's container has them in musl's tree).
-        musl_cflags="CFLAGS_${musl//-/_}=-idirafter /usr/include -idirafter /usr/include/$(uname -m)-linux-gnu"
-        env "$musl_cflags" "$firecracker_cargo" build --release -p firecracker --features cladefs \
-            --target "$musl"
-        export CLADEFS_FIRECRACKER="$firecracker_target/$musl/release/firecracker"
-        # Its jailer, for jailed runs of this build, or of its artifacts.
+        fc_targets=(//vendor:firecracker)
         if [[ -n $build_only || -n ${CLADEFS_FIRECRACKER_JAIL:-} ]]; then
-            env "$musl_cflags" "$firecracker_cargo" build --release -p jailer --target "$musl"
-            export CLADEFS_FIRECRACKER_JAILER="$firecracker_target/$musl/release/jailer"
+            fc_targets+=(//vendor:jailer)
+        fi
+        (cd "$root" && bazel build --config="$musl_cfg" "${fc_targets[@]}")
+        CLADEFS_FIRECRACKER=$(bazel_output --config="$musl_cfg" //vendor:firecracker)
+        export CLADEFS_FIRECRACKER
+        if [[ -n $build_only || -n ${CLADEFS_FIRECRACKER_JAIL:-} ]]; then
+            CLADEFS_FIRECRACKER_JAILER=$(bazel_output --config="$musl_cfg" //vendor:jailer)
+            export CLADEFS_FIRECRACKER_JAILER
         fi
         if [[ $seccomp == log ]]; then
             # The filter the build compiled in: upstream's, with cladefs's rules before each thread's
             # own, as its build.rs puts them (resources/cladefs/README.md).
-            python3 - "$firecracker_dir/resources/seccomp/$musl.json" \
-                "$firecracker_dir/resources/cladefs/seccomp/$musl.json" "$results/seccomp-log.json" <<'PY'
+            python3 - "$root/vendor/firecracker/resources/seccomp/$musl.json" \
+                "$root/vendor/firecracker/resources/cladefs/seccomp/$musl.json" "$results/seccomp-log.json" <<'PY'
 import json, sys
 filters = json.load(open(sys.argv[1]))
 for thread, rules in json.load(open(sys.argv[2])).items():
@@ -330,7 +334,9 @@ for thread in filters.values():
     thread["default_action"] = "log"
 json.dump(filters, open(sys.argv[3], "w"), indent=1)
 PY
-            "$firecracker_cargo" run --release -q -p seccompiler --bin seccompiler-bin -- \
+            (cd "$root" && bazel build --config=release //vendor:seccompiler-bin)
+            seccompiler=$(bazel_output --config=release //vendor:seccompiler-bin)
+            "$seccompiler" \
                 --target-arch "$(uname -m)" --input-file "$results/seccomp-log.json" \
                 --output-file "$results/seccomp-log.bpf"
             export CLADEFS_FIRECRACKER_SECCOMP_FILTER="$results/seccomp-log.bpf"
@@ -452,15 +458,10 @@ if [[ -z $build_only$prebuilt ]]; then
     env -u CLADEFS_SEED -u CLADEFS_RANDOM_OPS_DROP "CLADEFS_TEST_PARTS=$test_parts" "$root/scripts/test.sh"
 fi
 if [[ -z $prebuilt ]]; then
-    # Cross-built on a Mac, with a musl cross toolchain (scripts/lib/musl.sh); natively on Linux.
-    guest_env=()
-    if [[ $os != Linux ]]; then
-        musl_setup "$guest_target"
-        guest_env=("${MUSL_ENV[@]}")
-    fi
-    (cd "$harness" && env ${guest_env[@]+"${guest_env[@]}"} cargo build -q --locked \
-        --target "$guest_target" -p guest-agent)
-    export CLADEFS_GUEST_AGENT="$harness_target/$guest_target/debug/guest-agent"
+    # Built statically for Linux musl hermetically via Bazel (cross-built on macOS, native on Linux).
+    (cd "$root" && bazel build --config="musl-$guest_arch" //guest/tests/guest-agent:guest-agent)
+    CLADEFS_GUEST_AGENT=$(bazel_output --config="musl-$guest_arch" //guest/tests/guest-agent:guest-agent)
+    export CLADEFS_GUEST_AGENT
 fi
 # cladefs: the artifacts, copied for runs to take as they are (CLADEFS_E2E_PREBUILT), and what they
 # were built from and as; and nothing run.

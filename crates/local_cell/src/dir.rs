@@ -826,7 +826,7 @@ async fn wait_dir_claim_on(
     timeout_msg: &'static str,
 ) -> io::Result<()> {
     use host_fs::MetadataExt as _;
-    let metadata = match crate::upload::blocking(|| host_fs::metadata(path)) {
+    let metadata = match host_fs::aio::metadata(path).await {
         Ok(metadata) => metadata,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(err) => return Err(err),

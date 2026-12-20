@@ -273,10 +273,14 @@ fn disconnected_failed_local_fork_retires_child() {
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    let pool = crate::disks::DiskPool::from_roots(daemon.host.bucket_host(), &[root.join("disk")])
-        .unwrap();
+    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
+        daemon.host.bucket_host(),
+        &[root.join("disk")],
+    ))
+    .unwrap();
     let disk = pool.pick_disk().unwrap();
-    let children = crate::disks::DiskPool::ensure_tenant_dir(&disk, 0).unwrap();
+    let children =
+        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     let base = root.join("base");
     let (client, served) = connect(&base, 1 << 24);
     let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };

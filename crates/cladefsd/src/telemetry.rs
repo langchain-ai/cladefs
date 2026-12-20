@@ -34,58 +34,82 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<RoutedBucket>) {
         .upgrade()
         .and_then(|d| d.stats_file.get().cloned().flatten())
         .filter(|p| !p.as_os_str().is_empty());
-    let mut logged = Stats::default();
-    let mut written = Vec::new();
-    let (mut at, mut at_process) = (Instant::now(), Instant::now());
+    struct WatchState {
+        started: bool,
+        logged: Stats,
+        written: Vec<String>,
+        at: Instant,
+        at_process: Instant,
+    }
+    let state = std::sync::Arc::new(std::sync::Mutex::new(WatchState {
+        started: false,
+        logged: Stats::default(),
+        written: Vec::new(),
+        at: Instant::now(),
+        at_process: Instant::now(),
+    }));
     // cladefs: a thread of its own, or under madsim a task (`super::run`, doc-24); a turn every
     // STATS_POLL, the first one poll after it starts.
-    let mut started = false;
-    let watching = crate::run::every("cladefsd stats", STATS_POLL, std::thread::sleep, move || {
-        if !std::mem::replace(&mut started, true) {
-            return true;
-        }
-        {
-            let (Some(daemon), Some(bucket)) = (daemon.upgrade(), bucket.upgrade()) else {
-                return false;
-            };
-            let stats = bucket.stats();
-            // cladefs: what the process holds, against its budget, whether or not a file keeps it
-            // (TASK-330.2).
-            crate::process::sample_on(&daemon);
-            if let Some(file) = &file {
-                let lines = [
-                    stats.line(),
-                    daemon_line(&daemon),
-                    crate::metrics::requests_line(),
-                    uploads_line(&daemon),
-                    cache_line(&daemon),
-                    fetches_line(&daemon),
-                    buckets_line(&bucket),
-                    crate::disk::line_on(&daemon),
-                    crate::peers::line_on(&daemon).unwrap_or_else(|| "peers: none".to_owned()),
-                    memory_line(&daemon),
-                    crate::process::line_on(&daemon),
-                ];
-                // cladefs: the process's line, its CPU time changing each poll, every
-                // PROCESS_EVERY at most, unless the rest changed (TASK-330.2).
-                let (rest, process) = lines.split_at(lines.len() - 1);
-                let changed = written.get(..rest.len()) != Some(rest)
-                    || (written.last() != process.last() && at_process.elapsed() >= PROCESS_EVERY);
-                if changed {
-                    if let Err(err) = write_stats(&daemon, file, &lines) {
-                        log::warn!("cladefsd: writing {}: {err}", file.display());
+    let watching =
+        crate::run::every_async("cladefsd stats", STATS_POLL, std::thread::sleep, move || {
+            let daemon = daemon.clone();
+            let bucket = bucket.clone();
+            let file = file.clone();
+            let state = std::sync::Arc::clone(&state);
+            async move {
+                {
+                    let mut guard = state.lock().unwrap();
+                    if !std::mem::replace(&mut guard.started, true) {
+                        return true;
                     }
-                    written = lines.to_vec();
-                    at_process = Instant::now();
                 }
+                let (Some(daemon), Some(bucket)) = (daemon.upgrade(), bucket.upgrade()) else {
+                    return false;
+                };
+                let stats = bucket.stats();
+                // cladefs: what the process holds, against its budget, whether or not a file keeps it
+                // (TASK-330.2).
+                crate::process::sample_on(&daemon);
+                if let Some(file) = &file {
+                    let lines = [
+                        stats.line(),
+                        daemon_line(&daemon).await,
+                        crate::metrics::requests_line(),
+                        uploads_line(&daemon),
+                        cache_line(&daemon),
+                        fetches_line(&daemon),
+                        buckets_line(&bucket),
+                        crate::disk::line_on(&daemon),
+                        crate::peers::line_on(&daemon).unwrap_or_else(|| "peers: none".to_owned()),
+                        memory_line(&daemon),
+                        crate::process::line_on(&daemon),
+                    ];
+                    // cladefs: the process's line, its CPU time changing each poll, every
+                    // PROCESS_EVERY at most, unless the rest changed (TASK-330.2).
+                    let (rest, process) = lines.split_at(lines.len() - 1);
+                    let changed = {
+                        let guard = state.lock().unwrap();
+                        guard.written.get(..rest.len()) != Some(rest)
+                            || (guard.written.last() != process.last()
+                                && guard.at_process.elapsed() >= PROCESS_EVERY)
+                    };
+                    if changed {
+                        if let Err(err) = write_stats(&daemon, file, &lines).await {
+                            log::warn!("cladefsd: writing {}: {err}", file.display());
+                        }
+                        let mut guard = state.lock().unwrap();
+                        guard.written = lines.to_vec();
+                        guard.at_process = Instant::now();
+                    }
+                }
+                let mut guard = state.lock().unwrap();
+                if stats != guard.logged && guard.at.elapsed() >= STATS_EVERY {
+                    log::info!("cladefsd: {}", stats.line());
+                    (guard.logged, guard.at) = (stats, Instant::now());
+                }
+                true
             }
-            if stats != logged && at.elapsed() >= STATS_EVERY {
-                log::info!("cladefsd: {}", stats.line());
-                (logged, at) = (stats, Instant::now());
-            }
-        }
-        true
-    });
+        });
     if let Err(err) = watching {
         log::warn!("cladefsd: watching object storage's stats: {err}");
     }
@@ -161,7 +185,7 @@ fn fetches_line(daemon: &Daemon) -> String {
 
 /// cladefs: what serving the cells cost `daemon` (`crate::stats::Stats::named`), as a line of
 /// `NAME=COUNT` after `daemon:`.
-fn daemon_line(daemon: &Daemon) -> String {
+async fn daemon_line(daemon: &Daemon) -> String {
     let named = cladefs_core::stats::stats().named().map(|(name, count)| format!("{name}={count}"));
     // cladefs: and how long its cells' commits waited to be made durable (TASK-165.9): each
     // bucket of `local_cell::Lags` a count of its own, within its bound, the last beyond.
@@ -213,7 +237,7 @@ fn daemon_line(daemon: &Daemon) -> String {
         format!("held_parts_late={}", parts.late_parts),
         format!("held_parts_skipped={}", parts.skipped_parts),
     ];
-    let io = process_io().map(|(name, bytes)| format!("io_{name}={bytes}"));
+    let io = process_io().await.map(|(name, bytes)| format!("io_{name}={bytes}"));
     format!(
         "daemon: {} local_lag_count={} local_lag_max_us={} local_lag_p50_ms={} \
          local_lag_p99_ms={} local_lag_within_50ms={} {} {} {} {} {} {}",
@@ -235,8 +259,9 @@ fn daemon_line(daemon: &Daemon) -> String {
 /// cladefs: what this process wrote, as the kernel counts it (/proc/self/io): the bytes it had
 /// written to its disk, each as it dirtied the page, and of those, the bytes that went unwritten,
 /// their file truncated or removed first; 0 where there is no /proc (TASK-310).
-fn process_io() -> [(&'static str, u64); 2] {
-    let io = host_fs::read_to_string("/proc/self/io").unwrap_or_default();
+async fn process_io() -> [(&'static str, u64); 2] {
+    // Non-Linux hosts and sandboxes without /proc/self/io report 0 bytes written.
+    let io = host_fs::aio::read_to_string("/proc/self/io").await.unwrap_or_default();
     let field = |name: &str| {
         // Not a number: none counted, as a kernel without the field counts.
         (io.lines())
@@ -274,12 +299,12 @@ fn timed_fields<const N: usize>(
 
 /// cladefs: replaces `file` with `lines`, whole: a reader finds the old lines or the new. Counted,
 /// in the pages it dirties (`daemon.stats_written`, TASK-330.2).
-fn write_stats(daemon: &Daemon, file: &Path, lines: &[String]) -> std::io::Result<()> {
+async fn write_stats(daemon: &Daemon, file: &Path, lines: &[String]) -> std::io::Result<()> {
     let new = file.with_extension("new");
     let text = lines.join("\n") + "\n";
-    host_fs::write(&new, &text)?;
+    host_fs::aio::write(&new, &text).await?;
     let pages = (text.len() as u64).div_ceil(cladefs_core::pages::page_size())
         * cladefs_core::pages::page_size();
     daemon.stats_written.fetch_add(pages, Ordering::Relaxed);
-    host_fs::rename(&new, file)
+    host_fs::aio::rename(&new, file).await
 }

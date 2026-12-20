@@ -151,6 +151,18 @@ build:musl-x86_64 --platforms=//tools/platforms:linux_x86_64_musl
 build:musl-aarch64 --config=musl-common
 build:musl-aarch64 --platforms=//tools/platforms:linux_aarch64_musl
 
+# Static Linux musl simulation builds (opt + debug assertions + failpoints, for E2E fault/failpoint runs).
+# Separate output tree from plain `musl-*` so alternating failpoint and release builds keeps both warm.
+build:musl-sim-x86_64 --config=musl-x86_64
+build:musl-sim-x86_64 --platform_suffix=musl-sim-x86_64
+build:musl-sim-x86_64 --//tools/bazel:failpoints=true
+build:musl-sim-x86_64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+
+build:musl-sim-aarch64 --config=musl-aarch64
+build:musl-sim-aarch64 --platform_suffix=musl-sim-aarch64
+build:musl-sim-aarch64 --//tools/bazel:failpoints=true
+build:musl-sim-aarch64 --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
+
 # RewindVM probe-guided exploration build: musl + debug assertions + failpoints + /dev/rewind-cov BUGGIFY & probes (no LLVM SanCov).
 build:rewind --config=musl-aarch64
 build:rewind --//tools/bazel:rewind_cov=true

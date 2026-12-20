@@ -71,13 +71,14 @@ for patch in "${patches[@]}"; do
     fi
     log=$logs/$name.log
     began=$SECONDS
-    patch_run "$patch" "$log" cargo nextest run -p "$crate" --features loom --lib --no-fail-fast -E "test(=$test)"
+    patch_run "$patch" "$log" bazel test "//crates/$crate:${crate}_loom_test" \
+        --test_arg=--exact --test_arg="$test" --test_output=all --nocache_test_results
     status=$?
     case $status:$equivalent in
         0:yes) fate="survived, as equivalent" ;;
         0:) fate=MISSED; failed=1 ;;
-        100:yes) fate="KILLED, though said equivalent"; failed=1 ;;
-        100:) fate="killed: $(sed -n '/panicked at/{n;s/^ *//p;}' "$log" | head -1)" ;;
+        3:yes) fate="KILLED, though said equivalent"; failed=1 ;;
+        3:) fate="killed: $(sed -n '/panicked at/{n;s/^ *//p;}' "$log" | head -1)" ;;
         *) fate="BROKEN: exit $status: $(sed -n '/^error/{p;q;}' "$log")"; failed=1 ;;
     esac
     printf '%-48s %-8s %s\n' "$name" "$((SECONDS - began))s" "${fate:0:160}"
