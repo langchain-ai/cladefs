@@ -74,7 +74,7 @@ pub(super) fn upload_closed() -> bool {
 /// daemon's cells and their objects.
 #[cfg(any(test, madsim))]
 pub(super) fn use_bucket_on(daemon: &Arc<Daemon>, bucket: impl Into<Arc<ObjectBucket>>) {
-    let bucket = Arc::new(daemon.host.host_cells().with_host_stopping((*bucket.into()).clone()));
+    let bucket = Arc::new(daemon.host.host_cells().isolate_bucket(&bucket.into()));
     let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
         .unwrap_or_else(|| "memory:///cells".to_owned());
     cladefs_core::host_cell::use_bucket_on(&daemon.host, &url, bucket.clone());

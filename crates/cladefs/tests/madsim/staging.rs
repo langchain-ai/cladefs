@@ -154,7 +154,11 @@ async fn streamed_commit_lists_only_sealed_extents_across_crash() {
 
         // Hold the old lease across publication. No bucket upload can rescue the
         // acknowledged WAL root, and recovery must ignore the next partial group.
-        let failed_uploads = storage.stats().failures(Request::Create);
+        let host_bucket = crate::current_daemon()
+            .expect("host 1 daemon")
+            .home_bucket()
+            .expect("host 1 home bucket");
+        let failed_uploads = host_bucket.stats().failures(Request::Create);
         gate.set(Odds { fail_before: 1.0, ..Odds::NONE });
         futures::join!(check_listing(&cell, runs, &sealed), async {
             bd.flush_async().await.unwrap();
@@ -178,7 +182,7 @@ async fn streamed_commit_lists_only_sealed_extents_across_crash() {
         // Ask for upload of the sealed root without committing the open group.
         let upload = cell.wait_uploaded_future().unwrap();
         let failed = Box::pin(async {
-            while storage.stats().failures(Request::Create) == failed_uploads {
+            while host_bucket.stats().failures(Request::Create) == failed_uploads {
                 madsim::time::sleep(Duration::from_millis(10)).await;
             }
         });

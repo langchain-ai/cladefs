@@ -164,6 +164,12 @@ impl State {
         bucket.with_stopping(self.stopping.clone())
     }
 
+    /// Returns a per-host isolated [`ObjectBucket`] handle over `bucket`'s underlying store,
+    /// bound to this host's own [`formats::Ratchet`] and [`Stopping`] signal (board 19236).
+    pub fn isolate_bucket(&self, bucket: &ObjectBucket) -> ObjectBucket {
+        bucket.isolated_for_host(Arc::clone(&self.ratchet), self.stopping.clone())
+    }
+
     pub fn new(ratchet: Arc<formats::Ratchet>) -> Self {
         Self {
             buckets: Mutex::new(BucketsState::default()),

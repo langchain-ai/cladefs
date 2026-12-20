@@ -716,10 +716,14 @@ struct Told {
     /// cladefs: the blocks of [`Told::unsure`] settled as not there: each reads as no extent
     /// (`ENOENT`) to the end, no other answer (hotbed review 795).
     absent: std::sync::Mutex<Blocks>,
-    /// cladefs: the rounds whose writers died as they wrote, their hosts killed under them: what
+    /// The rounds whose writers died as they wrote, their hosts killed under them: what
     /// tells a free its writer died committing from one its writer, fenced, was refused
     /// ([`Freeing::Committing`]).
     died: std::sync::Mutex<std::collections::BTreeSet<u64>>,
+    /// The cell ID published by round 0's `open_new` before any writes or `told` mutations, so a
+    /// writer cancelled after `open_new` succeeded still binds `attrition_of` to that cell instead
+    /// of opening a second cell with stale `told` entries (review 1573 #6556).
+    opened: std::sync::Mutex<Option<u64>>,
     /// Whether writers make versions, as the seed says, after a commit.
     versioning: bool,
     /// Whether writers free blocks told uploaded, as the seed says, after a commit.
@@ -886,14 +890,14 @@ fn large_extent() -> usize {
 /// in `told` once the daemon says so, `writes` of them, or until a write or commit fails, as a
 /// writer fenced does; and, if `told` says writers do, makes a version after a commit, as the seed
 /// says, noted there with what was told uploaded before once a commit after it is told uploaded,
-/// and frees a block told uploaded ([`free_one`]). The cell's ID; or none, if its open was
-/// refused, as a later placement's taking, before it opened, has it refused (`ESTALE`).
+/// and frees a block told uploaded ([`free_one`]). The cell's ID; or the open's `Errno` if it was
+/// refused (for an existing cell, a later placement's taking has it refused `ESTALE`).
 async fn write_round(
     existing: Option<u64>,
     round: u64,
     writes: u64,
     told: Arc<Told>,
-) -> Option<u64> {
+) -> Result<u64, cladefs::Errno> {
     use madsim::rand::Rng as _;
     let guest = guest().await;
     let opened = match existing {
@@ -903,17 +907,23 @@ async fn write_round(
     let cell = match opened {
         Ok(cell) => cell,
         Err(errno) => {
-            log::info!(
-                "round {round}: opening {existing:?}: {errno:?}, a later placement's taking"
-            );
-            return None;
+            match existing {
+                Some(cell) => log::info!(
+                    "round {round}: opening cell {cell}: {errno:?}, a later placement's taking"
+                ),
+                None => log::info!("round {round}: opening a new cell: {errno:?}"),
+            }
+            return Err(errno);
         }
     };
+    if existing.is_none() {
+        *told.opened.lock().unwrap() = Some(cell);
+    }
     let first = match guest.next_sequence().await {
         Ok(first) => first,
         Err(errno) => {
             log::info!("round {round}: cell {cell}'s next sequence: {errno:?}");
-            return Some(cell);
+            return Ok(cell);
         }
     };
     // cladefs: what the cell holds of the blocks earlier writers' untold commits left unsure, which
@@ -984,7 +994,7 @@ async fn write_round(
         told.versions.lock().unwrap().append(&mut made);
     }
     guest.close();
-    Some(cell)
+    Ok(cell)
 }
 
 /// Frees one of the blocks `told` says were told uploaded, as the seed picks, in `cell`, and
@@ -1187,6 +1197,110 @@ async fn gcs_bucket_calls(layout: bucket_cell::gcs_server::Layout) {
         });
         called.await.unwrap();
     }
+}
+
+/// cladefs: board 19236: each simulated host owns its own [`ObjectBucket`] client state (`Turns`
+/// backoff window, failure counters, ratchet, decoded cache, object-ID allocator), just as real
+/// hosts in separate processes do. Cutting one host off GCS so its writes fail repeatedly must not
+/// poison another, unpartitioned host's `Turns` throttle or failure counters.
+#[madsim::test]
+async fn partitioned_host_bucket_failures_do_not_throttle_healthy_host() {
+    use bucket_cell::bucket::{Bucket as _, PutMode};
+    use bucket_cell::object_bucket::Request;
+    let world = gcs_world(bucket_cell::gcs_server::Layout::Zonal);
+    world.faults.set(bucket_cell::faults::Odds::NONE);
+    // Disable BUGGIFY zombie_hold (up to 8 s per put across ~9 fresh-bucket puts) so the latency
+    // bound below isolates cross-host `Turns` throttling instead of random hold rolls.
+    bucket_cell::buggify::disable();
+    let (nodes, _roots) = hosts(2, &world.bucket);
+    let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
+    let handle = madsim::runtime::Handle::current();
+    let mgr = manager();
+
+    // Wait for both hosts to boot cleanly against the healthy GCS node.
+    mgr.spawn(async move {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
+
+    let h1_node = nodes[0].id();
+    let h2_node = nodes[1].id();
+    let h1_before = daemon_on(h1_node)
+        .expect("host 1 booted")
+        .home_bucket()
+        .expect("host 1 home bucket")
+        .stats()
+        .failures(Request::Create);
+
+    // Partition host 2 from GCS and drive 10 failing Create calls on host 2, which pushes host 2's
+    // `Turns` window to `limit = 1, failed >= 8` (5 s backoff) and keeps bumping `window.last`.
+    let cuts = Cuts::default();
+    let _cut = cuts.both_ways(h2_node, world.node);
+    let h2_hammer = handle.get_node(h2_node).unwrap().spawn(async move {
+        let bucket = current_daemon().expect("host 2 daemon").home_bucket().expect("home bucket");
+        for i in 0..10u32 {
+            let err = bucket
+                .put(&format!("probe/partitioned-{i}"), b"x".as_slice().into(), PutMode::Create)
+                .await
+                .unwrap_err();
+            assert_eq!(err, bucket_cell::bucket::Error::Unavailable);
+        }
+    });
+    h2_hammer.await.unwrap();
+
+    let h1_after = daemon_on(h1_node)
+        .expect("host 1 booted")
+        .home_bucket()
+        .expect("host 1 home bucket")
+        .stats()
+        .failures(Request::Create);
+    assert_eq!(
+        h1_after, h1_before,
+        "host 2's partitioned Create failures leaked into host 1's ObjectBucket stats/Turns"
+    );
+
+    // While host 2 remains partitioned and keeps failing Create calls continuously, host 1 must
+    // still create and commit a cell promptly (not wait behind host 2's 5 s `Turns` backoff).
+    let h2_keep_failing = handle.get_node(h2_node).unwrap().spawn(async move {
+        let bucket = current_daemon().expect("host 2 daemon").home_bucket().expect("home bucket");
+        for i in 10..1000u32 {
+            let _ = bucket
+                .put(&format!("probe/partitioned-{i}"), b"x".as_slice().into(), PutMode::Create)
+                .await;
+            madsim::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let h1_write = handle.get_node(h1_node).unwrap().spawn(async move {
+        let g = guest().await;
+        let cell = g.open_new(0, 64 << 20).await.expect("host 1 open_new");
+        let seq = g.next_sequence().await.expect("host 1 next_sequence");
+        g.write(cladefs::ExtentId { cell, sequence: seq }, 0, &block_of(1, seq))
+            .await
+            .expect("host 1 write");
+        g.commit(cladefs::Commit::Uploaded).await.expect("host 1 commit");
+        g.close();
+    });
+    // Without shared `Turns` backoff or BUGGIFY holds, fresh-bucket setup + open_new + commit
+    // takes ~1.5 s (including GCS's 1 s probe rate limit). Under shared `Turns`, host 2's failures
+    // stall each of host 1's ~7 Creates by 5 s (>35 s).
+    madsim::time::timeout(Duration::from_secs(5), h1_write)
+        .await
+        .expect("healthy host 1 was stalled by partitioned host 2")
+        .unwrap();
+    h2_keep_failing.abort();
+
+    // Also verify per-host ObjectBucket handles do not alias the harness's Ratchet.
+    let h1_bucket = daemon_on(h1_node).unwrap().home_bucket().unwrap();
+    let h2_bucket = daemon_on(h2_node).unwrap().home_bucket().unwrap();
+    assert!(
+        !std::ptr::eq(
+            bucket_cell::Bucket::ratchet(&*h1_bucket),
+            bucket_cell::Bucket::ratchet(&*h2_bucket),
+        ),
+        "host 1 and host 2 must not share one ObjectBucket Ratchet"
+    );
 }
 
 /// cladefs: board 16307: the attrition profile, the bucket spacing its writes of one key a second
@@ -2146,7 +2260,13 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
     // a pass compacting nothing is short (doc-27).
     let collector = profile.collector.then(|| collector(&bucket));
     let passes = collector.as_ref().map(|collector| {
-        let bucket = bucket.clone();
+        let collector_ratchet = Arc::new(
+            formats::Ratchet::from_gates(bucket_cell::Bucket::ratchet(&*bucket).snapshot())
+                .expect("valid test bucket ratchet"),
+        );
+        let bucket = Arc::new(
+            bucket.isolated_for_host(collector_ratchet, bucket_cell::bucket::Stopping::default()),
+        );
         collector.spawn(async move {
             for holder in 1..=u64::MAX {
                 let after = madsim::rand::thread_rng().gen_range(100..1000);
@@ -2260,14 +2380,24 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
         // As the seed says: the writer done; or the next round taking the cell as it writes; or
         // its host killed as it writes, drained first now and then, started again a while after.
         let wait = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..3000));
-        // A writer whose host a family's step killed as it wrote (`workloads`) ended, as a writer
-        // whose host dies does: what it was told uploaded is what counts.
-        let ended = |done: Result<Option<u64>, madsim::task::JoinError>| {
-            done.unwrap_or_else(|killed| {
+        // A writer whose host a family's step or a transient boot failure killed as it wrote
+        // ended, as a writer whose host dies does: what it was told uploaded is what counts.
+        // Panics always propagate.
+        enum RoundEnd {
+            Opened(u64),
+            Refused(cladefs::Errno),
+            Cancelled(String),
+        }
+        let ended = |done: Result<Result<u64, cladefs::Errno>, madsim::task::JoinError>| match done
+        {
+            Ok(Ok(opened)) => RoundEnd::Opened(opened),
+            Ok(Err(errno)) => RoundEnd::Refused(errno),
+            Err(killed) => {
+                assert!(killed.is_cancelled(), "round {round}: writer panicked: {killed}");
                 log::info!("round {round}: its writer's host died as it wrote: {killed}");
                 told.died.lock().unwrap().insert(round);
-                None
-            })
+                RoundEnd::Cancelled(killed.to_string())
+            }
         };
         // cladefs: the first round's writer of a run with zombies is waited for: the rounds after
         // may fence every writer before it is told anything (`workloads::zombies::during`), so
@@ -2276,32 +2406,109 @@ async fn attrition_of(profile: Profile) -> Result<(), String> {
             true => Ok((&mut written).await),
             false => madsim::time::timeout(wait, &mut written).await,
         };
-        match waited {
-            Ok(done) => cell = cell.or(ended(done)),
-            Err(_) => {
-                if cell.is_none() {
-                    cell = ended(written.await);
-                    assert!(cell.is_some(), "the first round's writer opened no cell");
-                } else if madsim::rand::thread_rng().gen_bool(0.5) {
-                    if drains && madsim::rand::thread_rng().gen_bool(0.5) {
-                        let within = Duration::from_secs(10);
-                        let drained = node(host).spawn(async move {
-                            match current_daemon() {
-                                Some(daemon) => daemon.drain(within).await,
-                                None => Ok(()),
-                            }
-                        });
-                        log::info!("host {}: drained: {:?}", host + 1, drained.await);
+        if cell.is_none() {
+            let first_done = match waited {
+                Ok(done) => done,
+                Err(_) => written.await,
+            };
+            let mut outcome = ended(first_done);
+            let deadline = madsim::time::Instant::now() + STARTED_WITHIN;
+            loop {
+                let retry_reason = match &outcome {
+                    RoundEnd::Opened(id) => {
+                        cell = Some(*id);
+                        break;
                     }
-                    let down = node_local::kill(nodes[host].id()).await;
-                    told.died.lock().unwrap().insert(round);
-                    // cladefs: its disk lost, as the seed says, as a host replaced is: if down
-                    // still, not started again as it drained by a family's restart.
-                    if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
-                        log::info!("host {}: its disk lost", host + 1);
-                        host_fs::lose(nodes[host].id());
+                    // If the cancelled writer already opened a cell before its host died, keep
+                    // that cell so `told` entries recorded for it stay bound to the same cell
+                    // (review 1573 #6556). Otherwise retry within `STARTED_WITHIN` so a transient
+                    // round-0 boot restart (`exit_and_restart` cancelling `write_round` while
+                    // waiting in `guest()`) recovers, while a persistent boot failure still fails
+                    // hard naming the error (board 19236).
+                    RoundEnd::Cancelled(reason) => {
+                        if let Some(id) = *told.opened.lock().unwrap() {
+                            cell = Some(id);
+                            break;
+                        }
+                        format!("writer cancelled ({reason})")
                     }
-                    killed.push(nodes[host].clone());
+                    // Transient round-0 refusals: temporary disk-limit pressure (`ENOSPC`) or a
+                    // transient bucket/network/drain outage (`EIO`, `EAGAIN`, `ECONNABORTED`,
+                    // `ETIMEDOUT`, `ENOTCONN`; review 1573 #6557). Non-transient refusals (e.g.
+                    // `ENOTSUP`, board 16149; `EINVAL`; `EACCES`; `EROFS`) fail immediately.
+                    RoundEnd::Refused(errno)
+                        if (profile.pressure && *errno == cladefs::Errno::ENOSPC)
+                            || matches!(
+                                *errno,
+                                cladefs::Errno::EIO
+                                    | cladefs::Errno::EAGAIN
+                                    | cladefs::Errno::ECONNABORTED
+                                    | cladefs::Errno::ETIMEDOUT
+                                    | cladefs::Errno::ENOTCONN
+                            ) =>
+                    {
+                        format!("open_new refused ({errno:?})")
+                    }
+                    RoundEnd::Refused(errno) => {
+                        panic!(
+                            "the first round's writer opened no cell: open_new refused ({errno:?})"
+                        );
+                    }
+                };
+                let remaining = deadline.saturating_duration_since(madsim::time::Instant::now());
+                if remaining.is_zero() {
+                    panic!(
+                        "the first round's writer opened no cell within {STARTED_WITHIN:?}: \
+                         last failure: {retry_reason}"
+                    );
+                }
+                madsim::time::sleep(Duration::from_millis(500).min(remaining)).await;
+                if handle.is_exit(nodes[host].id()) {
+                    continue;
+                }
+                let remaining = deadline.saturating_duration_since(madsim::time::Instant::now());
+                if remaining.is_zero() {
+                    panic!(
+                        "the first round's writer opened no cell within {STARTED_WITHIN:?}: \
+                         last failure: {retry_reason}"
+                    );
+                }
+                let retry = node(host).spawn(write_round(None, round, WRITES, told.clone()));
+                match madsim::time::timeout(remaining, retry).await {
+                    Ok(done) => outcome = ended(done),
+                    Err(_) => panic!(
+                        "the first round's writer opened no cell within {STARTED_WITHIN:?}: \
+                         timed out retrying after {retry_reason}"
+                    ),
+                }
+            }
+        } else {
+            match waited {
+                Ok(done) => {
+                    let _ = ended(done);
+                }
+                Err(_) => {
+                    if madsim::rand::thread_rng().gen_bool(0.5) {
+                        if drains && madsim::rand::thread_rng().gen_bool(0.5) {
+                            let within = Duration::from_secs(10);
+                            let drained = node(host).spawn(async move {
+                                match current_daemon() {
+                                    Some(daemon) => daemon.drain(within).await,
+                                    None => Ok(()),
+                                }
+                            });
+                            log::info!("host {}: drained: {:?}", host + 1, drained.await);
+                        }
+                        let down = node_local::kill(nodes[host].id()).await;
+                        told.died.lock().unwrap().insert(round);
+                        // cladefs: its disk lost, as the seed says, as a host replaced is: if down
+                        // still, not started again as it drained by a family's restart.
+                        if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
+                            log::info!("host {}: its disk lost", host + 1);
+                            host_fs::lose(nodes[host].id());
+                        }
+                        killed.push(nodes[host].clone());
+                    }
                 }
             }
         }

@@ -126,7 +126,14 @@ pub(crate) fn during(round: &Round<'_>) -> Vec<madsim::task::JoinHandle<()>> {
     };
     let node = collector_node(round.bucket, number);
     let id = node.id();
-    let passing = node.spawn(passes(round.bucket.clone(), round.cell, round.round, one_cell));
+    let collector_ratchet = Arc::new(
+        formats::Ratchet::from_gates(bucket_cell::Bucket::ratchet(&**round.bucket).snapshot())
+            .expect("valid test bucket ratchet"),
+    );
+    let collector_bucket = Arc::new(
+        round.bucket.isolated_for_host(collector_ratchet, bucket_cell::bucket::Stopping::default()),
+    );
+    let passing = node.spawn(passes(collector_bucket, round.cell, round.round, one_cell));
     let mut tasks = vec![passing];
     if kills {
         let n = round.round;

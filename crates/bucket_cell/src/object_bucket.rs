@@ -50,9 +50,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// A single bucket's objects under a prefix.
 ///
-/// Shares backend, counters, decoded checkpoint cache, object-ID allocator, and ratchet across
-/// clones returned by [`ObjectBucket::for_host`], while allowing each host handle to attach its own
-/// drain [`Stopping`] signal ([`ObjectBucket::with_stopping`]).
+/// [`Clone`] and [`ObjectBucket::for_host`] share backend, counters, decoded checkpoint cache,
+/// object-ID allocator, and ratchet within one host while allowing distinct drain [`Stopping`]
+/// signals ([`ObjectBucket::with_stopping`]). Distinct simulated hosts sharing one underlying
+/// store must use [`ObjectBucket::isolated_for_host`] so per-host client state (`Turns` backoff
+/// windows, failure counters, rate-limit cooldowns, decoded cache, object-ID allocator, and
+/// ratchet) never leaks across hosts (board 19236).
 #[derive(Clone)]
 pub struct ObjectBucket {
     inner: Arc<Inner>,
@@ -368,6 +371,42 @@ impl ObjectBucket {
     /// distinct host drain [`Stopping`] signal.
     pub fn for_host(&self, stopping: Stopping) -> Self {
         Self { inner: Arc::clone(&self.inner), stopping }
+    }
+
+    /// Returns a handle backed by the same underlying object store (`backend`, `pages`, `prefix`,
+    /// `directory`, `file_create`, and rate-limit cooldown duration) with fresh per-host client
+    /// state: independent `Counts` (`Turns` write-failure throttle and failure stats),
+    /// conditional-write probe state, decoded checkpoint cache, object-ID allocator, reactive
+    /// rewrite cooldown map, `ratchet`, and `stopping` signal (board 19236).
+    ///
+    /// `clock` is intentionally shared with the underlying `backend` (`Clock::Served` is updated
+    /// in-place by `Gcs`/HTTP responses on that shared backend handle).
+    ///
+    /// Simulated multi-host worlds (`madsim`) must use this when handing a shared in-memory or
+    /// simulated-GCS store to distinct hosts so one host's network partition or failures cannot
+    /// throttle or mutate another host's bucket client.
+    pub fn isolated_for_host(&self, ratchet: Arc<formats::Ratchet>, stopping: Stopping) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                backend: Arc::clone(&self.inner.backend),
+                pages: self.inner.pages.clone(),
+                prefix: self.inner.prefix.clone(),
+                counts: Counts::default(),
+                honoured: std::sync::atomic::AtomicBool::new(false),
+                probe_gate: tokio::sync::Mutex::new(()),
+                decoded: crate::recovery::Decoded::default(),
+                objectids: crate::objectid::Allocator::new(),
+                rewrites: Rewrites {
+                    cooldown: self.inner.rewrites.cooldown,
+                    ..Rewrites::default()
+                },
+                clock: self.inner.clock.clone(),
+                ratchet,
+                directory: self.inner.directory,
+                file_create: self.inner.file_create.clone(),
+            }),
+            stopping,
+        }
     }
 
     /// cladefs: the bucket `reached` reaches ([`reach`]), spacing its writes of a key as its
