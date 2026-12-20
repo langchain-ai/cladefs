@@ -234,7 +234,9 @@ impl Settling {
         let heads = node.spawn(async move {
             let id = |id| bucket_cell::layout::CellId { tenant: 0, id };
             let child = bucket_cell::head::get(&*bucket, id(child)).await?;
-            let parent = bucket_cell::head::get(&*bucket, id(cell)).await?;
+            // Read the parent trusted (doc-33, board 16711): untrusted `head::get` on a mid-take
+            // parent can surface a late, uncounted state of the fenced epoch.
+            let parent = bucket_cell::states::trusted_waiting(&*bucket, id(cell)).await?;
             Ok::<_, bucket_cell::Error>((child, parent))
         });
         let (child_head, parent) = heads
@@ -1225,32 +1227,11 @@ async fn live_incarnations(healed: &Healed<'_>) -> Result<std::collections::BTre
 async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
     // A collector's node of its own, numbered past the collector family's rounds' (`collector_node`).
     let node = super::collector::collector_node(healed.bucket, 200);
-    // Settle any `cuts` cell left `mid_take()` when a `during` task was aborted or a taker host
-    // died between writing its layout-39 claim record and its first state (doc-33 "No open swap",
-    // board 16817): `fork()` calls `read_trusted`, which refuses a mid-take cell with `Raced`
-    // until the next take completes it.
+    // Settle every live `cuts` cell onto host 1 before `collect_until_quiet` and version checks.
     let cut_cells: std::collections::BTreeSet<u64> =
         forks.cuts.lock().unwrap().iter().map(|cut| cut.cell).collect();
     for cell in cut_cells {
-        let bucket = healed.bucket.clone();
-        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-        let reading = async move { bucket_cell::head::get(&*bucket, id).await };
-        let head = node
-            .spawn(reading)
-            .await
-            .unwrap()
-            .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
-        if let Some(head) = head
-            && head.mid_take()
-        {
-            let token = head.token.max(token_of(100) + 100).saturating_add(1);
-            healed
-                .manager
-                .spawn(crate::try_take(1, cell, token))
-                .await
-                .unwrap()
-                .map_err(|err| format!("mid-take cell {cell} was not settled: {err}"))?;
-        }
+        settle_cut_cell(healed, &node, cell).await?;
     }
     if healed.profile.collector {
         // Hosts lost with their disks, as hosts replaced are, retired as an operator does for
@@ -1293,17 +1274,77 @@ async fn settled(healed: &Healed<'_>, forks: &Forks) -> Result<(), String> {
         })?;
     }
     let cuts = std::mem::take(&mut *forks.cuts.lock().unwrap());
-    eprintln!("versions cut in the family's own cells, each checked: {}", cuts.len());
-    for Cut { cell, version, held, uploaded } in cuts {
-        let bucket = healed.bucket.clone();
-        let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
-        let reading = async move { bucket_cell::head::get(&*bucket, id).await };
-        let head = node
-            .spawn(reading)
+    check_cuts(healed, &node, cuts).await
+}
+
+/// Takes `cell` onto host 1 if it has a live bucket head, at a fencing token above every
+/// `Plan::cut` takeover (`token_of(round) + 100`, boards 16711, 16817): finishes any abandoned
+/// `mid_take()` cell (doc-33 "No open swap") and fences lingering `Plan::cut` burst writers and
+/// in-flight `CreateCell` takeovers.
+async fn settle_cut_cell(
+    healed: &Healed<'_>,
+    node: &madsim::runtime::NodeHandle,
+    cell: u64,
+) -> Result<(), String> {
+    let bucket = healed.bucket.clone();
+    let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let head = node
+        .spawn(async move { bucket_cell::head::get(&*bucket, id).await })
+        .await
+        .unwrap()
+        .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
+    if let Some(head) = head
+        && !head.deleted()
+    {
+        let token = head.token.max(token_of(100) + 100).saturating_add(1);
+        healed
+            .manager
+            .spawn(crate::try_take(1, cell, token))
             .await
             .unwrap()
-            .map_err(|error| format!("cell {cell}'s head, the bucket whole: {error}"))?;
-        let named = head.is_some_and(|head| head.version(version).is_some());
+            .map_err(|err| format!("cut cell {cell} was not settled: {err}"))?;
+    }
+    Ok(())
+}
+
+/// Reads `cell`'s head trusted (doc-33, board 16711): untrusted `head::get` on a mid-take cell can
+/// join the taker's record with a late, uncounted state of the fenced epoch naming a version that
+/// the taker's freeze never carried, causing `ForkCell` (`states::read_trusted`) to answer
+/// `ENOENT`. If `trusted_waiting` gives up with `Error::Raced` (e.g. a cell whose head was absent
+/// during the initial settle loop later entered an abandoned `mid_take()`), settle it on host 1
+/// and re-read trusted.
+async fn trusted_cut_head(
+    healed: &Healed<'_>,
+    node: &madsim::runtime::NodeHandle,
+    cell: u64,
+) -> Result<Option<bucket_cell::layout::Head>, String> {
+    let id = bucket_cell::layout::CellId { tenant: 0, id: cell };
+    let read_once = || {
+        let bucket = healed.bucket.clone();
+        node.spawn(async move { bucket_cell::states::trusted_waiting(&*bucket, id).await })
+    };
+    match read_once().await.unwrap() {
+        Ok(head) => Ok(head),
+        Err(bucket_cell::Error::Raced) => {
+            settle_cut_cell(healed, node, cell).await?;
+            read_once()
+                .await
+                .unwrap()
+                .map_err(|error| format!("cell {cell}'s trusted head, after settle: {error}"))
+        }
+        Err(error) => Err(format!("cell {cell}'s head, the bucket whole: {error}")),
+    }
+}
+
+async fn check_cuts(
+    healed: &Healed<'_>,
+    node: &madsim::runtime::NodeHandle,
+    cuts: Vec<Cut>,
+) -> Result<(), String> {
+    eprintln!("versions cut in the family's own cells, each checked: {}", cuts.len());
+    for Cut { cell, version, held, uploaded } in cuts {
+        let head = trusted_cut_head(healed, node, cell).await?;
+        let named = head.is_some_and(|head| !head.deleted() && head.version(version).is_some());
         if !named {
             if uploaded {
                 return Err(format!(
@@ -1420,4 +1461,231 @@ pub(crate) async fn healed(healed: &Healed<'_>) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Regression test for board 16711: a cell in `mid_take()` can carry a late, uncounted state of
+/// the fenced epoch naming a version that the taker's freeze never carried. Untrusted `head::get`
+/// surfaces that uncounted version while `ForkCell` (`states::read_trusted`) waits for the taker's
+/// first state and returns `ENOENT`. Both `settled()`/`check_cuts()` and `Settling::excused()` must
+/// decide version presence from trusted heads, and `settled()` must fence live (non-mid-take)
+/// `cut_cells` against lingering `Plan::cut` takers as well as settle abandoned `mid_take()` cells.
+#[madsim::test]
+async fn settled_and_excused_read_trusted_heads_across_mid_take_uncounted_states() {
+    use bucket_cell::Bucket as _;
+    use bucket_cell::faults::Odds;
+    use bucket_cell::head::Taking;
+    use bucket_cell::layout::{CellId, EpochState, Version};
+
+    let (bucket, faults) = crate::world();
+    faults.set(Odds::NONE);
+    let (nodes, _roots) = crate::hosts(1, &bucket);
+    let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
+    let mgr = crate::manager();
+    let probe = super::collector::collector_node(&bucket, 202);
+    let told = Arc::new(Told::default());
+    let profile = Profile { collector: false, ..CUTTING };
+
+    // Helper: create a cell on host 1, write one uploaded block, cut one uploaded version, close,
+    // and sync + drop it from host 1 so no background uploader races synthetic state writes.
+    let make_cell_with_version = |tag: u64| {
+        let block = block_of(tag, 1);
+        let written = block.clone();
+        let node = nodes[0].clone();
+        let mgr = mgr.clone();
+        async move {
+            let (cell, version) = node
+                .spawn(async move {
+                    let g = guest().await;
+                    let cell = g.open_new(0, 64 << 20).await.unwrap();
+                    g.write(cladefs::ExtentId { cell, sequence: 1 }, 0, &written).await.unwrap();
+                    g.commit(cladefs::Commit::Uploaded).await.unwrap();
+                    let version = g.make_version().await.unwrap();
+                    g.commit(cladefs::Commit::Uploaded).await.unwrap();
+                    g.close();
+                    (cell, version)
+                })
+                .await
+                .unwrap();
+            mgr.spawn(async move {
+                let mut daemon = crate::connect(1).await;
+                daemon.sync_cell(SyncCellRequest { tenant: 0, cell }).await.unwrap();
+                daemon.drop_cell(DropCellRequest { tenant: 0, cell }).await.unwrap();
+            })
+            .await
+            .unwrap();
+            (cell, version, Blocks::from([(1, block)]))
+        }
+    };
+
+    // Helper: claim the next epoch (leaving the cell mid-take) and write a late uncounted state of
+    // the fenced epoch naming `phantom_version`, returning the taker's EpochState (without the
+    // phantom version) ready to publish once the test wants the take to complete.
+    let enter_mid_take_with_late_uncounted_version =
+        |cell: u64, token: u64, holder: u64, phantom_version: u64| {
+            let bucket = bucket.clone();
+            let probe = probe.clone();
+            async move {
+                probe
+                    .spawn(async move {
+                        let id = CellId { tenant: 0, id: cell };
+                        let read = bucket_cell::head::read(&*bucket, id).await.unwrap();
+                        let prev = read.head().unwrap().expect("live head");
+                        let prev_epoch = prev.epoch;
+                        let (_, prev_n) = prev.state.expect("settled epoch state");
+                        let taking = Taking { holder, token, ..Taking::default() };
+                        let held = bucket_cell::head::take(&*bucket, id, read, &taking)
+                            .await
+                            .unwrap()
+                            .head;
+                        assert_eq!(held.epoch, prev_epoch + 1);
+                        let storage = bucket.ratchet().storage();
+
+                        // Write a late, uncounted state of `prev_epoch` naming `phantom_version`.
+                        let mut late_head = prev.clone();
+                        let at = prev.versions[0].at;
+                        late_head.versions.push(Version {
+                            id: phantom_version,
+                            at,
+                            epoch: prev_epoch,
+                            shared: false,
+                        });
+                        let late_state = EpochState::of(&late_head, prev_epoch, prev_n + 1);
+                        let (_, bytes) = late_state.encode_for_storage(storage).unwrap();
+                        let late_key = bucket_cell::layout::state(id, prev_epoch, prev_n + 1);
+                        bucket_cell::bucket::create(&*bucket, &late_key, bytes).await.unwrap();
+
+                        // Confirm untrusted `head::get` now observes `mid_take()` + `phantom_version`.
+                        let untrusted =
+                            bucket_cell::head::get(&*bucket, id).await.unwrap().unwrap();
+                        assert!(untrusted.mid_take(), "cell must be mid_take()");
+                        assert!(!untrusted.trusted(), "mid_take head must be untrusted");
+                        assert!(
+                            untrusted.version(phantom_version).is_some(),
+                            "untrusted head::get should see the late uncounted version"
+                        );
+
+                        // Prepare the taker's true first state (froze `prev` before the late state).
+                        let taker_state = EpochState::of(&prev, held.epoch, 0);
+                        let (_, taker_bytes) = taker_state.encode_for_storage(storage).unwrap();
+                        let taker_key = bucket_cell::layout::state(id, held.epoch, 0);
+                        (taker_key, taker_bytes)
+                    })
+                    .await
+                    .unwrap()
+            }
+        };
+
+    // 1. `check_cuts()` against a mid-take cell with a late uncounted version whose taker finishes
+    //    without carrying it (exact seed 20261220000716 mechanism).
+    let (cell1, v_real, held1) = make_cell_with_version(4001).await;
+    let v_uncounted = v_real ^ 0x55aa_55aa_55aa_55aa;
+    let (taker_key, taker_bytes) = enter_mid_take_with_late_uncounted_version(
+        cell1,
+        token_of(1) + 100,
+        0xfeed_0002,
+        v_uncounted,
+    )
+    .await;
+    let finish_take = {
+        let bucket = bucket.clone();
+        probe.spawn(async move {
+            madsim::time::sleep(Duration::from_millis(50)).await;
+            bucket_cell::bucket::create(&*bucket, &taker_key, taker_bytes).await.unwrap();
+        })
+    };
+    let healed = Healed {
+        profile: &profile,
+        manager: &mgr,
+        nodes: &nodes,
+        bucket: &bucket,
+        cell: cell1,
+        told: &told,
+    };
+    let cuts = vec![
+        Cut { cell: cell1, version: v_uncounted, held: held1.clone(), uploaded: false },
+        Cut { cell: cell1, version: v_real, held: held1.clone(), uploaded: true },
+    ];
+    let checked = check_cuts(&healed, &probe, cuts).await;
+    finish_take.await.unwrap();
+    checked.expect("check_cuts must use trusted heads and skip uncounted mid-take versions");
+
+    // 2. `Settling::excused()` against a mid-take parent with a late uncounted version (kin bug).
+    let v_uncounted_2 = v_real ^ 0xa55a_a55a_a55a_a55a;
+    let (taker_key_2, taker_bytes_2) = enter_mid_take_with_late_uncounted_version(
+        cell1,
+        token_of(2) + 100,
+        0xfeed_0003,
+        v_uncounted_2,
+    )
+    .await;
+    let finish_take_2 = {
+        let bucket = bucket.clone();
+        probe.spawn(async move {
+            madsim::time::sleep(Duration::from_millis(50)).await;
+            bucket_cell::bucket::create(&*bucket, &taker_key_2, taker_bytes_2).await.unwrap();
+        })
+    };
+    let excused = Settling { synced: false, losses: 0 }
+        .excused((&healed, &probe), (0, cell1 + 10_000), (cell1, v_uncounted_2), Errno::ENOENT)
+        .await;
+    finish_take_2.await.unwrap();
+    excused
+        .expect("Settling::excused must read parent head trusted before refusing a given-up fork");
+
+    // 3. `settled()` fences live (non-mid-take) `cut_cells` past all `Plan::cut` tokens AND
+    //    settles abandoned `mid_take()` cells.
+    let (cell2, v2_real, held2) = make_cell_with_version(4002).await;
+    let (cell3, v3_real, held3) = make_cell_with_version(4003).await;
+    let _abandoned = enter_mid_take_with_late_uncounted_version(
+        cell3,
+        token_of(1) + 100,
+        0xfeed_0004,
+        v3_real ^ 0x1234_5678,
+    )
+    .await;
+    let forks = Forks::default();
+    {
+        let mut cuts = forks.cuts.lock().unwrap();
+        cuts.push(Cut { cell: cell2, version: v2_real, held: held2, uploaded: true });
+        cuts.push(Cut { cell: cell3, version: v3_real, held: held3, uploaded: true });
+    }
+    settled(&healed, &forks)
+        .await
+        .expect("settled must settle both live and abandoned mid-take cut cells");
+    let cell2_head = {
+        let bucket = bucket.clone();
+        probe
+            .spawn(async move {
+                bucket_cell::states::trusted_waiting(&*bucket, CellId { tenant: 0, id: cell2 })
+                    .await
+                    .unwrap()
+                    .unwrap()
+            })
+            .await
+            .unwrap()
+    };
+    assert!(
+        cell2_head.token > token_of(100) + 100,
+        "settled() must fence live cut cells past Plan::cut tokens (got token={})",
+        cell2_head.token
+    );
+
+    // 4. `check_cuts()` directly against an abandoned `mid_take()` cell (e.g. a cell whose head
+    //    was absent during the initial settle loop and later left mid-take): `trusted_cut_head`
+    //    settles on `Error::Raced` and verifies the carried version.
+    let (cell4, v4_real, held4) = make_cell_with_version(4004).await;
+    let _abandoned4 = enter_mid_take_with_late_uncounted_version(
+        cell4,
+        token_of(1) + 100,
+        0xfeed_0005,
+        v4_real ^ 0x8765_4321,
+    )
+    .await;
+    check_cuts(
+        &healed,
+        &probe,
+        vec![Cut { cell: cell4, version: v4_real, held: held4, uploaded: true }],
+    )
+    .await
+    .expect("check_cuts must settle an abandoned mid-take cell on Error::Raced");
 }
