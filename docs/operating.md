@@ -1059,10 +1059,9 @@ Reads fetch lazily from the bucket and part cache.
 
 Expose a `CELL_KIND_DISK` cell (live writable, live read-only, or an immutable version)
 over 9P2000.L (`Serve9p` / `Stop9p` / `List9pExports`) or NFSv4
-(`ServeNfs` / `StopNfs` / `ListNfsExports`) through sandboxed in-process `unkernel` Wasm/Linux
-workers sharing the daemon's DAX page cache. Configure `[serve_9p]` / `[serve_nfs]` (`enabled =
-true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel`/`initrd`, `max_connections`,
-`threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
+(`ServeNfs` / `StopNfs` / `ListNfsExports`) through sandboxed `cladefs-unkernel-dax` subprocesses. Configure `[serve_9p]` / `[serve_nfs]`
+(`enabled = true`, `listen`, optional mTLS `tls_dir`, guest binary, `kernel` pointing to the
+helper executable, `max_connections`, `threads`). Helper CLI commands: `cladefsctl serve-9p|stop-9p|list-9p|mount-9p` and
 `serve-nfs|stop-nfs|list-nfs|mount-nfs`.
 
 A named version is always read-only. Mounts, 9P and NFS exports share one
@@ -1074,6 +1073,75 @@ The daemon retires old readers at restart. If its disk is permanently
 lost, verify that the old host has stopped before using
 `DecommissionHost` for that incarnation. A network timeout alone is
 insufficient.
+
+#### Measuring small writes on a disposable NFS export
+
+Use an isolated Linux test host with root, XFS tools, and an NFSv4.1 client. The benchmark
+creates and deletes a 10 GiB disk cell. The export uses plaintext loopback TCP; do not run it on a
+shared host. Build the NFS guest binary separately from the host helper and daemon:
+
+```sh
+bazel build --config=musl-aarch64 //crates/cladefs_nfs_guest:cladefs-nfsd
+install -Dm755 bazel-bin/crates/cladefs_nfs_guest/cladefs-nfsd /opt/rwx/cladefs-nfsd
+bazel build //gpl:cladefs-unkernel-dax //crates/cladefs:cladefsd //crates/cladefs:cladefsctl //scripts:bench-nfs-rwx
+install -Dm755 bazel-bin/gpl/cladefs-unkernel-dax /opt/rwx/cladefs-unkernel-dax
+```
+
+Point a local test daemon at its own test bucket. The daemon builds the initrd from the guest binary.
+
+```toml
+[serve_nfs]
+enabled = true
+listen = "127.0.0.1:0"
+guest_nfsd_bin = "/opt/rwx/cladefs-nfsd"
+kernel = "/opt/rwx/cladefs-unkernel-dax"
+```
+
+Start the daemon, then run from the checkout with its control socket:
+
+```sh
+export PATH="$PWD/bazel-bin/crates/cladefs:$PATH"
+export CLADEFSD_GRPC=/run/cladefsd/control.sock
+for n in 1 3 10; do
+  bazel-bin/scripts/bench-nfs-rwx --local-control /tmp --writers "$n" || exit 1
+  bazel-bin/scripts/bench-nfs-rwx --cladefs --writers "$n" || exit 1
+done
+```
+
+For WAL-backed NFS writes, use a test bucket at storage version 7 or later and configure
+a [durable managed disk](#durable-volume-walvolume-placement-and-recovery) before starting
+the daemon. Pass `--wal` with `--cladefs` to sync the imported image, drop only its local
+copy, then take it with `--fsync wal`. Keep the volume for recovery. Guest flushes use the
+cell’s fsync policy. Use `cladefsctl sync` for a bucket barrier.
+
+For a WAL reopen regression, run:
+
+```sh
+bazel-bin/scripts/bench-nfs-rwx --cladefs --wal --single-mount --writers 3 --samples 5 --reopen-cycles 6
+```
+
+Before timing, each cycle writes and fsyncs a distinct file, stops the export and immediately
+re-exports it without an intervening control-plane sync. Every reopen checks all prior files.
+The first WAL barrier needs a verified starting epoch even when the previous export uploaded
+everything and detached its WAL. WAL opens therefore finish counting the recovered bucket
+state before serving writes, instead of counting it in the background.
+
+The probe fails on a counter mismatch. Separate caches on one client can return different
+counter values even when workers use `flock`. A failed run does not establish the cause;
+repeat on independent clients before relying on cross-client locking.
+
+Each JSON line reports aggregate operations/s and per-operation latency for exclusive file
+creation, 4 KiB write through close, and 4 KiB write with file fsync through close. These are
+new files, not overwrites. The last case does not fsync the parent directory or measure remote
+bucket persistence. The final cell sync after stopping the export is timed separately.
+
+By default, each writer uses a distinct mount with a separate cache on **one Linux client
+kernel**. Use `--single-mount` to share one mount and cache among all writers. The default
+exercises concurrent writes, locked increments and cross-mount reads, not distinct VM identities
+or network placement. After clean unmount, stop and sync, a new export must return every file
+and the expected counter. This is not a crash recovery test. Run on a disposable host: a hard
+NFS mount can block if the server fails. The probe prints the temporary cell ID to stderr for
+cleanup if interrupted.
 
 ### 4. SQLite loadable extension (`libsqlite_cladefs_ext.so`)
 

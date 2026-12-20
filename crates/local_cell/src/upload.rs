@@ -4838,10 +4838,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // of its cells into new cells take, filled off this path (TASK-411.4).
         kms.refill(cell);
         let keys = keys::ring(&**bucket, &cell_keys, cell, &held.head, true).await?;
-        // cladefs: open lazily (doc-33 Take steps 3-5, board 16161), its first state counted in the
-        // background, only if this host's local cell dir holds nothing un-uploaded and `head.wal`
-        // is unset.
-        let lazy = !(held.head.wal.is_some()
+        let needs_wal_prefix = self.options.fsync == bucket_cell::layout::Fsync::Wal
+            || held.head.level == Some(bucket_cell::layout::Fsync::Wal)
+            || held.head.wal.is_some();
+        let lazy = !(needs_wal_prefix
             || (recovering.has_wal() && bucket_cell::rules().wal_acks_after_state));
         let open = match lazy {
             true => bucket_cell::writer::Open::Lazy,
