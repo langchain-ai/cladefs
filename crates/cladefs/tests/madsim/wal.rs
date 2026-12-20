@@ -867,7 +867,9 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults, _) = world_spaced(GCS_REWRITE_EVERY);
     faults.set(bucket_cell::faults::Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal().with_wal_detach_idle_secs(2));
+    const DETACH_IDLE: Duration = Duration::from_secs(2);
+    let (nodes, _roots) =
+        hosts_keeping(2, &bucket, Kept::wal().with_wal_detach_idle_secs(DETACH_IDLE.as_secs()));
     let handle = madsim::runtime::Handle::current();
     let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
     let mgr = manager();
@@ -937,7 +939,14 @@ async fn wal_cold_catchup_detaches_while_open_under_gcs_spacing() {
 
     // Even though the guest is STILL holding the cell open, background maybe_detach respects
     // GCS_REWRITE_EVERY and clears head.wal to None!
-    wait_head_wal_cleared(&bucket, cell, Duration::from_secs(10)).await.unwrap();
+    // Account for the idle wait, up to two BUGGIFY ZOMBIE_HOLDs (checkpoint's state write holding
+    // `writer.held` plus `set_wal(None)`'s head swap), GCS spacing, and 1 s scheduling slack
+    // (board 19182, same ZOMBIE_HOLD accounting as board 17463's `drained_within`).
+    let detach_within = DETACH_IDLE
+        + GCS_REWRITE_EVERY
+        + 2 * bucket_cell::object_bucket::ZOMBIE_HOLD
+        + Duration::from_secs(1);
+    wait_head_wal_cleared(&bucket, cell, detach_within).await.unwrap();
 
     // Foreign Host 2 can now take the cell cleanly!
     mgr.spawn(async move {
