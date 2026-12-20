@@ -669,8 +669,9 @@ impl Credit {
                 }
             }
             tokio::select! {
-                _ = done_wait => {}
+                biased;
                 _ = gen_wait => {}
+                _ = done_wait => {}
             }
         }
     }

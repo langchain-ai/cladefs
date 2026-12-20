@@ -1402,9 +1402,10 @@ fn start_bucket_warm(
             }
         };
         tokio::select! {
-            res = warm => res,
+            biased;
             _ = draining.wait_for(|&d| d) => Ok(()),
             _ = cancelled => Ok(()),
+            res = warm => res,
         }
     });
     BucketWarmTask { cancel: Some(cancel_tx), handle: Some(handle) }

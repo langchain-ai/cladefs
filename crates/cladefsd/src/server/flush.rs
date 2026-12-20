@@ -97,8 +97,9 @@ impl FlushWait for RealFlushWait {
         stopped: &mut tokio::sync::oneshot::Receiver<()>,
     ) -> bool {
         tokio::select! {
-            () = ordered => true,
+            biased;
             _ = stopped => false,
+            () = ordered => true,
         }
     }
 }

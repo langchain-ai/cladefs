@@ -625,6 +625,7 @@ impl Incoming {
         self.flights.push(Flight { index, start, reply });
         Some(async move {
             tokio::select! {
+                biased;
                 _ = tx.closed() => false,
                 response = Self::fetch(client, request) => tx.send(response).is_ok(),
             }

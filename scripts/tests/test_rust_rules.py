@@ -41,6 +41,7 @@ host_fs::read(path)?;
 std::thread::spawn(f);
 bucket::list(bucket, &layout::origin(parent, at));
 Command::new("mke2fs").spawn();
+tokio::select! { _ = a => {} _ = b => {} }
 """
         seen = set()
         for crate in ("cladefsd", "cladefs_core", "cladefs_wire", "unkernel_host", "cladefs_gofer"):
@@ -52,7 +53,8 @@ Command::new("mke2fs").spawn();
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
                             "silent-fallback", "process-wide-static", "unseeded-rand",
-                            "madsim-tempfile", "flat-refs-list", "unconfined-spawn"}
+                            "madsim-tempfile", "unbiased-select", "flat-refs-list",
+                            "unconfined-spawn"}
                 expected.add("off-host-fs")
                 expected.add("async-host-fs")
                 if crate == "cladefsd":
@@ -745,6 +747,65 @@ class FlatRefsList(unittest.TestCase):
                 (7, "flat-refs-list"),
                 (10, "flat-refs-list"),
             ])
+
+
+class UnbiasedSelect(unittest.TestCase):
+    """board 16572: unbiased tokio::select! / futures::select! breaks madsim determinism."""
+
+    def hits(self, path, source):
+        with mock.patch.object(rules, "simulated_crates", return_value={"bucket_cell", "cladefsd"}):
+            return [m.line for m in rules.unbiased_select(Path(path), textwrap.dedent(source))]
+
+    def test_flags_unbiased_and_allows_biased_or_justified(self):
+        self.assertEqual(self.hits("crates/bucket_cell/src/gcs/write.rs", """\
+            async fn f() {
+                tokio::select! {
+                    a = one() => a,
+                    b = two() => b,
+                }
+                tokio::select! {
+                    biased;
+                    a = one() => a,
+                    b = two() => b,
+                }
+                tokio::select! {
+                    // comment before biased
+                    biased;
+                    a = one() => a,
+                }
+                tokio::select! { biased; a = one() => a, }
+                futures::select! {
+                    a = one() => a,
+                }
+                futures_util::select! {
+                    a = one() => a,
+                }
+                tokio::select!
+                {
+                    a = one() => a,
+                }
+                futures::select_biased! {
+                    a = one() => a,
+                }
+                // outside the simulation: host CLI only.
+                tokio::select! {
+                    a = one() => a,
+                }
+            }
+            """), [2, 17, 20, 23])
+
+    def test_scope_checks_madsim_tests_and_skips_unit_tests_and_bins(self):
+        src = "tokio::select! { _ = a => {} _ = b => {} }\n"
+        self.assertEqual(self.hits("crates/cladefs/tests/madsim.rs", src), [1])
+        self.assertEqual(self.hits("crates/cladefs/tests/cells.rs", src), [])
+        self.assertEqual(self.hits("crates/bucket_cell/src/bin/cladefs-gc.rs", src), [])
+        self.assertEqual(self.hits("crates/machined/src/main.rs", src), [])
+        self.assertEqual(self.hits("crates/cladefsd/src/x.rs", """\
+            #[cfg(test)]
+            mod tests {
+                async fn f() { tokio::select! { _ = a => {} _ = b => {} } }
+            }
+            """), [])
 
 
 if __name__ == "__main__":

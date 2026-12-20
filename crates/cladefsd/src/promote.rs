@@ -558,6 +558,7 @@ async fn precopy_loop(
             break;
         }
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
             _ = crate::drain::started(&daemon) => break,
             _ = tokio::time::sleep(PRECOPY_INTERVAL) => {}

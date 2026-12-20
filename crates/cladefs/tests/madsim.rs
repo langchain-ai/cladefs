@@ -1679,15 +1679,19 @@ impl Profile {
             forks: rng.gen_bool(0.3),
             collector_dies: rng.gen_bool(0.3),
             gcs: rng.gen_bool(0.3),
-            // Drawn last, so that the draws before it are as they were.
+            // New draws go at the end so earlier seeds keep their draws before them.
             large: rng.gen_bool(0.3),
-            grpc_gcs: None,
             disk_latency: if rng.gen_bool(0.3) {
                 host_fs::faults::Latency::NVME
             } else {
                 host_fs::faults::Latency::NONE
             },
             cleanup: rng.gen_bool(0.3),
+            grpc_gcs: match rng.gen_range(0..10) {
+                0 => Some(bucket_cell::gcs_server::Layout::Regional),
+                1 => Some(bucket_cell::gcs_server::Layout::Zonal),
+                _ => None,
+            },
         };
         eprintln!("swarm: {profile:?}");
         profile

@@ -660,8 +660,9 @@ async fn serve(
         let res = {
             let serving = router.serve(listening);
             tokio::select! {
-                served = serving => served.map_err(std::io::Error::other),
+                biased;
                 () = crate::drain::started(&daemon) => Ok(()),
+                served = serving => served.map_err(std::io::Error::other),
             }
         };
         drop(accepting);

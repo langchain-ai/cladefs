@@ -695,12 +695,13 @@ pub(super) fn spawn_drainer_parked_closer(
                 return;
             }
             tokio::select! {
-                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
+                biased;
                 res = drained.changed() => {
                     if res.is_err() || *drained.borrow() {
                         return;
                     }
                 }
+                _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {}
             }
             if weak_held.upgrade().is_none() || *drained.borrow() {
                 return;
