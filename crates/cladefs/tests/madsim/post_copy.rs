@@ -1849,3 +1849,696 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     assert!(final_b.swaps > swaps_live_b);
     assert_eq!(final_b.wal, None);
 }
+
+async fn write_ephemeral_cell(
+    host: &madsim::runtime::NodeHandle,
+    mgr: &madsim::runtime::NodeHandle,
+    tag: u64,
+) -> (u64, u64) {
+    let (parent, child) = fork_ephemeral(host, mgr).await.unwrap();
+    let id = CellId { tenant: 0, id: child };
+    host.spawn(async move {
+        let g = guest().await;
+        assert_eq!(g.open_cell(id).await.unwrap(), child);
+        g.write(cladefs::ExtentId { cell: child, sequence: 1 }, 0, &block_of(tag, 1))
+            .await
+            .unwrap();
+        g.commit(cladefs::Commit::Uploaded).await.unwrap();
+        g.close();
+    })
+    .await
+    .unwrap();
+    (parent, child)
+}
+
+async fn verify_ephemeral_cell(
+    host: &madsim::runtime::NodeHandle,
+    parent: u64,
+    child: u64,
+    tag: u64,
+) {
+    let id = CellId { tenant: 0, id: child };
+    host.spawn(async move {
+        let g = guest().await;
+        assert_eq!(g.open_cell(id).await.unwrap(), child);
+        for (cell_id, expected_tag) in [(parent, 99u64), (child, tag)] {
+            let data =
+                g.read(cladefs::ExtentId { cell: cell_id, sequence: 1 }, 0, 4096).await.unwrap();
+            assert!(data == block_of(expected_tag, 1), "wrong extent {cell_id}/1");
+        }
+        g.close();
+    })
+    .await
+    .unwrap();
+}
+
+async fn host_incarnation(node: &madsim::runtime::NodeHandle) -> u64 {
+    node.spawn(async {
+        let d = serving().await;
+        cladefs::ephemeral_host::host_on(d.host()).unwrap().incarnation()
+    })
+    .await
+    .unwrap()
+}
+
+fn handover_stage_path(
+    disk_root: &std::path::Path,
+    group: [u8; 16],
+    cell: u64,
+) -> std::path::PathBuf {
+    disk_root.join("cells").join(base32_id::Padded(0).to_string()).join(format!(
+        ".handover-{:032x}-{:016x}",
+        u128::from_le_bytes(group),
+        cell
+    ))
+}
+
+fn final_cell_path(disk_root: &std::path::Path, cell: u64) -> std::path::PathBuf {
+    disk_root
+        .join("cells")
+        .join(base32_id::Padded(0).to_string())
+        .join(base32_id::Padded(cell).to_string())
+}
+
+// Board 19193: multi-member handover [persistent coordinator, ephemeral follower] interrupted after
+// `Decision::Accept` and followed by a destination restart must preserve and install the ephemeral
+// follower on boot, defer bucket settlement while the persistent coordinator is still staged, and
+// allow retry to succeed without source access.
+#[madsim::test]
+async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_restart() {
+    use cladefs::cladefsd::{
+        control::proto::ReceiveCellHandoverRequest,
+        migration::{TargetFault, target_fault},
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::ephemeral(2) });
+    let mgr = manager();
+    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    let source_inc = host_incarnation(&nodes[0]).await;
+    let target_inc = host_incarnation(&nodes[1]).await;
+
+    let persistent = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
+    let (p_seq, barrier) = paused_writer(&nodes[0], persistent, cladefs::Commit::Ordered).await;
+    let (e_parent, ephemeral) = write_ephemeral_cell(&nodes[0], &mgr, 42).await;
+    assert!(
+        persistent < ephemeral,
+        "persistent cell ({persistent}) must be coordinator ahead of ephemeral follower ({ephemeral})"
+    );
+
+    let plan = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![0x61; 32],
+        cells: vec![
+            HandoverCell {
+                cell: persistent,
+                source_token: 10,
+                committed: barrier.committed,
+                writer_epoch: barrier.writer_epoch,
+                target_token: 12,
+                target_wal: wal.to_vec(),
+                ..Default::default()
+            },
+            HandoverCell {
+                cell: ephemeral,
+                source_incarnation: source_inc,
+                target_incarnation: target_inc,
+                ..Default::default()
+            },
+        ],
+    };
+
+    let plan_start = plan.clone();
+    let digests = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan_start),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests
+        })
+        .await
+        .unwrap();
+
+    nodes[1]
+        .spawn(async {
+            target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
+        })
+        .await
+        .unwrap();
+    let req = ReceiveCellHandoverRequest {
+        plan: Some(plan.clone()),
+        peer: peer(1).to_string(),
+        digests: digests.clone(),
+    };
+    mgr.spawn(async move {
+        let err = connect(2).await.receive_cell_handover(req).await.unwrap_err();
+        assert!(err.message().contains("interrupted after acceptance"), "{err}");
+    })
+    .await
+    .unwrap();
+
+    let p_id = CellId { tenant: 0, id: persistent };
+    let e_id = CellId { tenant: 0, id: ephemeral };
+    let p_head = head::get(&*bucket, p_id).await.unwrap().unwrap();
+    let e_head = head::get(&*bucket, e_id).await.unwrap().unwrap();
+    let group_id = p_head.transfer.as_ref().unwrap().group();
+    assert_eq!(p_head.transfer.as_ref().unwrap().decision(), Some(Decision::Accept));
+    assert_eq!(e_head.transfer.as_ref().unwrap().decision(), None);
+    assert_eq!(e_head.transfer.as_ref().unwrap().target_incarnation(), target_inc);
+
+    kill_down(nodes[0].id()).await;
+    restart_host(nodes[1].id()).await;
+    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+    let dst_disk = wal_dir(&roots[1]);
+    let e_stage = handover_stage_path(&dst_disk, group_id, ephemeral);
+    let e_final = final_cell_path(&dst_disk, ephemeral);
+    let p_stage = handover_stage_path(&dst_disk, group_id, persistent);
+    nodes[1]
+        .spawn(async move {
+            serving().await;
+            assert!(
+                !host_fs::aio::exists(&e_stage).await.unwrap(),
+                "ephemeral stage still present"
+            );
+            assert!(
+                host_fs::aio::exists(&e_final).await.unwrap(),
+                "ephemeral follower lost during boot recovery"
+            );
+            assert!(
+                host_fs::aio::exists(&p_stage).await.unwrap(),
+                "persistent coordinator stage must remain for retry install"
+            );
+        })
+        .await
+        .unwrap();
+
+    // Persistent coordinator is still staged, so boot must NOT settle the group prematurely.
+    let p_after_boot = head::get(&*bucket, p_id).await.unwrap().unwrap();
+    assert_eq!(p_after_boot.transfer.as_ref().unwrap().decision(), Some(Decision::Accept));
+
+    // Retry must succeed using only the destination's local disk (source is dead & unreachable).
+    let retry_req =
+        ReceiveCellHandoverRequest { plan: Some(plan), peer: "10.0.0.99:7001".into(), digests };
+    mgr.spawn(async move {
+        let mut target = connect(2).await;
+        let first = target.receive_cell_handover(retry_req.clone()).await.unwrap().into_inner();
+        let second = target.receive_cell_handover(retry_req).await.unwrap().into_inner();
+        assert_eq!(first.receipt, second.receipt);
+        assert_eq!((second.transferred_bytes, second.reused_bytes), (0, 0));
+    })
+    .await
+    .unwrap();
+
+    let p_settled = head::get(&*bucket, p_id).await.unwrap().unwrap();
+    assert!(p_settled.transfer.is_none());
+    assert_eq!(p_settled.token, 12);
+    assert_eq!(p_settled.wal, Some(wal));
+    let e_settled = head::get(&*bucket, e_id).await.unwrap().unwrap();
+    assert!(e_settled.transfer.is_none());
+    assert_eq!(e_settled.ephemeral_owner, Some(target_inc));
+
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(p_id).await.unwrap();
+            assert!(
+                g.read(cladefs::ExtentId { cell: persistent, sequence: p_seq }, 0, 4096)
+                    .await
+                    .unwrap()
+                    == block_of(77, p_seq)
+            );
+            g.close();
+        })
+        .await
+        .unwrap();
+    verify_ephemeral_cell(&nodes[1], e_parent, ephemeral, 42).await;
+}
+
+// Board 19193: both `[ephemeral coordinator, ephemeral follower]` and
+// `[ephemeral coordinator, persistent follower]` survive `TargetFault::AfterAccept` + destination
+// restart intact regardless of directory scan order.
+#[madsim::test]
+async fn multi_member_ephemeral_group_survives_after_accept_restart() {
+    use cladefs::cladefsd::{
+        control::proto::ReceiveCellHandoverRequest,
+        migration::{TargetFault, target_fault},
+    };
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, roots) =
+        hosts_keeping(2, &bucket, Kept { wal: true, extra_rw_disks: 1, ..Kept::ephemeral(2) });
+    let mgr = manager();
+    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    let source_inc = host_incarnation(&nodes[0]).await;
+    let target_inc = host_incarnation(&nodes[1]).await;
+    let dst_disk0 = wal_dir(&roots[1]).join("disk0");
+    let dst_disk1 = wal_dir(&roots[1]).join("disk1");
+
+    // Part A: [ephemeral coordinator, ephemeral follower].
+    let (p1, e1) = write_ephemeral_cell(&nodes[0], &mgr, 31).await;
+    let (p2, e2) = write_ephemeral_cell(&nodes[0], &mgr, 32).await;
+    assert!(e1 < e2);
+    let plan_ee = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![0x62; 32],
+        cells: vec![
+            HandoverCell {
+                cell: e1,
+                source_incarnation: source_inc,
+                target_incarnation: target_inc,
+                ..Default::default()
+            },
+            HandoverCell {
+                cell: e2,
+                source_incarnation: source_inc,
+                target_incarnation: target_inc,
+                ..Default::default()
+            },
+        ],
+    };
+    let plan_ee_start = plan_ee.clone();
+    let digests_ee = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan_ee_start),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests
+        })
+        .await
+        .unwrap();
+    nodes[1]
+        .spawn(async {
+            target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
+        })
+        .await
+        .unwrap();
+    let req_ee = ReceiveCellHandoverRequest {
+        plan: Some(plan_ee.clone()),
+        peer: peer(1).to_string(),
+        digests: digests_ee.clone(),
+    };
+    mgr.spawn(async move {
+        let err = connect(2).await.receive_cell_handover(req_ee).await.unwrap_err();
+        assert!(err.message().contains("interrupted after acceptance"), "{err}");
+    })
+    .await
+    .unwrap();
+    let id1 = CellId { tenant: 0, id: e1 };
+    let id2 = CellId { tenant: 0, id: e2 };
+    let h1 = head::get(&*bucket, id1).await.unwrap().unwrap();
+    let h2 = head::get(&*bucket, id2).await.unwrap().unwrap();
+    let group_ee = h1.transfer.as_ref().unwrap().group();
+    assert_eq!(h1.transfer.as_ref().unwrap().decision(), Some(Decision::Accept));
+    assert_eq!(h2.transfer.as_ref().unwrap().decision(), None);
+
+    // Place follower `e2` on disk-0 and coordinator `e1` on disk-1 so `recover_all_boot_staging`
+    // deterministically visits the follower BEFORE the coordinator on every seed.
+    {
+        let (d0, d1) = (dst_disk0.clone(), dst_disk1.clone());
+        nodes[1]
+            .spawn(async move {
+                for (cell, want_disk, other_disk) in [(e2, &d0, &d1), (e1, &d1, &d0)] {
+                    let want = handover_stage_path(want_disk, group_ee, cell);
+                    let other = handover_stage_path(other_disk, group_ee, cell);
+                    if !host_fs::aio::exists(&want).await.unwrap() {
+                        assert!(host_fs::aio::exists(&other).await.unwrap());
+                        host_fs::aio::create_dir_all_durably(want.parent().unwrap()).await.unwrap();
+                        host_fs::aio::rename(&other, &want).await.unwrap();
+                        host_fs::aio::sync_dir(want.parent().unwrap()).await.unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+    }
+
+    restart_host(nodes[1].id()).await;
+    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+    let s1 = handover_stage_path(&dst_disk1, group_ee, e1);
+    let s2 = handover_stage_path(&dst_disk0, group_ee, e2);
+    let f1 = final_cell_path(&dst_disk1, e1);
+    let f2 = final_cell_path(&dst_disk0, e2);
+    nodes[1]
+        .spawn(async move {
+            serving().await;
+            assert!(!host_fs::aio::exists(&s1).await.unwrap());
+            assert!(!host_fs::aio::exists(&s2).await.unwrap());
+            assert!(host_fs::aio::exists(&f1).await.unwrap(), "ephemeral coordinator missing");
+            assert!(host_fs::aio::exists(&f2).await.unwrap(), "ephemeral follower missing");
+        })
+        .await
+        .unwrap();
+
+    // All members are ephemeral and installed on boot, so boot recovery settles the group once.
+    for id in [id1, id2] {
+        let settled = head::get(&*bucket, id).await.unwrap().unwrap();
+        assert!(settled.transfer.is_none(), "expected {id} transfer settled on boot");
+        assert_eq!(settled.ephemeral_owner, Some(target_inc));
+    }
+    let retry_ee = ReceiveCellHandoverRequest {
+        plan: Some(plan_ee),
+        peer: "10.0.0.99:7001".into(),
+        digests: digests_ee,
+    };
+    mgr.spawn(async move {
+        connect(2).await.receive_cell_handover(retry_ee).await.unwrap();
+    })
+    .await
+    .unwrap();
+    verify_ephemeral_cell(&nodes[1], p1, e1, 31).await;
+    verify_ephemeral_cell(&nodes[1], p2, e2, 32).await;
+
+    // Part B: [ephemeral coordinator, persistent follower].
+    let (p3_parent, e3) = write_ephemeral_cell(&nodes[0], &mgr, 33).await;
+    let p3 = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
+    let (p3_seq, p3_barrier) = paused_writer(&nodes[0], p3, cladefs::Commit::Ordered).await;
+    assert!(e3 < p3, "ephemeral cell ({e3}) must be coordinator ahead of persistent ({p3})");
+    let plan_ep = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![0x63; 32],
+        cells: vec![
+            HandoverCell {
+                cell: e3,
+                source_incarnation: source_inc,
+                target_incarnation: target_inc,
+                ..Default::default()
+            },
+            HandoverCell {
+                cell: p3,
+                source_token: 10,
+                committed: p3_barrier.committed,
+                writer_epoch: p3_barrier.writer_epoch,
+                target_token: 12,
+                target_wal: wal.to_vec(),
+                ..Default::default()
+            },
+        ],
+    };
+    let plan_ep_start = plan_ep.clone();
+    let digests_ep = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan_ep_start),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests
+        })
+        .await
+        .unwrap();
+    nodes[1]
+        .spawn(async {
+            target_fault(serving().await.as_ref(), Some(TargetFault::AfterAccept));
+        })
+        .await
+        .unwrap();
+    let req_ep = ReceiveCellHandoverRequest {
+        plan: Some(plan_ep.clone()),
+        peer: peer(1).to_string(),
+        digests: digests_ep.clone(),
+    };
+    mgr.spawn(async move {
+        let err = connect(2).await.receive_cell_handover(req_ep).await.unwrap_err();
+        assert!(err.message().contains("interrupted after acceptance"), "{err}");
+    })
+    .await
+    .unwrap();
+    let id_e3 = CellId { tenant: 0, id: e3 };
+    let id_p3 = CellId { tenant: 0, id: p3 };
+    let group_ep = head::get(&*bucket, id_e3).await.unwrap().unwrap().transfer.unwrap().group();
+
+    kill_down(nodes[0].id()).await;
+    restart_host(nodes[1].id()).await;
+    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+    let (d0, d1) = (dst_disk0.clone(), dst_disk1.clone());
+    nodes[1]
+        .spawn(async move {
+            serving().await;
+            let e3_exists = host_fs::aio::exists(&final_cell_path(&d0, e3)).await.unwrap()
+                || host_fs::aio::exists(&final_cell_path(&d1, e3)).await.unwrap();
+            let p3_stage_exists =
+                host_fs::aio::exists(&handover_stage_path(&d0, group_ep, p3)).await.unwrap()
+                    || host_fs::aio::exists(&handover_stage_path(&d1, group_ep, p3)).await.unwrap();
+            assert!(e3_exists, "ephemeral coordinator missing after boot");
+            assert!(p3_stage_exists, "persistent follower stage missing after boot");
+        })
+        .await
+        .unwrap();
+    // Persistent follower `p3` is still staged, so boot must NOT settle `e3` early.
+    assert_eq!(
+        head::get(&*bucket, id_e3).await.unwrap().unwrap().transfer.unwrap().decision(),
+        Some(Decision::Accept)
+    );
+    let retry_ep = ReceiveCellHandoverRequest {
+        plan: Some(plan_ep),
+        peer: "10.0.0.99:7001".into(),
+        digests: digests_ep,
+    };
+    mgr.spawn(async move {
+        connect(2).await.receive_cell_handover(retry_ep).await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        head::get(&*bucket, id_e3).await.unwrap().unwrap().ephemeral_owner,
+        Some(target_inc)
+    );
+    assert_eq!(head::get(&*bucket, id_p3).await.unwrap().unwrap().token, 12);
+    verify_ephemeral_cell(&nodes[1], p3_parent, e3, 33).await;
+    nodes[1]
+        .spawn(async move {
+            let g = guest().await;
+            g.open_cell(id_p3).await.unwrap();
+            assert!(
+                g.read(cladefs::ExtentId { cell: p3, sequence: p3_seq }, 0, 4096).await.unwrap()
+                    == block_of(77, p3_seq)
+            );
+            g.close();
+        })
+        .await
+        .unwrap();
+}
+
+// Board 19193: boot recovery preserves undecided (`decision == None`) ephemeral `.handover-*`
+// staging directories (both coordinator and follower) and drops explicitly aborted
+// (`Decision::Abort`) ones (both coordinator and follower).
+#[madsim::test]
+async fn boot_staging_preserves_undecided_and_drops_aborted_ephemeral_groups() {
+    use cladefs::cladefsd::control::proto::ReceiveCellHandoverRequest;
+    let (bucket, gate) = world();
+    gate.set(Odds::NONE);
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
+    let mgr = manager();
+    let source_inc = host_incarnation(&nodes[0]).await;
+    let target_inc = host_incarnation(&nodes[1]).await;
+
+    // 1. Undecided 3-cell ephemeral group: corrupting the 3rd digest leaves cells 0 (coordinator)
+    //    and 1 (follower) staged as `.handover-*` with `decision == None`.
+    let (up0, u0) = write_ephemeral_cell(&nodes[0], &mgr, 51).await;
+    let (up1, u1) = write_ephemeral_cell(&nodes[0], &mgr, 52).await;
+    let (up2, u2) = write_ephemeral_cell(&nodes[0], &mgr, 53).await;
+    assert!(u0 < u1 && u1 < u2);
+    let plan_u = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![0x64; 32],
+        cells: [u0, u1, u2]
+            .into_iter()
+            .map(|cell| HandoverCell {
+                cell,
+                source_incarnation: source_inc,
+                target_incarnation: target_inc,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let plan_u_start = plan_u.clone();
+    let digests_u = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan_u_start),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests
+        })
+        .await
+        .unwrap();
+    let mut bad_u = digests_u.clone();
+    bad_u[2][0] ^= 1;
+    let plan_u_bad = plan_u.clone();
+    mgr.spawn(async move {
+        let err = connect(2)
+            .await
+            .receive_cell_handover(ReceiveCellHandoverRequest {
+                plan: Some(plan_u_bad),
+                peer: peer(1).to_string(),
+                digests: bad_u,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("digest mismatch"), "{err}");
+    })
+    .await
+    .unwrap();
+    let u0_head = head::get(&*bucket, CellId { tenant: 0, id: u0 }).await.unwrap().unwrap();
+    let group_u = u0_head.transfer.as_ref().unwrap().group();
+    assert_eq!(u0_head.transfer.as_ref().unwrap().decision(), None);
+    let u0_stage = handover_stage_path(&roots[1], group_u, u0);
+    let u1_stage = handover_stage_path(&roots[1], group_u, u1);
+    let (u0_s, u1_s) = (u0_stage.clone(), u1_stage.clone());
+    nodes[1]
+        .spawn(async move {
+            assert!(host_fs::aio::exists(&u0_s).await.unwrap());
+            assert!(host_fs::aio::exists(&u1_s).await.unwrap());
+        })
+        .await
+        .unwrap();
+
+    // 2. Explicitly aborted 3-cell ephemeral group: stage cells 0 & 1, then publish Abort on the
+    //    coordinator (before `handover::recover` runs).
+    let (ap0, a0) = write_ephemeral_cell(&nodes[0], &mgr, 61).await;
+    let (ap1, a1) = write_ephemeral_cell(&nodes[0], &mgr, 62).await;
+    let (_, a2) = write_ephemeral_cell(&nodes[0], &mgr, 63).await;
+    assert!(a0 < a1 && a1 < a2);
+    let plan_a = CellHandover {
+        source_memory_cell: 0,
+        tenant: 0,
+        secret: vec![0x65; 32],
+        cells: [a0, a1, a2]
+            .into_iter()
+            .map(|cell| HandoverCell {
+                cell,
+                source_incarnation: source_inc,
+                target_incarnation: target_inc,
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let plan_a_start = plan_a.clone();
+    let mut bad_a = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .start_cell_handover(StartCellHandoverRequest {
+                    plan: Some(plan_a_start),
+                    transfer: vec![],
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .digests
+        })
+        .await
+        .unwrap();
+    bad_a[2][0] ^= 1;
+    let plan_a_bad = plan_a.clone();
+    mgr.spawn(async move {
+        let err = connect(2)
+            .await
+            .receive_cell_handover(ReceiveCellHandoverRequest {
+                plan: Some(plan_a_bad),
+                peer: peer(1).to_string(),
+                digests: bad_a,
+            })
+            .await
+            .unwrap_err();
+        assert!(err.message().contains("digest mismatch"), "{err}");
+    })
+    .await
+    .unwrap();
+    let a0_id = CellId { tenant: 0, id: a0 };
+    let a1_id = CellId { tenant: 0, id: a1 };
+    let group_a = head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().group();
+    handover::publish(&*bucket, a0_id, group_a, Decision::Abort).await.unwrap();
+    assert_eq!(
+        head::get(&*bucket, a0_id).await.unwrap().unwrap().transfer.unwrap().decision(),
+        Some(Decision::Abort)
+    );
+    assert_eq!(
+        head::get(&*bucket, a1_id).await.unwrap().unwrap().transfer.unwrap().decision(),
+        None
+    );
+    let a0_stage = handover_stage_path(&roots[1], group_a, a0);
+    let a1_stage = handover_stage_path(&roots[1], group_a, a1);
+    let (a0_s, a1_s) = (a0_stage.clone(), a1_stage.clone());
+    nodes[1]
+        .spawn(async move {
+            assert!(host_fs::aio::exists(&a0_s).await.unwrap());
+            assert!(host_fs::aio::exists(&a1_s).await.unwrap());
+        })
+        .await
+        .unwrap();
+
+    // Restart destination: undecided staging dirs survive, aborted staging dirs are dropped.
+    restart_host(nodes[1].id()).await;
+    nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
+    nodes[1]
+        .spawn(async move {
+            serving().await;
+            assert!(
+                host_fs::aio::exists(&u0_stage).await.unwrap(),
+                "undecided coordinator staging dropped prematurely on boot"
+            );
+            assert!(
+                host_fs::aio::exists(&u1_stage).await.unwrap(),
+                "undecided follower staging dropped prematurely on boot"
+            );
+            assert!(
+                !host_fs::aio::exists(&a0_stage).await.unwrap(),
+                "aborted coordinator staging not dropped on boot"
+            );
+            assert!(
+                !host_fs::aio::exists(&a1_stage).await.unwrap(),
+                "aborted follower staging not dropped on boot"
+            );
+        })
+        .await
+        .unwrap();
+
+    // Undecided group can still complete cleanly on retry.
+    mgr.spawn(async move {
+        connect(2)
+            .await
+            .receive_cell_handover(ReceiveCellHandoverRequest {
+                plan: Some(plan_u),
+                peer: peer(1).to_string(),
+                digests: digests_u,
+            })
+            .await
+            .unwrap();
+    })
+    .await
+    .unwrap();
+    verify_ephemeral_cell(&nodes[1], up0, u0, 51).await;
+    verify_ephemeral_cell(&nodes[1], up1, u1, 52).await;
+    verify_ephemeral_cell(&nodes[1], up2, u2, 53).await;
+
+    // Aborted group settles back to source and remains readable there.
+    assert_eq!(handover::recover(&*bucket, a0_id, group_a).await.unwrap(), Decision::Abort);
+    verify_ephemeral_cell(&nodes[0], ap0, a0, 61).await;
+    verify_ephemeral_cell(&nodes[0], ap1, a1, 62).await;
+}

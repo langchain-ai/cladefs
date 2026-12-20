@@ -31,6 +31,7 @@ use host_fs::aio;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -48,6 +49,7 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
     let Some(pool) = d.disk_pool().cloned() else {
         return;
     };
+    let mut to_settle: BTreeMap<(CellId, Group), Vec<(u64, u64)>> = BTreeMap::new();
     for disk in pool.disks() {
         let Ok(mut tenants) = aio::read_dir(&disk.cells_dir).await else {
             continue;
@@ -66,7 +68,7 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
                 let Some(name_str) = name.to_str() else {
                     continue;
                 };
-                let Some((group_id, cell_id)) = parse_stage_name(name_str) else {
+                let Some((_, cell_id)) = parse_stage_name(name_str) else {
                     continue;
                 };
                 let stage_path = entry.path();
@@ -83,52 +85,30 @@ pub(crate) async fn reap(d: &Arc<Daemon>, idle: Duration) {
                         continue;
                     }
                 }
-                let Ok(true) = host_fs::blocking_async({
-                    let p = stage_path.clone();
-                    move || local_cell::host_ephemeral(&p)
-                })
-                .await
-                else {
-                    continue;
-                };
-                let Ok(b) = daemon_bucket_on(d) else {
-                    continue;
-                };
-                let Ok(head) = head::get(&*b, cell).await else {
-                    continue;
-                };
-                let my_inc = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-                let committed_to_me = head.as_ref().is_some_and(|h| {
-                    !h.deleted()
-                        && ((h.transfer.is_none()
-                            && (h.ephemeral_owner == Some(my_inc) || h.promoting == Some(my_inc)))
-                            || h.transfer.as_ref().is_some_and(|t| {
-                                t.group() == group_id
-                                    && t.decision() == Some(Decision::Accept)
-                                    && t.target_incarnation() == my_inc
-                            }))
-                });
-                let still_pending = head.as_ref().is_some_and(|h| {
-                    h.transfer.as_ref().is_some_and(|t| {
-                        t.group() == group_id
-                            && t.decision().is_none()
-                            && t.target_incarnation() == my_inc
-                    })
-                });
-                if committed_to_me || !still_pending {
-                    match recover_boot_staging(d, &pool, disk, tenant, &stage_path).await {
-                        Ok(()) => d.migrations.clear_pending_install(cell),
-                        Err(err) => {
-                            log::warn!(
-                                "cladefsd: reaping ephemeral handover staging {}: {err:#}",
-                                stage_path.display()
-                            );
+                match recover_boot_staging(d, &pool, disk, tenant, &stage_path).await {
+                    Ok(RecoveryAction::Installed(settle)) => {
+                        d.migrations.clear_pending_install(cell);
+                        if let Some(pending) = settle {
+                            to_settle
+                                .entry((pending.coord, pending.group_id))
+                                .or_insert(pending.members);
                         }
+                    }
+                    Ok(RecoveryAction::Dropped) => {
+                        d.migrations.clear_pending_install(cell);
+                    }
+                    Ok(RecoveryAction::Kept | RecoveryAction::Skipped) => {}
+                    Err(err) => {
+                        log::warn!(
+                            "cladefsd: reaping ephemeral handover staging {}: {err:#}",
+                            stage_path.display()
+                        );
                     }
                 }
             }
         }
     }
+    settle_ready_groups(d, &pool, to_settle).await;
 }
 
 type Group = [u8; 16];
@@ -1016,21 +996,38 @@ pub(crate) async fn finish_pending_install(d: &Arc<Daemon>, cell: CellId) -> Res
         }
         Err(err) => return Err(err),
     };
+    let mut pending_settle = None;
+    let mut clear_pending = true;
     if aio::exists(&stage_path).await.map_err(|_| Errno::EIO)? {
-        recover_boot_staging(d, pool, &disk, cell.tenant, &stage_path).await.map_err(|err| {
-            log::warn!(
-                "cladefsd: completing pending ephemeral handover install {}: {err:#}",
-                stage_path.display()
-            );
-            Errno::EIO
-        })?;
+        match recover_boot_staging(d, pool, &disk, cell.tenant, &stage_path).await.map_err(
+            |err| {
+                log::warn!(
+                    "cladefsd: completing pending ephemeral handover install {}: {err:#}",
+                    stage_path.display()
+                );
+                Errno::EIO
+            },
+        )? {
+            RecoveryAction::Installed(settle) => pending_settle = settle,
+            RecoveryAction::Dropped => {}
+            RecoveryAction::Kept | RecoveryAction::Skipped => clear_pending = false,
+        }
     } else if aio::exists(&final_path).await.map_err(|_| Errno::EIO)? {
         if let Some(parent) = final_path.parent() {
             aio::sync_dir(parent).await.map_err(|_| Errno::EIO)?;
         }
         pool.register_cell(cell, final_path);
     }
-    d.migrations.clear_pending_install(cell);
+    if clear_pending {
+        d.migrations.clear_pending_install(cell);
+    }
+    drop(_hold);
+    drop(_taking);
+    if let Some(pending) = pending_settle {
+        let mut to_settle = BTreeMap::new();
+        to_settle.insert((pending.coord, pending.group_id), pending.members);
+        settle_ready_groups(d, pool, to_settle).await;
+    }
     Ok(())
 }
 
@@ -1275,13 +1272,190 @@ pub(crate) fn parse_stage_name(name: &str) -> Option<(Group, u64)> {
     Some((group_val.to_le_bytes(), cell_id))
 }
 
+pub(crate) struct PendingSettle {
+    coord: CellId,
+    group_id: Group,
+    members: Vec<(u64, u64)>,
+}
+
+enum StagingDisposition {
+    /// Ownership is committed to this host (`my_inc`): rename staged dir into place and register.
+    /// `Some(PendingSettle)` means the bucket transfer is accepted and still needs settlement once
+    /// every member of the group is installed locally.
+    Install(Option<PendingSettle>),
+    /// The handover targeting `my_inc` is still undecided (`decision == None`); preserve staging.
+    Keep,
+    /// Aborted, mismatched, deleted/ended, or settled to another host: safe to drop.
+    Drop,
+}
+
+pub(crate) enum RecoveryAction {
+    Installed(Option<PendingSettle>),
+    Kept,
+    Dropped,
+    Skipped,
+}
+
+fn head_owned_by(h: &bucket_cell::layout::Head, my_inc: u64) -> bool {
+    !h.deleted()
+        && !h.shredded
+        && h.end == 0
+        && (h.ephemeral_owner == Some(my_inc) || h.promoting == Some(my_inc))
+}
+
+async fn classify_staging(
+    b: &RoutedBucket,
+    cell: CellId,
+    group_id: Group,
+    my_inc: u64,
+) -> anyhow::Result<StagingDisposition> {
+    let Some(h) = head::get(b, cell).await? else {
+        return Ok(StagingDisposition::Drop);
+    };
+    if h.deleted()
+        || h.shredded
+        || h.end != 0
+        || (h.ephemeral_owner.is_none() && h.promoting.is_none())
+    {
+        return Ok(StagingDisposition::Drop);
+    }
+    let Some(t) = h.transfer.as_ref() else {
+        return Ok(if head_owned_by(&h, my_inc) {
+            StagingDisposition::Install(None)
+        } else {
+            StagingDisposition::Drop
+        });
+    };
+    if t.group() != group_id || t.target_incarnation() != my_inc {
+        return Ok(StagingDisposition::Drop);
+    }
+    let coord_id = t.members().first().map_or(cell.id, |m| m.0);
+    let coord = CellId { tenant: cell.tenant, id: coord_id };
+    let decision = if coord == cell {
+        t.decision()
+    } else {
+        // Multi-member follower: `Transfer::check_cell` forbids storing `decision` on followers
+        // (`index != 0`), so the authoritative decision lives on `coord` (`members[0]`).
+        let coord_head = head::get(b, coord).await?;
+        let coord_transfer = coord_head
+            .as_ref()
+            .filter(|ch| !ch.deleted() && !ch.shredded)
+            .and_then(|ch| ch.transfer.as_ref())
+            .filter(|ct| ct.group() == group_id && ct.members() == t.members());
+        match coord_transfer {
+            Some(ct) => ct.decision(),
+            None => {
+                // `handover::recover` settles every follower before clearing the coordinator.
+                // Re-read `<cell>head` so a settlement that completed between the two GETs cannot
+                // mistake an accepted follower for an aborted one.
+                let Some(now) = head::get(b, cell).await? else {
+                    return Ok(StagingDisposition::Drop);
+                };
+                if now.deleted() || now.shredded || now.end != 0 {
+                    return Ok(StagingDisposition::Drop);
+                }
+                return Ok(match now.transfer.as_ref() {
+                    None if head_owned_by(&now, my_inc) => StagingDisposition::Install(None),
+                    None => StagingDisposition::Drop,
+                    Some(nt) if nt.group() == group_id && nt.target_incarnation() == my_inc => {
+                        log::warn!(
+                            "cladefsd: follower {cell} still bound to handover group while \
+                             coordinator {coord} has no matching transfer; keeping staging"
+                        );
+                        StagingDisposition::Keep
+                    }
+                    Some(_) => StagingDisposition::Drop,
+                });
+            }
+        }
+    };
+    Ok(match decision {
+        Some(Decision::Accept) => StagingDisposition::Install(Some(PendingSettle {
+            coord,
+            group_id,
+            members: t.members().to_vec(),
+        })),
+        None => StagingDisposition::Keep,
+        Some(Decision::Abort) => StagingDisposition::Drop,
+    })
+}
+
+async fn all_members_installed(
+    pool: &DiskPool,
+    tenant: u64,
+    group_id: Group,
+    members: &[(u64, u64)],
+) -> anyhow::Result<bool> {
+    if members.is_empty() {
+        return Ok(false);
+    }
+    for &(id, _) in members {
+        let member = CellId { tenant, id };
+        let mut has_final = false;
+        for disk in pool.disks() {
+            if aio::exists(&stage_path(disk, member, group_id)).await? {
+                return Ok(false);
+            }
+            if aio::exists(&DiskPool::cell_path(disk, member)).await? {
+                has_final = true;
+            }
+        }
+        if !has_final {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Settles accepted handover groups in the bucket once every member of each group has already been
+/// installed at its final path (so persistent siblings still staged in `.handover-*` are never
+/// settled before `ReceiveCellHandover` installs them, and ephemeral siblings are all renamed
+/// before clearing the group's transfers). Must be called with no `target::taking` locks held.
+async fn settle_ready_groups(
+    d: &Arc<Daemon>,
+    pool: &DiskPool,
+    to_settle: BTreeMap<(CellId, Group), Vec<(u64, u64)>>,
+) {
+    if to_settle.is_empty() {
+        return;
+    }
+    let b = match daemon_bucket_on(d) {
+        Ok(b) => b,
+        Err(err) => {
+            log::warn!("cladefsd: opening bucket to settle accepted handovers: {err}");
+            return;
+        }
+    };
+    for ((coord, group_id), members) in to_settle {
+        let _taking = target::taking(d, coord).await;
+        match all_members_installed(pool, coord.tenant, group_id, &members).await {
+            Ok(true) => {
+                if let Err(err) = handover::recover(&*b, coord, group_id).await {
+                    log::warn!("cladefsd: settling accepted handover {coord}: {err}");
+                }
+            }
+            Ok(false) => {
+                log::info!(
+                    "cladefsd: deferring bucket settlement for handover {coord} until all \
+                     members are installed"
+                );
+            }
+            Err(err) => {
+                log::warn!("cladefsd: checking installed handover members for {coord}: {err:#}");
+            }
+        }
+    }
+}
+
 /// Scans every managed disk in `pool` for leftover ephemeral `.handover-*` staging directories
-/// during daemon boot and recovers or drops each against `<cell>head` in the bucket.
+/// during daemon boot, completes all local accepted renames across every disk/tenant first, and
+/// only then settles fully-installed accepted groups in the bucket.
 pub(crate) async fn recover_all_boot_staging(
     d: &Arc<Daemon>,
     pool: &Arc<DiskPool>,
 ) -> anyhow::Result<()> {
     let disks: Vec<Arc<ManagedDisk>> = pool.disks().iter().cloned().collect();
+    let mut to_settle: BTreeMap<(CellId, Group), Vec<(u64, u64)>> = BTreeMap::new();
     for disk in &disks {
         let Ok(mut tenants) = aio::read_dir(&disk.cells_dir).await else { continue };
         while let Ok(Some(tenant_entry)) = tenants.next_entry().await {
@@ -1291,19 +1465,23 @@ pub(crate) async fn recover_all_boot_staging(
             let Ok(mut items) = aio::read_dir(tenant_entry.path()).await else { continue };
             while let Ok(Some(item)) = items.next_entry().await {
                 let name = item.file_name();
-                if name.to_str().is_some_and(|s| s.starts_with(".handover-")) {
-                    recover_boot_staging(d, pool, disk, tenant, &item.path()).await?;
+                if name.to_str().is_some_and(|s| s.starts_with(".handover-"))
+                    && let RecoveryAction::Installed(Some(pending)) =
+                        recover_boot_staging(d, pool, disk, tenant, &item.path()).await?
+                {
+                    to_settle.entry((pending.coord, pending.group_id)).or_insert(pending.members);
                 }
             }
         }
     }
+    settle_ready_groups(d, pool, to_settle).await;
     Ok(())
 }
 
-/// Recovers an ephemeral `.handover-<group>-<cell>` staging directory found during daemon boot
-/// (storage v11): reads `<cell>head` in the bucket; if `ephemeral_owner == Some(my_inc)` or
-/// `promoting == Some(my_inc)` (or an accepted transfer targets `my_inc`), completes the rename
-/// into place and registers the cell; otherwise drops the uncommitted staging directory.
+/// Recovers an ephemeral `.handover-<group>-<cell>` staging directory found during daemon boot or
+/// idle reaping (storage v11): classifies `<cell>head` (and, for multi-member followers, the
+/// coordinator `<members[0]>head`) in the bucket; renames accepted/owned staging directories into
+/// place, preserves undecided ones, and drops aborted/mismatched/stale ones.
 /// Non-ephemeral (persistent) `.handover-*` staging directories are left intact for VM manager
 /// recovery.
 pub(crate) async fn recover_boot_staging(
@@ -1312,12 +1490,12 @@ pub(crate) async fn recover_boot_staging(
     disk: &Arc<ManagedDisk>,
     tenant: u64,
     stage_path: &Path,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<RecoveryAction> {
     let Some(name) = stage_path.file_name().and_then(|n| n.to_str()) else {
-        return Ok(());
+        return Ok(RecoveryAction::Skipped);
     };
     let Some((group_id, cell_id)) = parse_stage_name(name) else {
-        return Ok(());
+        return Ok(RecoveryAction::Skipped);
     };
     let is_eph = match host_fs::blocking_async(|| local_cell::host_ephemeral(stage_path)).await {
         Ok(eph) => eph,
@@ -1334,52 +1512,41 @@ pub(crate) async fn recover_boot_staging(
             // interrupted before staging finished and could never have committed a bucket CAS;
             // drop it.
             target::drop_staged(d.host.local(), stage_path).await?;
-            return Ok(());
+            return Ok(RecoveryAction::Dropped);
         }
         Err(err) => return Err(err),
     };
     if !is_eph {
-        return Ok(());
+        return Ok(RecoveryAction::Skipped);
     }
     let cell = CellId { tenant, id: cell_id };
     let b = daemon_bucket_on(d).map_err(|e| anyhow::anyhow!("opening bucket: {e}"))?;
-    let head = head::get(&*b, cell).await?;
     let my_inc = cladefs_core::ephemeral_host::incarnation_on(&d.host);
-    let committed_to_me = head.as_ref().is_some_and(|h| {
-        !h.deleted()
-            && ((h.transfer.is_none()
-                && (h.ephemeral_owner == Some(my_inc) || h.promoting == Some(my_inc)))
-                || h.transfer.as_ref().is_some_and(|t| {
-                    t.group() == group_id
-                        && t.decision() == Some(Decision::Accept)
-                        && t.target_incarnation() == my_inc
-                }))
-    });
-    if committed_to_me {
-        let final_path = DiskPool::cell_path(disk, cell);
-        if !aio::exists(&final_path).await? {
-            aio::rename(stage_path, &final_path).await?;
-            if let Some(parent) = final_path.parent() {
-                aio::sync_dir(parent).await?;
+    match classify_staging(&*b, cell, group_id, my_inc).await? {
+        StagingDisposition::Install(settle) => {
+            let final_path = DiskPool::cell_path(disk, cell);
+            if !aio::exists(&final_path).await? {
+                aio::rename(stage_path, &final_path).await?;
+                if let Some(parent) = final_path.parent() {
+                    aio::sync_dir(parent).await?;
+                }
+            } else {
+                target::drop_staged(d.host.local(), stage_path).await?;
             }
-        } else {
+            pool.register_cell(cell, final_path);
+            log::info!("cladefsd: completed post-commit ephemeral handover rename for {cell}");
+            Ok(RecoveryAction::Installed(settle))
+        }
+        StagingDisposition::Keep => {
+            log::info!("cladefsd: keeping undecided ephemeral handover staging {cell}");
+            Ok(RecoveryAction::Kept)
+        }
+        StagingDisposition::Drop => {
             target::drop_staged(d.host.local(), stage_path).await?;
+            log::info!("cladefsd: dropped uncommitted ephemeral handover staging {cell}");
+            Ok(RecoveryAction::Dropped)
         }
-        pool.register_cell(cell, final_path);
-        if head
-            .as_ref()
-            .and_then(|h| h.transfer.as_ref())
-            .is_some_and(|t| t.group() == group_id && t.decision() == Some(Decision::Accept))
-            && let Err(err) = handover::recover(&*b, cell, group_id).await
-        {
-            log::warn!("cladefsd: settling accepted handover {cell} on boot: {err}");
-        }
-        log::info!("cladefsd: completed post-commit ephemeral handover rename for {cell} on boot");
-    } else {
-        target::drop_staged(d.host.local(), stage_path).await?;
-        log::info!("cladefsd: dropped uncommitted ephemeral handover staging {cell} on boot");
     }
-    Ok(())
 }
 
 pub(crate) async fn check(d: &Arc<Daemon>, req: CheckCellHandoverRequest) -> Result<(), Status> {
