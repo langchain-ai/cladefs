@@ -90,9 +90,6 @@ impl Setup {
             cache_cap: None,
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
-            // It outlives the daemon's kill, its cells' write-ahead logs with it, which the boot
-            // scan finds again.
-            durable: true,
         });
         let config = dir.path().join("cladefs.toml");
         std::fs::write(&config, cfg.to_toml_string().unwrap()).unwrap();

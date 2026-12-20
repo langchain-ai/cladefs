@@ -184,6 +184,8 @@ struct PeerRing {
 struct Member {
     link: Arc<dyn Link>,
     health: Arc<Health>,
+    /// Optional failure-domain / availability-zone label (`[peers].zone` / `PeerEndpoint.zone`).
+    zone: String,
 }
 
 /// How a host fares: when it may be asked again, if it failed; and what asking it did, counted
@@ -220,26 +222,75 @@ impl Peers {
     /// already kept as they were, down or not, their links too; the others reached anew. Returns
     /// the new monotonic ring generation.
     pub fn set(&self, addresses: impl IntoIterator<Item = impl AsRef<str>>) -> u64 {
+        self.set_with_zones(addresses.into_iter().map(|a| (a.as_ref().to_owned(), String::new())))
+    }
+
+    /// As [`Self::set`], associating each peer address with an optional failure-domain /
+    /// availability-zone label used by Peer WAL placement to prefer cross-AZ backups.
+    pub fn set_with_zones(&self, endpoints: impl IntoIterator<Item = (String, String)>) -> u64 {
         let mut ring = self.others.write().unwrap();
         ring.generation = ring.generation.saturating_add(1);
         let mut had: HashMap<String, Arc<Member>> =
             ring.members.drain(..).map(|member| (member.health.address.clone(), member)).collect();
-        let mut addresses: Vec<String> =
-            addresses.into_iter().map(|address| address.as_ref().to_owned()).collect();
-        addresses.sort();
-        addresses.dedup();
-        for address in addresses.into_iter().filter(|address| *address != self.me) {
-            let member = had.remove(&address).unwrap_or_else(|| {
-                let link = (self.connect)(&address);
-                let down_until = Mutex::new(None);
-                let foreign = Default::default();
-                let counters = self.counters.clone();
-                let health = Health { address, down_until, foreign, counters };
-                Arc::new(Member { link, health: Arc::new(health) })
-            });
+        let mut dedup: std::collections::BTreeMap<String, String> =
+            std::collections::BTreeMap::new();
+        for (address, zone) in endpoints {
+            if address != self.me {
+                dedup.entry(address).or_insert(zone);
+            }
+        }
+        for (address, zone) in dedup {
+            let member = match had.remove(&address) {
+                Some(existing) if existing.zone == zone => existing,
+                Some(existing) => Arc::new(Member {
+                    link: existing.link.clone(),
+                    health: existing.health.clone(),
+                    zone,
+                }),
+                None => {
+                    let link = (self.connect)(&address);
+                    let down_until = Mutex::new(None);
+                    let foreign = Default::default();
+                    let counters = self.counters.clone();
+                    let health = Health { address, down_until, foreign, counters };
+                    Arc::new(Member { link, health: Arc::new(health), zone })
+                }
+            };
             ring.members.push(member);
         }
         ring.generation
+    }
+
+    /// Picks a healthy, non-foreign backup peer for `key` (typically cell ID), excluding any
+    /// addresses in `exclude` and preferring a peer in a distinct failure-domain `my_zone` when
+    /// available (falling back to any healthy peer in single-zone clusters).
+    pub fn pick_wal_peer(&self, key: &str, my_zone: &str, exclude: &[String]) -> Option<String> {
+        let now = Instant::now();
+        let ring = self.others.read().unwrap();
+        let eligible: Vec<&Arc<Member>> = ring
+            .members
+            .iter()
+            .filter(|m| {
+                !m.health.is_foreign()
+                    && m.health.up_at(now)
+                    && !exclude.iter().any(|ex| ex == &m.health.address)
+            })
+            .collect();
+        if eligible.is_empty() {
+            return None;
+        }
+        if !my_zone.is_empty() {
+            let cross_zone: Vec<&str> = eligible
+                .iter()
+                .filter(|m| !m.zone.is_empty() && m.zone != my_zone)
+                .map(|m| m.health.address.as_str())
+                .collect();
+            if let Some(best) = owner_of(cross_zone, key, 0) {
+                return Some(best.to_owned());
+            }
+        }
+        let all = eligible.iter().map(|m| m.health.address.as_str());
+        owner_of(all, key, 0).map(str::to_owned)
     }
 
     /// The hosts sharing the bucket, this one's address first.

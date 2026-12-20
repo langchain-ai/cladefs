@@ -54,6 +54,7 @@ impl From<Record> for super::Record {
             wal: r.wal,
             transfer: None,
             ephemeral_owner: None,
+            wal_peer: None,
         }
     }
 }

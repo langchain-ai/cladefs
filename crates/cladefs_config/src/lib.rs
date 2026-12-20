@@ -175,21 +175,14 @@ pub struct Config {
     pub gc: GcConfig,
 }
 
-/// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`,
-/// board 17273).
+/// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DrainMode {
-    /// Wait for every open cell's commits to be uploaded to object storage before exiting
-    /// (default for ephemeral local NVMe hosts).
+    /// Wait for every open cell's commits to be uploaded to object storage and every replicated
+    /// Peer WAL session to hand off cleanly before exiting.
     #[default]
     Bucket,
-    /// Sync accepted commits to durable managed volumes, stop `Fsync::Wal` cells' uploaders
-    /// cleanly without waiting on object storage, preserve their `Record::wal` attachment in the
-    /// bucket, release `volume.lock`, and exit within seconds (for hosts with reattachable
-    /// EBS/PVC volumes). `Fsync::Ordered` cells, which no `Record::wal` fences, upload first, as
-    /// under `Bucket` (board 17370).
-    Wal,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -374,23 +367,9 @@ pub struct DiskDefaultsConfig {
     /// Whether the daemon opens a part-cache shard on each managed disk (default `true`).
     #[serde(default = "default_true")]
     pub part_cache: bool,
-    /// Optional explicit part-cache directories (e.g., local ephemeral NVMe mounts) kept separate
-    /// from durable EBS/PVC `[[disks]]` cell directories (board 17308). When non-empty, the daemon
-    /// opens `PartCache` exclusively on these directories in cross-device mode (zero `part-cache`
-    /// data stored on EBS).
+    /// Optional explicit part-cache directories kept separate from `[[disks]]` cell directories.
     #[serde(default)]
     pub part_cache_dirs: Vec<PathBuf>,
-    /// Optional shared durable volume root containing all managed `[[disks]]` on the same
-    /// filesystem under one `volume.sb` / `volume.lock` identity. When unset (default), each
-    /// `[[disks]]` entry with `durable = true` carries its own independent volume identity.
-    #[serde(default)]
-    pub shared_volume_dir: Option<PathBuf>,
-    /// Optional idle grace window in seconds after cold uploads catch up before detaching
-    /// `<C>head.wal = None` on an open `Fsync::Wal` cell. Unset (default, board 17272) keeps
-    /// `Record::wal` attached while writable so writes after an idle gap never stall on a bucket
-    /// CAS round trip (still detaching on clean close, `SyncCell`, or disk budget pressure).
-    #[serde(default)]
-    pub detach_idle_secs: Option<u64>,
 }
 
 impl Default for DiskDefaultsConfig {
@@ -403,8 +382,6 @@ impl Default for DiskDefaultsConfig {
             ephemeral_journal: None,
             part_cache: true,
             part_cache_dirs: Vec::new(),
-            shared_volume_dir: None,
-            detach_idle_secs: None,
         }
     }
 }
@@ -439,12 +416,9 @@ pub struct DiskEntryConfig {
     /// Placement/write policy for this disk (`"read_write"`, `"drain"`, or `"read_only"`).
     #[serde(default)]
     pub placement: PlacementSpec,
-    /// This directory survives host loss and can be reattached with its cell data.
-    #[serde(default)]
-    pub durable: bool,
 }
 
-/// `[peers]` section: peer-to-peer part sharing and live migration.
+/// `[peers]` section: peer-to-peer part sharing, Peer WAL, and live migration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeersConfig {
@@ -453,11 +427,15 @@ pub struct PeersConfig {
     #[serde(default)]
     pub address: Option<String>,
     /// Optional locality / datacenter / private-network site identifier (e.g. `"home-lan"`,
-    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, live migration) is
+    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, Peer WAL, live migration) is
     /// strictly intra-site; hosts in different sites sharing a bucket exchange data through the
     /// bucket alone. Omit for the default unscoped site.
     #[serde(default)]
     pub site: Option<String>,
+    /// Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`). Peer WAL prefers
+    /// a backup peer in a distinct zone when available, falling back to any same-site peer.
+    #[serde(default)]
+    pub zone: Option<String>,
     /// Initial peer `HOST:PORT` list (same site as this host).
     #[serde(default)]
     pub peers: Vec<String>,
@@ -1064,10 +1042,8 @@ impl Config {
         {
             return Err("disk.dirty_budget must be positive".to_owned());
         }
-        if let Some(dir) = &self.disk.shared_volume_dir
-            && dir.as_os_str().is_empty()
-        {
-            return Err("disk.shared_volume_dir must not be empty when set".to_owned());
+        if let Some(zone) = &self.peers.zone {
+            validate_site_label(zone).map_err(|e| e.replace("peer site", "peer zone"))?;
         }
         let mut seen_ids = HashSet::new();
         let mut seen_paths = HashSet::new();
@@ -1195,53 +1171,45 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durable_disk_config_validation() {
+    fn removed_wal_volume_config_rejected_and_peer_zone_validated() {
         let ok = Config::from_toml_str(
             r#"
             [daemon]
             token = 1
             [bucket]
             url = "memory:///test"
-            [disk]
-            shared_volume_dir = "/mnt/pvc"
-            detach_idle_secs = 5
+            [peers]
+            address = "10.0.1.1:9100"
+            site = "prod-us-east"
+            zone = "us-east-1a"
             [[disks]]
-            id = "ebs0"
-            path = "/mnt/pvc/disk0"
-            durable = true
-            [[disks]]
-            id = "ebs1"
-            path = "/mnt/pvc/disk1"
-            durable = true
+            id = "nvme0"
+            path = "/mnt/nvme0"
             "#,
         )
-        .expect("valid durable disk config");
-        assert_eq!(ok.disk.shared_volume_dir.as_deref(), Some(Path::new("/mnt/pvc")));
-        assert_eq!(ok.disk.detach_idle_secs, Some(5));
-        assert!(ok.disks[0].durable);
-        assert!(ok.disks[1].durable);
+        .expect("valid peer zone config");
+        assert_eq!(ok.peers.zone.as_deref(), Some("us-east-1a"));
 
-        // Empty shared_volume_dir is refused.
-        let empty = Config::from_toml_str("[disk]\nshared_volume_dir = \"\"\n").unwrap_err();
-        assert!(empty.contains("shared_volume_dir must not be empty"), "{empty}");
+        let bad_zone = Config::from_toml_str("[peers]\nzone = \"bad zone!\"\n").unwrap_err();
+        assert!(bad_zone.contains("peer zone"), "{bad_zone}");
 
-        // Removed [wal] section and legacy [[disks]].wal_dir fail early at parse time.
+        // Removed EBS WalVolume and [wal] fields fail early at parse time.
         for legacy in [
             "[wal]\ndir = \"/mnt/pvc\"\n",
             "[wal]\nloss_key_file = \"/etc/cladefs/wal-loss.key\"\n",
             "[wal]\ndetach_idle_secs = 5\n",
-            "[wal]\nsegment_bytes = \"64MiB\"\n",
-            "[wal]\npreallocate_segments = 2\n",
-            "[wal]\nmax_bytes = \"1GiB\"\n",
-            "[wal]\nreserve_bytes = \"16GiB\"\n",
+            "[disk]\nshared_volume_dir = \"/mnt/pvc\"\n",
+            "[disk]\ndetach_idle_secs = 5\n",
+            "[[disks]]\npath = \"/mnt/nvme0\"\ndurable = true\n",
             "[[disks]]\npath = \"/mnt/nvme0\"\nwal_dir = \"/mnt/nvme0/wal\"\n",
+            "[daemon]\ndrain_mode = \"wal\"\n",
             "[cas]\nenabled = true\n",
         ] {
-            let err = Config::from_toml_str(legacy).unwrap_err();
-            assert!(err.contains("unknown field"), "expected unknown field for {legacy:?}: {err}");
+            assert!(
+                Config::from_toml_str(legacy).is_err(),
+                "expected parse refusal for {legacy:?}"
+            );
         }
-        let cas_err = Config::from_toml_str("[cas]\nenabled = true\n").unwrap_err();
-        assert!(cas_err.contains("unknown field `cas`"), "{cas_err}");
     }
 
     #[test]

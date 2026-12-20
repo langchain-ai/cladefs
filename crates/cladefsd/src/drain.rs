@@ -100,9 +100,8 @@ pub struct Left {
     pub fuse: usize,
     /// Cells whose uploaders have not stopped: open, or closing, uploading still.
     pub uploaders: usize,
-    /// Whether a final local durability barrier (`flush`/`close`) failed during `DrainMode::Wal`
-    /// shutdown (High #12).
-    pub wal_drain_failed: bool,
+    /// Un-dropped Peer WAL backup replica sessions still held on this host past the drain bound.
+    pub peer_wal_replicas: usize,
 }
 
 impl std::fmt::Display for Left {
@@ -118,15 +117,15 @@ impl std::fmt::Display for Left {
             exports,
             fuse,
             uploaders,
-            wal_drain_failed,
+            peer_wal_replicas,
         } = self;
         write!(
             f,
             "{connections} VM processes' connections, {embedded} embedded cells, {calls} control \
              calls and {uploaders} cells' uploaders left"
         )?;
-        if *wal_drain_failed {
-            write!(f, ", and WAL-drain local durability barrier failed")?;
+        if *peer_wal_replicas > 0 {
+            write!(f, ", and {peer_wal_replicas} Peer WAL backup replicas")?;
         }
         if *peers > 0 {
             write!(f, ", and {peers} peer RPCs")?;
@@ -164,9 +163,21 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
              {REPORTING:?}: draining all the same"
         );
     }
-    let wal_drain = daemon.drain_mode() == cladefs_config::DrainMode::Wal && daemon.has_wal();
-    if wal_drain {
-        daemon.host.local().set_wal_drain(true);
+    // Zero-pause controlled backup peer shutdown (`docs/design/peer-wal.md`): notify all active
+    // remote writers (`DrainRequested`) and wake the orphan self-drainer BEFORE shutting down the
+    // peer gRPC transport, so remote writers perform a make-before-break `B1 -> B2` handoff with
+    // zero guest `fsync` pause and send `Drop` to clear our NVMe replicas.
+    if let Some(store) = daemon.peer_wal_store() {
+        store.start_drain();
+        if tokio::time::timeout(within.saturating_sub(began.elapsed()), store.wait_empty())
+            .await
+            .is_err()
+        {
+            log::warn!(
+                "cladefsd: draining: peer WAL store still had {} active replica(s) after timeout",
+                store.active_count()
+            );
+        }
     }
     daemon.draining.send_replace(true);
     // cladefs: its buckets told it stops, so that what waits through them on another host's
@@ -174,7 +185,6 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // its take never to end), gives up now with the answer its waits give once spent, rather than
     // holding the calls and connections waited for below for their length (board 18482).
     cladefs_core::host_cell::stop_buckets_on(&daemon.host);
-    daemon.wal_drainers.cancel_all();
     // cladefs: stop remote exports before disconnecting established VM storage connections so
     // `unkernel` workers flush and commit their XFS disks cleanly over their cell-scoped VM
     // sockets (board 16073, review 575 #3683).
@@ -211,46 +221,11 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             daemon.cleanup_work.done().await;
             let mut uploaders = cladefs_core::bucket::uploaders_on(&daemon.host);
             let uploaded = uploaders.wait_for(|uploading| *uploading == 0).await.is_ok();
-            let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
-            // Never release durable volume locks unless uploaders reached zero and no durability
-            // error was recorded (H4).
-            if uploaded && !wal_drain_failed {
-                let mut total_cells = 0usize;
-                let mut total_bytes = 0u64;
-                if wal_drain && let Some(pool) = daemon.disk_pool() {
-                    let dirs: Vec<std::path::PathBuf> =
-                        pool.disks().iter().map(|d| d.cells_dir.clone()).collect();
-                    let mut cells = 0usize;
-                    let mut bytes = 0u64;
-                    for dir in dirs {
-                        let (dc, db) =
-                            local_cell::wal_volume::unuploaded_volume_summary(&dir).await;
-                        cells += dc;
-                        bytes = bytes.saturating_add(db);
-                    }
-                    total_cells = cells;
-                    total_bytes = bytes;
-                }
-                for entry in daemon.wals() {
-                    entry.wal.shutdown().await;
-                }
-                drop(std::mem::take(&mut *daemon.legacy_rings.lock().unwrap()));
-                // Every uploader stopped: an `Fsync::Ordered` cell's having uploaded what it
-                // committed, what is left not uploaded is `Fsync::Wal` cells', fenced by their
-                // heads' `Record::wal` (board 17370).
-                if wal_drain {
-                    log::info!(
-                        "cladefsd: WAL drain preserved {total_cells} Fsync::Wal cell(s) \
-                         ({total_bytes} local bytes) and released {} durable volume lock(s)",
-                        daemon.wals().len(),
-                    );
-                }
-            }
             // Stop the published control API listener and wait for its socket + flock to release
             // once all control RPCs and uploaders have drained (board 16769).
             daemon.control_shutdown.send_replace(true);
             daemon.control_listener_work.done().await;
-            (uploaded, wal_drain_failed)
+            uploaded
         })
         .await
     };
@@ -259,11 +234,9 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
     // lingering control server releases its Unix socket and `.lock` flock (review 928 #5387).
     daemon.control_shutdown.send_replace(true);
     let exports_left = exports_failed.max(crate::export::count(daemon));
-    let wal_drain_failed = daemon.host.local().wal_drain_failure().is_some();
+    let peer_wal_replicas = daemon.peer_wal_store().map_or(0, |s| s.active_count());
     match drained {
-        Ok((true, false))
-            if !health && exports_left == 0 && fuse_failed == 0 && !wal_drain_failed =>
-        {
+        Ok(true) if !health && exports_left == 0 && fuse_failed == 0 && peer_wal_replicas == 0 => {
             Ok(())
         }
         _ => Err(Left {
@@ -283,7 +256,7 @@ pub async fn drain_daemon(daemon: &Arc<Daemon>, within: Duration) -> Result<(), 
             exports: exports_left,
             fuse: fuse_failed,
             uploaders: *cladefs_core::bucket::uploaders_on(&daemon.host).borrow(),
-            wal_drain_failed,
+            peer_wal_replicas,
         }),
     }
 }

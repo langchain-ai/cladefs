@@ -589,45 +589,26 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
     let _ = writeln!(out, "# HELP {name} The daemon's build, by the commit it was built of.");
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name}{{commit=\"{}\"}} 1", label_value(cladefs_core::BUILD_COMMIT));
-    let wals = daemon.wals();
-    if !wals.is_empty() {
-        let name = "cladefsd_wal_info";
+    if let Some(store) = daemon.peer_wal_store() {
+        let name = "cladefsd_peer_wal_info";
         let _ = writeln!(
             out,
-            "# HELP {name} The daemon's open durable volumes, by managed disk and persistent RFC 9562 UUIDv7."
+            "# HELP {name} The daemon's process-scoped Peer WAL backup store incarnation (RFC 9562 UUIDv7)."
         );
         let _ = writeln!(out, "# TYPE {name} gauge");
-        for entry in wals {
-            let disk = label_value(entry.metric_label());
-            let _ = writeln!(
-                out,
-                "{name}{{disk=\"{disk}\",wal_id=\"{}\"}} 1",
-                bucket_cell::layout::format_wal_uuid(entry.wal.id())
-            );
-        }
-        let samples: Vec<(&str, bucket_cell::host_disk::Sample)> = wals
-            .iter()
-            .filter_map(|entry| entry.device_space().map(|sample| (entry.metric_label(), sample)))
-            .collect();
-        if !samples.is_empty() {
-            let size = "cladefsd_wal_device_size_bytes";
-            family(&mut out, size, "gauge", "Total filesystem size of each POSIX WAL device.");
-            for &(disk, sample) in &samples {
-                let disk = label_value(disk);
-                let _ = writeln!(out, "{size}{{disk=\"{disk}\"}} {}", sample.size);
-            }
-            let free = "cladefsd_wal_device_free_bytes";
-            family(
-                &mut out,
-                free,
-                "gauge",
-                "Remaining free space available on each POSIX WAL device.",
-            );
-            for &(disk, sample) in &samples {
-                let disk = label_value(disk);
-                let _ = writeln!(out, "{free}{{disk=\"{disk}\"}} {}", sample.free);
-            }
-        }
+        let _ = writeln!(
+            out,
+            "{name}{{incarnation=\"{}\"}} 1",
+            bucket_cell::layout::format_wal_uuid(store.incarnation())
+        );
+        let active = "cladefsd_peer_wal_active_replicas";
+        family(
+            &mut out,
+            active,
+            "gauge",
+            "Active un-dropped Peer WAL backup replica sessions held on this host.",
+        );
+        let _ = writeln!(out, "{active} {}", store.active_count());
     }
     let name = "cladefsd_vm_build_info";
     let _ = writeln!(

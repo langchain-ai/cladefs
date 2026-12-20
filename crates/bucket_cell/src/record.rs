@@ -124,7 +124,7 @@ mod tests {
         );
         // Versions before 39 are refused (hotbed question 738).
         assert_eq!(FORMAT.oldest, 39);
-        assert_eq!(FORMAT.current, 43);
+        assert_eq!(FORMAT.current, 44);
         for format in 1u32..FORMAT.oldest {
             let mut older = bytes.clone();
             older[..4].copy_from_slice(&format.to_le_bytes());

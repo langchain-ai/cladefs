@@ -44,7 +44,9 @@ pub async fn prepare(
         }
         let storage = bucket.ratchet().storage();
         layout::format_for_storage(storage)?;
-        let needed = if head.ephemeral_owner.is_some() || head.promoting.is_some() {
+        let needed = if head.wal_peer.is_some() {
+            layout::STORAGE_PEER_WAL
+        } else if head.ephemeral_owner.is_some() || head.promoting.is_some() {
             layout::STORAGE_EPHEMERAL_HEAD
         } else {
             layout::STORAGE_TRANSFER
@@ -225,6 +227,9 @@ async fn settle(
             next.holder = holder;
             next.token = token;
             next.wal = wal;
+            // Preserve `next.wal_peer` across handover Accept (review #1540 #6492) so the backup
+            // peer continues protecting un-uploaded commits until the destination uploads and
+            // clears `wal_peer` (`upload_before_clear`).
             if next.state.is_some() {
                 next.legacy = None;
             }

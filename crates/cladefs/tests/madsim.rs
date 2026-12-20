@@ -3992,8 +3992,7 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
     let _reset = ResetCrashCut;
 
     let (bucket, faults) = world();
-    let (nodes, _roots) =
-        hosts_keeping(2, &bucket, Kept { wal: true, part_cache: true, ..Kept::NONE });
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
     let handle = madsim::runtime::Handle::current();
     let manager = manager();

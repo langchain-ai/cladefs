@@ -450,8 +450,8 @@ An existing Wal cell retains its recorded policy when reopened.
 
 | Policy | When the daemon can reply | Recovery |
 |---|---|---|
-| `FSYNC_LEVEL_ORDERED` (default) | Once the daemon has captured the changes in order. On Linux the block device flush can still be queued. | A crash can lose acknowledged changes. On eligible buckets (`storage >= 7`), background WAL writes support same-host recovery for the matching epoch. They do not attach the WAL to the cell's head. |
-| `FSYNC_LEVEL_WAL` | Once the WAL records are synced and the taking record identifies the WAL for any tail still awaiting upload. | Keep the WAL volume until upload catches up. To survive loss of the host, use storage that survives it and can be reattached. |
+| `FSYNC_LEVEL_ORDERED` (default) | Once the daemon has captured the changes in order. On Linux the block device flush can still be queued. | A crash can lose acknowledged changes. |
+| `FSYNC_LEVEL_WAL` | Once the commit is replicated to one backup peer's process-scoped local NVMe (`Record::wal_peer`) — or uploaded to object storage if no backup peer is available. | Survives any single-node loss with zero StatefulSets or persistent disks. Controlled backup shutdown hands off `B1 -> B2` with zero `fsync` pause. |
 
 The deprecated RPC value `FSYNC_LEVEL_LOCAL` maps to Ordered with a warning. Ephemeral cells
 accept only Ordered and never upload their changes while ephemeral. **Local** describes a
@@ -464,125 +464,78 @@ runs without the upload flag. Guest `fsync`, `sync`, `syncfs` and unmount cannot
 moving a snapshot, pause and capture the VM, then sync each persistent cell as described
 [below](#snapshotting-and-restoring-across-hosts).
 
-### Durable volume (`WalVolume`) placement and recovery
+### Distributed Peer WAL (`FSYNC_LEVEL_WAL`) placement and recovery
 
-Declare a managed directory durable only if its contents survive host loss and can be
-reattached. Set `durable = true` on each such `[[disks]]` entry **before upgrading**
-hosts that already have WAL cells, or set `[disk].shared_volume_dir` to share one durable
-volume across all managed disks on that filesystem. A directory without either setting accepts
-only Ordered cells, even if it contains an old `volume.sb`. WAL cells on it cannot reopen until
-the configuration is corrected. A disk with a legacy `wal/wal.sb`, durable or not, serves only
-once the ring passes the upgrade check described below. A disk that isn't durable still accepts
-only Ordered cells afterwards. Never remove the old ring to bypass that check.
+`FSYNC_LEVEL_WAL` removes object-storage writes from the fast `fsync` commit path without
+requiring Kubernetes StatefulSets, EBS/PD volumes, or any external consensus cluster (see
+[docs/design/peer-wal.md](design/peer-wal.md)). Compute nodes run purely on stateless ephemeral
+local NVMe over the existing mTLS peer network:
 
-The caller still chooses the cell's level. New WAL cells and forks require a writable
-durable disk with spare space. Without a durable volume the daemon returns `ENOTSUP`.
-When the durable disks are full or draining it returns `ENOSPC`, even with spare scratch
-space. Ordered cells can use either kind. Cache directories never confer durability.
-
-By default each eligible disk has its own volume identity (`volume.sb` + `volume.lock`).
-Managed disks store unuploaded commits directly inside `<disk.path>/cells/`,
-eliminating the legacy host-shared POSIX WAL ring buffer, preserving per-disk JBOD fault isolation,
-and enabling pre-upload extent coalescing and v21 whole-part local hole-punching during object
-storage outages. Optional ephemeral NVMe read caches can be placed off the durable PVC/EBS volume
-via `[disk].part_cache_dirs`.
-
-`Fsync::Wal` requires a home bucket gated at `storage >= 7` (and v21 local hole-punching activates
-once the owning bucket is ratcheted to `storage >= 9`). Follow the
-[upgrade procedure](#upgrading-and-rolling-back-a-host) before advancing an older bucket. Mount
-each durable EBS/PVC volume at `[[disks]].path`:
+- **Process-scoped backup scratch:** on every startup, `cladefsd` mints a fresh random RFC 9562
+  UUIDv7 incarnation (`GetStatsResponse.wal_id`) and wipes `<disk>/peer-wal/` on its local NVMe.
+  Backup replicas are written with `O_DIRECT` (no `fdatasync`), keeping the simplicity of RAM with
+  the capacity of local NVMe and zero frozen on-disk replica format.
+- **Ratchet requirement:** `FSYNC_LEVEL_WAL` requires a home bucket ratcheted to `storage >= 12`
+  (`bucket layout` v44, `Record::wal_peer`). Follow the
+  [upgrade procedure](#upgrading-and-rolling-back-a-host) before advancing an older bucket.
+- **Failure-domain placement (`[peers].zone`):** configure each host's availability zone or rack
+  under `[peers]` so writers automatically prefer a backup peer in a different zone:
 
 ```toml
 [[disks]]
-id = "ebs0"
-durable = true
-path = "/var/lib/cladefsd/ebs0"   # durable EBS/PVC mount holding volume.sb, volume.lock, and cells/
-cap = "200GiB"                    # optional per-disk capacity cap enforced by the disk governor
-headroom = "16GiB"                # free-space headroom reserved by the disk governor
+id = "nvme0"
+path = "/var/lib/cladefsd/nvme0"  # ordinary ephemeral local NVMe holding cells/ and peer-wal/
+cap = "200GiB"
+headroom = "16GiB"
 
-[disk]
-part_cache_dirs = ["/mnt/nvme0/part-cache"] # optional local NVMe part-cache off the durable EBS/PVC
-# detach_idle_secs = 2            # optional idle detach grace window (unset: keep head.wal attached while open and writable)
+[peers]
+zone = "us-east-1a"               # optional failure-domain hint for cross-AZ backup selection
 ```
 
-- **Removed legacy `[wal]` config:** the `[wal]` section (`dir`, `loss_key_file`,
-  `detach_idle_secs`, and the retired POSIX WAL ring controls `segment_bytes`,
-  `preallocate_segments`, `max_bytes`, `reserve_bytes`) and `[[disks]].wal_dir` were removed and
-  fail immediately at startup; govern durable volume space via `[[disks]].cap` and
-  `[[disks]].headroom`, and configure shared durable roots or idle detach under `[disk]`
-  (`shared_volume_dir`, `detach_idle_secs`). Separate `[disk].shared_volume_dir` mounts outside
-  `[[disks]].path` are rejected at startup because durable payloads live directly in each disk's
-  `cells/` directory.
-- **Persistent identity (`wal_id`) & legacy upgrade:** on first boot, `cladefsd` writes a
-  persistent RFC 9562 UUIDv7 into `<disk>/volume.sb` and holds an exclusive `flock` on
-  `<disk>/volume.lock` (plus `<disk>/wal/wal.lock` whenever a legacy `wal.sb` is present so older
-  binaries cannot open the volume concurrently). The upgrade inherits the exact legacy UUIDv7
-  from `wal.sb`. Advertised via `ListDisks` (`DiskInfo.wal_id`, `cladefsctl
-  disks`), `GetStatsResponse.wal_ids` / `wal_id` (`cladefsctl stats`), and
-  `cladefsd_wal_info{disk="...",wal_id="..."} 1`.
-- **Upgrading a host that wrote a POSIX WAL.** A clean shutdown can leave uploaded commits in
-  the active segment. On startup, including after rollback, `cladefsd` checks the entire ring
-  under both locks. It authenticates each entry with the cell's keys and checks the commit
-  against the recovered bucket state. The bucket and KMS must be available for this check.
-  A cell lookup that takes over 30 seconds stops startup with the ring intact. A later
-  writer may have superseded an earlier Ordered branch, so retirement does not prove
-  every historical write was uploaded. If the bucket covers the commit sequences and
-  the cells have no WAL attachment, the daemon moves the
-  segments into a new `retired-<uuid>/` directory beside `wal.sb`, oldest first. This keeps
-  the original files on the same disk without copying them. They still occupy disk space.
-  An interrupted move leaves a suffix that the next startup checks again.
-- **If verification fails**, preserve the entire disk, including the cell directories, `wal.sb`
-  and all segments. Check bucket and KMS access first. This upgrade does not replay pending
-  commits. For a ring that still needs recovery, exclude other writers, snapshot the disk
-  and confirm the previous release supports the bucket's current storage version. Start that
-  release alone with all original mounts and its original configuration. Let its startup
-  recovery finish before shutdown. For each affected cell still owned here, use
-  `cladefsctl --socket "$CONTROL_SOCKET" sync TENANT/CELL` to wait for upload. This command
-  covers one cell and does not rotate the ring. Check the recovery logs for errors, then
-  stop cleanly and retry the upgrade. Never delete live segments or force-drop WAL ownership
-  to bypass verification.
-- **Migrating durable volume layout:** because active `FSYNC_LEVEL_WAL` cells record their owning
-  volume's `wal_id` in `<C>head.wal`, changing a disk's volume identity while cells still reference
-  the old volume will safely refuse takes with `WalHeld` until the old volume is mounted again to
-  drain (or explicitly dropped via `--force-drop-wal`). Before changing layout, stop writers and
-  run `cladefsctl sync TENANT/CELL` for each affected cell, checking `cladefsctl stat --json
-  TENANT/CELL` for a null `wal_id`.
-- **Ownership and automatic O(cells) reattach drain:** while a cell has un-uploaded
-  `FSYNC_LEVEL_WAL` commits, `<C>head.wal` records `Some(wal_id)`. A host without that volume
-  cannot take the cell (`FAILED_PRECONDITION` naming the owning `wal_id`). When the pod restarts
-  or the PVC reattaches to a replacement node, `cladefsd`'s startup scanner discovers un-uploaded
-  cells in O(cells) under `<disk>/cells/`, resumes background coalesced uploads to cold storage,
-  clears `<C>head.wal = None`, and lets foreground VM opens adopt any draining cell in place.
-#### Permanent loss of a WAL volume
+- **Removed legacy WAL volume config:** `[[disks]].durable`, `[disk].shared_volume_dir`,
+  `[disk].detach_idle_secs`, `[daemon].drain_mode = "wal"`, `[wal].*`, and `[[disks]].wal_dir`
+  were removed and fail immediately at startup.
+- **Controlled shutdown (`SIGTERM`) has zero `fsync` pause:** when a backup peer `B1` receives
+  `SIGTERM`, it marks itself draining and pushes a `DrainRequested` signal on all active
+  `PeerWalStream`s before stopping its peer gRPC server. Each writer performs a make-before-break
+  handoff to a healthy peer `B2` (attaching `B2`, waiting for `B1`'s segments to upload, atomically
+  swapping `<C>head.wal_peer` from `B1` to `B2`, and dropping `B1`), while `B1` also self-drains
+  any orphaned replicas from crashed writers to object storage before exiting cleanly.
+- **Uncontrolled single-node loss:**
+  - If the **writer** crashes, the replacement host reads `<C>head.wal_peer`, verifies `B1`'s
+    incarnation via `PeerWalCheck`, takes `<C>head`, fences and streams the replicated tail from
+    `B1` via `PeerWalFenceAndRead`, verifies all MACs, uploads the tail to object storage, clears
+    `wal_peer`, and drops `B1`.
+  - If the **backup peer** crashes while the writer is alive, the writer transparently falls back
+    to object storage for in-flight commits, drains its tail, clears the dead peer, and attaches
+    a fresh backup peer `B2`.
 
-**Irreversible across all tenants.** Fence the old instance and prevent its volume,
-snapshots and clones from ever being mounted by a writer again. Confirm the UUID against
-the volume inventory. A declaration cannot stop a running writer. Upgrade every host
-before declaring loss: older builds either ignore declarations or cannot decode v2 JSON
-declarations and must stay fenced. Restrict writes and deletes under `lost-wal-volumes/`
-to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
+#### Permanent double-node loss (`declare-wal-lost`)
+
+If **both** the writer and its backup peer are permanently lost simultaneously before the tail
+reached object storage, takeover safely refuses with `FAILED_PRECONDITION` (`WalHeld`) naming the
+lost backup peer's incarnation UUID.
+
+**Irreversible across all tenants.** Confirm that both the writer and the named backup incarnation
+are permanently dead and fenced before declaring loss. Restrict writes and deletes under
+`lost-wal-volumes/` to the recovery operator via bucket IAM and exclude it from lifecycle expiry.
 
 ```sh
-cladefsctl declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_UUID" "PVC destroyed"
+cladefsctl declare-wal-lost "$ROOT_BUCKET_URL" "$WAL_INC_UUID" "simultaneous writer + backup loss"
 ```
 
-The command creates one immutable JSON object at `lost-wal-volumes/<uuid>` in the
-formatted root bucket. Its first timestamp and optional reason (up to 512 bytes)
-survive retries. No cell scan is needed. A host refuses to start with a declared-lost
-WAL volume. When another host takes an affected cell, the daemon warns, clears
-the matching attachment in the conditional head write and recovers the uploaded
-state. All later local-only commits may be lost. Placement tokens, storage gates
-and WAL eligibility still apply. An unreadable or malformed declaration
-never authorizes takeover. This does not change the storage ratchet.
+The command creates one immutable JSON object at `lost-wal-volumes/<uuid>` in the formatted root
+bucket. Its first timestamp and optional reason (up to 512 bytes) survive retries. When another
+host takes an affected cell, the daemon warns, clears `wal_peer` in the conditional head write,
+and recovers from the latest uploaded object-storage state.
 
-- **Disaster recovery (`--force-drop-wal`):** if a durable volume is permanently destroyed before
-  its tail uploaded, check the reported WAL ID against `cladefsd_wal_info` and the volume
-  inventory. Only after confirming the loss, take the cell on another host with a higher fencing
-  token. For a disk cell, use this command.
+- **Per-cell disaster recovery (`--force-drop-wal`):** for a single cell whose writer and backup
+  incarnation are confirmed permanently lost, you may alternatively take the cell with a higher
+  fencing token:
   ```sh
   cladefsctl take --force-drop-wal CAPACITY TENANT/CELL TOKEN
   ```
-  This explicitly drops the unrecoverable local tail and resumes from the latest cold-uploaded state.
+  This explicitly drops the unrecoverable tail and resumes from the latest uploaded state.
 
 ## Encryption, KMS backends, and shredding
 
@@ -1374,7 +1327,7 @@ Key metric families present from boot:
 | `cladefsd_page_cache_bytes`, `_dirty_bytes`, `_writeback_bytes`, `_stuck_bytes`, `_limit_bytes`, `_dirty_limit_bytes`, `_flush_stalls_total`, `_flush_stalled_seconds_total`, `_flusher_died` | Cell page cache residency, dirty/writeback/stuck bytes, limits, writer stalls, and flusher health. |
 | `cladefsd_memory_full`, `_pressure`, `_thrashing`, `_full_entered_total`, `_refaults_total`, `_refaults_per_second`, `_floor_bytes`, `_target_bytes`, `_psi_some_avg10_bps`, `_psi_full_avg10_bps`, `_kernel_cold_harvested_bytes_total`, `cladefsd_vm_reclaim_bytes_total`, `_attempts_total`, `_errors_total` | Memory governor state, floor/target, PSI (basis points), refaults, `cachestat(2)` cold-slab harvests, and proactive VM `memory.reclaim` activity (also returned by `GetStats`). |
 | `cladefsd_host_disk_*_bytes{device}`, `cladefsd_host_disk_pressure`, `_cap_bytes`, `_cache_cap_bytes`, `_state`, `_placement`, `cladefsd_part_cache_shard_state` | Per-disk (`MAJOR:MINOR`) size, free, headroom, allowance, cells/unframed/reserved/pledged/cache/spare/other bytes, pressure, caps, health state, placement mode, and part-cache shard health. |
-| `cladefsd_wal_info`, `cladefsd_wal_used_bytes`, `_max_bytes`, `cladefsd_wal_device_size_bytes`, `_free_bytes` | POSIX WAL identity (`wal_id`), live usage, configured soft cap, and backing volume size/free space. |
+| `cladefsd_peer_wal_info{incarnation}`, `cladefsd_peer_wal_active_replicas` | Process-scoped Peer WAL incarnation UUID and count of active backup replicas held on local NVMe (byte usage is accounted under `cladefsd_host_disk_wal_bytes{device}`). |
 | `cladefsd_otel_spans_exported_total`, `_dropped_total`, `_failed_total` | OTLP span export counters (enable via `[telemetry].otlp = true`; see [`docs/tracing.md`](tracing.md)). |
 
 ### Logging and signals
@@ -1418,8 +1371,6 @@ the `cladefsd` scrape job, validated in CI by `scripts/check-alerts.sh` (`promto
 | `CladefsdVmProcessesWedged` | warning | `cladefsd_vm_processes_wedged > 0` for 15m: killed VM processes have not exited. |
 | `CladefsdDiskPressure` | warning | `cladefsd_host_disk_pressure == 1` for 10m: uploads urged, tenants held to weighted shares. |
 | `CladefsdDiskFull` | critical | `cladefsd_host_disk_free_bytes < cladefsd_host_disk_headroom_bytes` for 5m: writes risk `ENOSPC`. |
-| `CladefsdWalSpaceLow` | warning | POSIX WAL volume under 20% free for 5m. |
-| `CladefsdWalSpaceCritical` | critical | POSIX WAL volume under 10% free for 2m: `FSYNC_LEVEL_WAL` commits risk `ENOSPC`. |
 | `CladefsdUnqualifiedBuild` | warning | `cladefsd_build_info` reports a `-dirty` or `unknown` commit. |
 | `CladefsdBuildsDiffer` | warning | Hosts run more than one `cladefsd_build_info{commit}` for 24h (incomplete rollout). |
 
@@ -1635,24 +1586,12 @@ matching `insecure_disable_mtls` on all hosts):
      and FUSE disk files stop accepting new work and flush/close;
    - any remaining VM connections are closed (VMs exit 158/160), in-flight requests and control
      calls finish, and open fork versions close.
-   - under the default `[daemon].drain_mode = "bucket"` (ephemeral local NVMe hosts), every cell's
-     uploader finishes uploading local commits to object storage, checkpoints if due, clears
-     `Record::wal = None`, and stops.
-   - under `[daemon].drain_mode = "wal"` (hosts with durable, reattachable EBS/PVC WAL volumes),
-     `FSYNC_LEVEL_WAL` cells' accepted commits are synced to the POSIX WAL / local storage, their
-     uploaders stop cleanly without waiting for object storage, `Record::wal` stays attached
-     (fencing another host's take), remaining un-uploaded cells/bytes are logged, and each WAL
-     closes cleanly releasing `wal.lock`. On restart, foreground opens adopt recovered cells
-     cleanly without waiting for background cold uploads to finish. `FSYNC_LEVEL_ORDERED` cells
-     have no `Record::wal` to fence another host's take, so they drain as under `"bucket"`:
-     their uploaders finish uploading before the drain completes, and a bucket outage that
-     outlasts `drain_secs` fails the drain (exit `1`).
-     After a failed upload, keep the data directories and reopen the cell on the restarted
-     daemon before allowing another host to take it. Once the bucket is reachable, opening
-     the cell replays its locally flushed commits and resumes uploads. The startup drainer
-     cannot claim an unfenced cell on its own. A different host taking the cell first can
-     lose the unuploaded tail. An ordinary `Ordered` acknowledgement still does not guarantee
-     that the commit reached local storage before a crash.
+   - if this host holds any Peer WAL backup replicas for remote writers, it signals `DrainRequested`
+     on every active `PeerWalStream` (so writers perform zero-pause `B1 -> B2` handoff), self-drains
+     any orphaned replicas from crashed writers to object storage, and waits for its Peer WAL store
+     to empty before stopping its peer gRPC service;
+   - every locally open cell's uploader finishes uploading local commits to object storage,
+     checkpoints if due, clears `Record::wal_peer = None`, drops its backup peer replica, and stops;
    - Clean completion logs `"drained in ...: every store closed"` and exits `0`. Timeout logs what
      remained and exits `1`.
 4. **Install the new binaries in lockstep:** upgrade `cladefsd`, `cladefsctl`, `cladefs-gc`,

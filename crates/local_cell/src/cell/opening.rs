@@ -12,6 +12,17 @@ impl<D: Dir> Recovering<D> {
         self.bucket_storage = Some(storage);
     }
 
+    /// Underlying cell directory (for staging peer-recovered WAL segments before [`Self::reload_wal`]).
+    pub(crate) fn dir(&self) -> &D {
+        &*self.dir
+    }
+
+    /// Re-scans `self.dir` after peer WAL recovery has staged verified segment logs and own extents.
+    pub(crate) fn reload_wal(&mut self) -> Result<(), Error> {
+        self.wal = crate::wal::recover(&*self.dir, self.file.cell, None)?;
+        Ok(())
+    }
+
     /// The cell.
     pub fn cell(&self) -> CellId {
         self.file.cell
@@ -128,12 +139,14 @@ impl<D: Dir> Recovering<D> {
             self.remove_files([segment_path(segment)], &footer);
         }
         for kind in [SEGMENTS, EXTENTS] {
-            dir.sync_dir(&cell_dir(kind, cell.id))?;
+            if let Err(err) = dir.sync_dir(&cell_dir(kind, cell.id))
+                && !not_found(&err)
+            {
+                return Err(err.into());
+            }
         }
         // Dropping local WAL also invalidates any local-punch tail (best-effort; may not exist).
         let _ = dir.remove(crate::layout::LOCAL_PUNCH);
-        // Dropping local WAL also invalidates any wal-attached marker (best-effort; may not exist).
-        let _ = dir.remove(crate::wal_volume::WAL_ATTACHED);
         self.wal.start_file.write(dir, None)?;
         dir.barrier()?;
         self.wal.start = None;

@@ -56,8 +56,8 @@ pub(crate) const FORMAT: formats::Format = formats::Format::new("block device", 
 // format 3. Updating this assertion when a future storage level introduces format 4 ensures any
 // new writer gate stays tied to the write floor.
 const _: () = assert!(
-    formats::gates::OLDEST_WRITABLE_STORAGE == 10
-        && formats::gates::CURRENT_STORAGE == 11
+    formats::gates::OLDEST_WRITABLE_STORAGE == 11
+        && formats::gates::CURRENT_STORAGE == 12
         && FORMAT.current == 3,
     "storage ratchet floor/current moved: review block_device writer format version"
 );

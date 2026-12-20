@@ -361,6 +361,13 @@ pub(super) async fn prepare_on(
     cladefs_core::bucket::ask_peers_on(&daemon.host, bucket.clone(), asking)?;
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache);
     let serving = serving.map_err(|err| failed(&err.to_string()))?;
+    daemon.set_peer_wal_client(crate::peer_wal::GrpcPeerWalClient::new(
+        daemon,
+        url.clone(),
+        region,
+        site.clone(),
+        daemon.peer_zone().map(str::to_owned),
+    ));
     let server = Server { daemon: Arc::clone(daemon), bucket: url, region, site, serving };
     #[cfg(not(madsim))]
     bound.0.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
@@ -430,11 +437,12 @@ pub(super) enum ApplyGeneration {
 }
 
 /// Validates and filters a `SetScopedPeers` request into the local daemon's same-site peer
-/// addresses (`EINVAL` on any invalid address or site label, `ENOTSUP` if peering is disabled).
+/// `(address, optional_zone)` pairs (`EINVAL` on any invalid address or site label, `ENOTSUP` if
+/// peering is disabled).
 pub(super) fn resolve_scoped_peers(
     daemon: &Daemon,
     peers: Vec<crate::control::proto::PeerEndpoint>,
-) -> Result<Vec<String>, cladefs_core::Errno> {
+) -> Result<Vec<(String, Option<String>)>, cladefs_core::Errno> {
     let _peers =
         cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let my_site = site_on(daemon);
@@ -449,7 +457,8 @@ pub(super) fn resolve_scoped_peers(
             return Err(cladefs_core::Errno::EINVAL);
         }
         if endpoint.site == my_site {
-            filtered.push(endpoint.address);
+            let zone = (!endpoint.zone.is_empty()).then_some(endpoint.zone);
+            filtered.push((endpoint.address, zone));
         }
     }
     Ok(filtered)
@@ -461,7 +470,7 @@ pub(super) fn is_scoped_governed(daemon: &Daemon) -> bool {
     *daemon.peers_generation.lock().unwrap() == PeerGeneration::Scoped
 }
 
-/// Resolves a `SetPeers` request into `(local_addresses, publish_to_bucket_events)`:
+/// Resolves a `SetPeers` request into `(local_endpoints_with_zones, publish_to_bucket_events)`:
 ///
 /// - When `peers` is non-empty or `scoped` is true (deprecated in favor of `SetScopedPeers`),
 ///   `addresses` must be empty (`EINVAL`), every endpoint's address and site is validated, only
@@ -474,7 +483,7 @@ pub(super) fn resolve_set_peers(
     addresses: Vec<String>,
     peers: Vec<crate::control::proto::PeerEndpoint>,
     scoped: bool,
-) -> Result<(Vec<String>, bool), cladefs_core::Errno> {
+) -> Result<(Vec<(String, Option<String>)>, bool), cladefs_core::Errno> {
     let _peers =
         cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let my_site = site_on(daemon);
@@ -487,20 +496,23 @@ pub(super) fn resolve_set_peers(
         return Ok((filtered, false));
     }
     check_on(daemon, &addresses)?;
-    Ok((addresses, my_site.is_empty()))
+    Ok((addresses.into_iter().map(|a| (a, None)).collect(), my_site.is_empty()))
 }
 
-/// Installs `addresses` directly on `daemon` (marking peer governance [`PeerGeneration::Scoped`]
-/// so subsequent legacy unscoped `events` polls cannot overwrite this daemon's site-scoped ring).
-pub(super) fn set_local_on(
+/// Installs `(address, optional_zone)` endpoints directly on `daemon` (marking peer governance
+/// [`PeerGeneration::Scoped`] so subsequent legacy unscoped `events` polls cannot overwrite this
+/// daemon's site-scoped ring).
+pub(super) fn set_local_with_zones_on(
     daemon: &Daemon,
-    addresses: Vec<String>,
+    endpoints: Vec<(String, Option<String>)>,
 ) -> Result<(), cladefs_core::Errno> {
+    let addresses: Vec<String> = endpoints.iter().map(|(a, _)| a.clone()).collect();
     check_on(daemon, &addresses)?;
     let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let mut current = daemon.peers_generation.lock().unwrap();
     log::info!("cladefsd: peers (site {:?}): {}", site_on(daemon), addresses.join(","));
-    peers.set(addresses.clone());
+    peers
+        .set_with_zones(endpoints.into_iter().map(|(addr, zone)| (addr, zone.unwrap_or_default())));
     bucket_cell::buggify::probe("peer_set_peers");
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
@@ -724,6 +736,7 @@ struct Limited {
     small: crate::control::Drained<PeerServer<Server>>,
     file: crate::control::Drained<PeerServer<Server>>,
     hand_over: crate::control::Drained<PeerServer<Server>>,
+    peer_wal: crate::control::Drained<PeerServer<Server>>,
 }
 
 #[cfg(not(madsim))]
@@ -735,14 +748,16 @@ impl Limited {
                 .max_decoding_message_size(most)
                 .max_encoding_message_size(MESSAGE_MOST)
         };
-        // Keep `GetPart` and `MigrateFile` cancellable inline: `GetPart` is read-only (review 460
-        // #2922), and `MigrateFile` awaits the per-cell migration turn before `to_the_end`
-        // detaches and tracks the actual write in `peers_work` (review 463 #2952).
+        // Keep `GetPart`, `MigrateFile`, and `PeerWalStream` cancellable inline: `GetPart` is
+        // read-only (review 460 #2922), `MigrateFile` awaits the per-cell migration turn before
+        // `to_the_end` detaches (review 463 #2952), and `PeerWalStream` is a long-lived
+        // bidirectional replication stream carrying up to `MESSAGE_MOST` frames.
         Self {
             get_part: crate::control::Drained::peers_cancellable(daemon, limited(SMALL_MOST)),
             small: crate::control::Drained::peers(daemon, limited(SMALL_MOST)),
             file: crate::control::Drained::peers_cancellable(daemon, limited(FILE_MOST)),
             hand_over: crate::control::Drained::peers(daemon, limited(HAND_OVER_MOST)),
+            peer_wal: crate::control::Drained::peers_cancellable(daemon, limited(HAND_OVER_MOST)),
         }
     }
 }
@@ -785,6 +800,7 @@ where
             "/cladefs.peer.v1.Peer/MigrateHandOver"
             | "/cladefs.peer.v1.Peer/PreCopyEphemeralHandover"
             | "/cladefs.peer.v1.Peer/ReceiveEphemeralHandover" => &mut self.hand_over,
+            "/cladefs.peer.v1.Peer/PeerWalStream" => &mut self.peer_wal,
             _ => &mut self.small,
         };
         service.call(request)
@@ -1837,6 +1853,54 @@ impl proto::peer_server::Peer for Server {
                 Err(Status::unavailable(err.to_string()))
             }
         }
+    }
+
+    type PeerWalStreamStream = crate::peer_wal::PeerWalServerStream;
+
+    async fn peer_wal_stream(
+        &self,
+        request: Request<tonic::Streaming<proto::PeerWalClientMsg>>,
+    ) -> Result<Response<Self::PeerWalStreamStream>, Status> {
+        crate::peer_wal::serve_stream(
+            Arc::clone(&self.daemon),
+            self.bucket.clone(),
+            self.region,
+            self.site.clone(),
+            request,
+        )
+        .await
+    }
+
+    async fn peer_wal_check(
+        &self,
+        request: Request<proto::PeerWalCheckRequest>,
+    ) -> Result<Response<proto::PeerWalCheckResponse>, Status> {
+        crate::peer_wal::serve_check(&self.daemon, &self.bucket, self.region, &self.site, request)
+            .await
+    }
+
+    type PeerWalFenceAndReadStream = crate::peer_wal::PeerWalChunkStream;
+
+    async fn peer_wal_fence_and_read(
+        &self,
+        request: Request<proto::PeerWalFenceAndReadRequest>,
+    ) -> Result<Response<Self::PeerWalFenceAndReadStream>, Status> {
+        crate::peer_wal::serve_fence_and_read(
+            &self.daemon,
+            &self.bucket,
+            self.region,
+            &self.site,
+            request,
+        )
+        .await
+    }
+
+    async fn peer_wal_drop(
+        &self,
+        request: Request<proto::PeerWalDropRequest>,
+    ) -> Result<Response<proto::PeerWalDropResponse>, Status> {
+        crate::peer_wal::serve_drop(&self.daemon, &self.bucket, self.region, &self.site, request)
+            .await
     }
 }
 

@@ -641,9 +641,8 @@ pub(super) async fn delete_alone(
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
     let is_ephemeral = ephemeral_on_disk || taking.is_some();
-    let our_wal = daemon.wal_for_path(&path).map(|w| w.id());
-    let wal_attached_check = match async {
-        let promoting_blocks = if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
+    let promoting_blocks = match async {
+        if exists(&path.join(local_cell::PROMOTING_MARKER)).await? {
             if exists(&path.join(local_cell::DESCRIPTION)).await? {
                 let check = path.clone();
                 blocking(move || match local_cell::host_ephemeral(&check) {
@@ -653,7 +652,7 @@ pub(super) async fn delete_alone(
                         Err(Errno::EIO)
                     }
                 })
-                .await?
+                .await
             } else {
                 // Once `delete_on` has passed `delete_unpromoted` and renamed `store` to
                 // `store.deleted`, a leftover `PROMOTING_MARKER` must not block retries from
@@ -663,76 +662,19 @@ pub(super) async fn delete_alone(
                     Ok(!local_cell::deleting_host(&check)
                         .map_err(|err| stat_failed(&check, err))?)
                 })
-                .await?
+                .await
             }
         } else {
-            false
-        };
-        let blocked = promoting_blocks;
-        // `mark_wal_attached` + `sync_dir` always precedes `set_wal(Some)` and `clear_wal_attached`
-        // is serialized under `LocalCell::opened` after `set_wal(None)`, so `WAL_ATTACHED` is both
-        // necessary and sufficient to guard durable WAL commits without falsely blocking `DropCell`
-        // on non-WAL (`Ordered`/`Uploaded`) cells during bucket outages (C3).
-        let wal_attached = if !blocked
-            && !delete_bucket
-            && bucket_cell::rules().wal_drop_refuses_attached
-            && exists(&path.join(local_cell::wal_volume::WAL_ATTACHED)).await?
-        {
-            let check = path.clone();
-            // Reading `store` best-effort here: if unreadable, `Some(None)` fails closed below.
-            Some(blocking(move || Ok(local_cell::host_cell(&check).ok())).await?)
-        } else {
-            None
-        };
-        Ok::<_, Errno>((blocked, wal_attached))
+            Ok(false)
+        }
     }
     .await
     {
-        Ok((true, _)) => {
-            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
-        }
-        Ok((false, wal_attached)) => wal_attached,
+        Ok(blocked) => blocked,
         Err(errno) => return DeleteResult { outcome: Err(errno.into()), local_removed: false },
     };
-    if let Some(maybe_cell_id) = wal_attached_check {
-        // Verify against `<C>head.wal` in the cell's AUTHORITATIVE bucket (`bucket_of`, not the
-        // home bucket alone; High #14) before refusing: if another host force-dropped or detached
-        // this volume's WAL (`head.wal != Some(our_wal)` or cell deleted), the local `wal-attached`
-        // marker is proven stale and `DropCell` may remove the obsolete directory. If the bucket is
-        // unreachable or still names our volume, fail closed with `EBUSY` (board 17308).
-        let authoritative_bucket = bucket_of(daemon, &path).await;
-        let proven_stale =
-            if let (Some(cell_id), Ok(bucket)) = (maybe_cell_id, authoritative_bucket) {
-                match tokio::time::timeout(
-                    std::time::Duration::from_millis(500),
-                    bucket_cell::head::read(&*bucket, cell_id),
-                )
-                .await
-                {
-                    Ok(Ok(read)) => match read.head() {
-                        Ok(Some(head)) => match head.wal {
-                            None => true,
-                            Some(w) => our_wal.is_some_and(|ours| w != ours),
-                        },
-                        Ok(None)
-                        | Err(bucket_cell::Error::NoCell | bucket_cell::Error::Deleted) => true,
-                        // Any unreadable/corrupt head fails closed (`EBUSY`) to protect local WAL data.
-                        Err(_) => false,
-                    },
-                    // Bucket unreachable or timed out: fail closed (`EBUSY`) rather than dropping WAL.
-                    Ok(Err(_)) | Err(_) => false,
-                }
-            } else {
-                false
-            };
-        if !proven_stale {
-            log::warn!(
-                "cladefsd: refusing DropCell on {}: durable WAL commits still attached \
-                 (wal-attached); sync cell first",
-                path.display()
-            );
-            return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
-        }
+    if promoting_blocks {
+        return DeleteResult { outcome: Err(Errno::EBUSY.into()), local_removed: false };
     }
     bucket_cell::buggify::maybe_yield("cells::delete_alone").await;
     let _guards = (taking, held, deleting, deleting_promote);

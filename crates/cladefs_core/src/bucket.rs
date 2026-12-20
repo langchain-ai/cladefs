@@ -2183,22 +2183,88 @@ mod tests {
         assert_eq!((record.map(made), live(&others, &bucket).await), (Some(OWN), lives()));
     }
 
-    /// Board 17272: a `Fsync::Wal` cell backed by a POSIX WAL must NOT stall on `max_lag` or
-    /// `max_lag_bytes` while the bucket is black-holed and WAL space remains available; once
-    /// bucket connectivity returns, every committed block uploads cleanly.
+    /// Board 17272: an `Fsync::Wal` cell must NOT stall on `max_lag` or `max_lag_bytes` while the
+    /// bucket is black-holed and local disk headroom remains available; once bucket connectivity
+    /// returns, every committed block uploads cleanly.
     #[tokio::test(flavor = "multi_thread")]
     async fn wal_cell_ignores_upload_lag_bounds_during_outage() {
+        use futures::future::BoxFuture;
+        use local_cell::peer_wal::{PeerWalClient, PeerWalError, PeerWalStream, ReplicaRecord};
         use std::sync::atomic::Ordering::Relaxed;
+
+        struct StubStream(bucket_cell::layout::WalPeer);
+        impl PeerWalStream for StubStream {
+            fn peer(&self) -> &bucket_cell::layout::WalPeer {
+                &self.0
+            }
+            fn append(
+                &self,
+                _record: Arc<ReplicaRecord>,
+            ) -> BoxFuture<'static, Result<(), PeerWalError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn trim(&self, _through_segment: u64) {}
+            fn drain_requested(&self) -> BoxFuture<'static, bool> {
+                Box::pin(std::future::pending())
+            }
+            fn close(&self, _drop_replica: bool) -> BoxFuture<'static, ()> {
+                Box::pin(async {})
+            }
+        }
+        struct StubPeerWalClient([u8; 16]);
+        impl PeerWalClient for StubPeerWalClient {
+            fn pick_peer(&self, exclude: &[String]) -> Option<String> {
+                let addr = "127.0.0.1:9999".to_owned();
+                (!exclude.contains(&addr)).then_some(addr)
+            }
+            fn open_stream(
+                &self,
+                _cell: bucket_cell::layout::CellId,
+                writer_epoch: u64,
+                _base_commit: u64,
+                addr: &str,
+            ) -> BoxFuture<'static, Result<Arc<dyn PeerWalStream>, PeerWalError>> {
+                let peer = bucket_cell::layout::WalPeer {
+                    epoch: writer_epoch,
+                    incarnation: self.0,
+                    addr: addr.to_owned(),
+                };
+                Box::pin(async move { Ok(Arc::new(StubStream(peer)) as Arc<dyn PeerWalStream>) })
+            }
+            fn check_peer(
+                &self,
+                _cell: bucket_cell::layout::CellId,
+                peer: &bucket_cell::layout::WalPeer,
+            ) -> BoxFuture<'static, Result<bool, PeerWalError>> {
+                let ok = peer.incarnation == self.0;
+                Box::pin(async move { Ok(ok) })
+            }
+            fn fence_and_read(
+                &self,
+                _cell: bucket_cell::layout::CellId,
+                _new_epoch: u64,
+                _peer: &bucket_cell::layout::WalPeer,
+            ) -> BoxFuture<'static, Result<Vec<ReplicaRecord>, PeerWalError>> {
+                Box::pin(async { Ok(Vec::new()) })
+            }
+            fn drop_replica(
+                &self,
+                _cell: bucket_cell::layout::CellId,
+                _peer: &bucket_cell::layout::WalPeer,
+            ) -> BoxFuture<'static, Result<(), PeerWalError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
         let dir = tempfile::tempdir().unwrap();
         let objects: Arc<dyn object_store::ObjectStore> = Arc::new(InMemory::new());
         let gated = Arc::new(Gated::over(objects.clone()));
         let bucket = Arc::new(ObjectBucket::new(gated.clone(), "wal-lag"));
-        let volume = local_cell::wal_volume::WalVolume::open(dir.path(), None).await.unwrap();
         let options = local_cell::upload::Options {
             interval: Duration::from_millis(50),
             max_lag: 2,
             max_lag_bytes: 4096,
-            volume: Some(volume),
+            peer_wal: Some(Arc::new(StubPeerWalClient(bucket_cell::layout::new_wal_uuid_v7()))),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };

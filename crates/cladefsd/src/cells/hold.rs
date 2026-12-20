@@ -132,6 +132,7 @@ pub(super) enum Then {
     /// The daemon's hold of its path.
     LetGo { _hold: Hold },
     /// cladefs: what says a cell kept open is closed, to what closes it ([`Kept`]).
+    #[cfg(not(madsim))]
     SayClosed { _closing: futures::channel::oneshot::Sender<std::convert::Infallible> },
 }
 
@@ -400,48 +401,6 @@ pub(super) fn keep_with(
     keep_inner(daemon, hold, open_cell, adoptable, false, None)
 }
 
-/// Parks a recovered WAL cell in `daemon.table` for background cold uploading while allowing
-/// immediate foreground adoption or non-blocking displacement (board 17273).
-///
-/// Returns `(weak_handle, displaced_rx)` without keeping a strong `Arc<HeldCell>` on the caller
-/// so `Kept::try_adopt` can unwrap `Arc<HeldCell>` directly. Does not spawn `let_go_when_idle`
-/// because the drainer task owns the upload lifecycle.
-pub(super) fn keep_draining(
-    _daemon: &Arc<Daemon>,
-    hold: &Hold,
-    open_cell: OpenCell,
-    adoptable: Option<AdoptableFor>,
-) -> Result<(Weak<HeldCell>, futures::channel::oneshot::Receiver<()>), OpenCell> {
-    let (displaced_tx, displaced_rx) = futures::channel::oneshot::channel();
-    let (closing, closed) = futures::channel::oneshot::channel();
-    let held = Arc::new(HeldCell {
-        open_cell: Arc::new(open_cell),
-        _then: Some(Then::SayClosed { _closing: closing }),
-    });
-    let weak = Arc::downgrade(&held);
-    let kept = Kept {
-        held,
-        closed,
-        forked: std::time::Instant::now(),
-        adoptable,
-        cut_on_displace: true,
-        displaced: Some(displaced_tx),
-    };
-    match hold.keep(kept) {
-        Ok(()) => Ok((weak, displaced_rx)),
-        Err(kept) => {
-            // `hold.keep` failed (something else open there): extract `OpenCell` back to caller.
-            drop(kept.displaced);
-            let HeldCell { open_cell, _then } = Arc::try_unwrap(kept.held)
-                .unwrap_or_else(|_| unreachable!("sole ref to rejected kept cell"));
-            drop(_then);
-            drop(kept.closed);
-            Err(Arc::try_unwrap(open_cell)
-                .unwrap_or_else(|_| unreachable!("sole ref to rejected open_cell")))
-        }
-    }
-}
-
 #[cfg(not(madsim))]
 pub(super) fn keep_inner(
     daemon: &Arc<Daemon>,
@@ -467,6 +426,7 @@ pub(super) fn keep_inner(
     };
     match hold.keep(kept) {
         Ok(()) => {
+            #[cfg(not(madsim))]
             if !cut_on_displace {
                 let idle = let_go_when_idle(
                     Arc::downgrade(daemon),
@@ -490,8 +450,8 @@ pub(super) fn keep_inner(
 /// parked by `drain_recovered_wal_cells`, except during a daemon drain, which finishes uploading
 /// before exit (`DrainMode::Bucket`), but for an `Fsync::Wal` cell in a `DrainMode::Wal` drain,
 /// whose head's `Record::wal` fences what it leaves not uploaded (boards 17273, 17370).
-pub(super) fn should_cut_kept(daemon: &Daemon, held: &HeldCell, cut_on_displace: bool) -> bool {
-    cut_on_displace && (!crate::drain::draining(daemon) || held.open_cell.wal_drains())
+pub(super) fn should_cut_kept(daemon: &Daemon, _held: &HeldCell, cut_on_displace: bool) -> bool {
+    cut_on_displace && !crate::drain::draining(daemon)
 }
 
 /// cladefs: closes `kept`, if given, a cell kept open its holder took, and returns once it is
@@ -505,17 +465,6 @@ pub(crate) async fn close_kept(daemon: &Daemon, kept: Option<Kept>) {
     {
         cut();
     }
-    drop(release_held_behind(daemon, held));
-    // Its sender dropped: closed, as said.
-    let _ = closed.await;
-}
-
-/// Closes `kept` without cutting its uploader short (used by `drain_recovered_wal_cells` after
-/// cold uploads have finished so clean close checkpoints and detaches `Record::wal = None`;
-/// board 17273).
-pub(super) async fn close_kept_clean(daemon: &Daemon, kept: Option<Kept>) {
-    let Some(Kept { held, closed, displaced, .. }) = kept else { return };
-    drop(displaced);
     drop(release_held_behind(daemon, held));
     // Its sender dropped: closed, as said.
     let _ = closed.await;

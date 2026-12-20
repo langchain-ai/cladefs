@@ -51,12 +51,12 @@ pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 2
 /// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
 /// [`formats::gates::check_writable_storage`].
 ///
-/// Both writable storage levels (`OLDEST_WRITABLE_STORAGE` = 10 and `CURRENT_STORAGE` = 11) write
+/// Both writable storage levels (`OLDEST_WRITABLE_STORAGE` = 11 and `CURRENT_STORAGE` = 12) write
 /// cell directory format 21 (`FORMAT.current`).
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
     const _: () = assert!(
-        formats::gates::OLDEST_WRITABLE_STORAGE == bucket_cell::layout::STORAGE_TRANSFER
-            && formats::gates::CURRENT_STORAGE == bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
+        formats::gates::OLDEST_WRITABLE_STORAGE == bucket_cell::layout::STORAGE_EPHEMERAL_HEAD
+            && formats::gates::CURRENT_STORAGE == bucket_cell::layout::STORAGE_PEER_WAL,
         "storage ratchet floor/current moved: update local_cell::layout::format_for_storage arms \
          and drop pre-floor encoders"
     );

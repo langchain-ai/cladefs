@@ -1309,6 +1309,7 @@ fn ended(mut head: Head, holder: u64) -> Head {
         ephemeral_owner: None,
         transfer: None,
         wal: None,
+        wal_peer: None,
         ..head
     }
 }
@@ -1370,7 +1371,8 @@ fn unmade_head_matches(found: &Head, expected: UnmadeHead) -> bool {
         && found.checkpoint.is_none()
         && found.versions.is_empty()
         && found.fast_wal.is_none()
-        && found.wal.is_none();
+        && found.wal.is_none()
+        && found.wal_peer.is_none();
     match expected {
         UnmadeHead::Untaken => untaken,
         UnmadeHead::OwnedBy { holder } => {
@@ -1576,31 +1578,6 @@ mod tests {
                 "expected BelowWriteFloor, got {err:?}"
             );
             assert_eq!(object_keys(&below_bucket).await, before);
-
-            let (floor_bucket, _ring, origin_floor) = bucket_at(OLDEST_WRITABLE_STORAGE).await;
-            let before_floor = object_keys(&floor_bucket).await;
-            let err = promote_ephemeral(
-                &*floor_bucket,
-                child,
-                crate::cell::Kind::Disk,
-                Some(origin_floor),
-                42,
-                &keys,
-            )
-            .await
-            .expect_err("promotion at storage 10 must be FormatGated for v11");
-            assert!(
-                matches!(
-                    err,
-                    Error::FormatGated {
-                        family: "storage",
-                        needed: layout::STORAGE_EPHEMERAL_HEAD,
-                        gated,
-                    } if gated == OLDEST_WRITABLE_STORAGE
-                ),
-                "expected FormatGated for STORAGE_EPHEMERAL_HEAD, got {err:?}"
-            );
-            assert_eq!(object_keys(&floor_bucket).await, before_floor);
         });
     }
 }

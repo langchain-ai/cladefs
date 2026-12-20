@@ -260,12 +260,12 @@ pub(super) async fn attached<T>(
 /// How `daemon`'s cell at `path` keeps itself in its bucket for a brand-new import/staging path.
 pub(super) fn keeping_for(
     daemon: &Daemon,
-    path: &Path,
+    _path: &Path,
 ) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
     let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
-    let volume = daemon.wal_for_path(path).cloned();
+    let peer_wal = daemon.peer_wal_client();
     Ok(local_cell::upload::Options {
         cache,
         held,
@@ -274,8 +274,7 @@ pub(super) fn keeping_for(
         interval,
         upload_closed: upload_closed(),
         inline_cleanup: daemon.inline_cleanup(),
-        volume,
-        wal_detach_idle: daemon.wal_detach_idle(),
+        peer_wal,
         ..Default::default()
     })
 }

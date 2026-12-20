@@ -703,6 +703,37 @@ impl<F: File> SegmentLog<F> {
         }
         Ok(())
     }
+
+    /// Peer WAL variant of [`Self::append`]: writes salted, MAC-authenticated `Runs::Held` records
+    /// into the local segment log file **without** calling `fdatasync` (durability comes from the
+    /// backup peer's NVMe copy), returning `(optional_4k_log_header, per_record_framed_bytes)`.
+    pub fn append_no_sync<'a>(
+        &mut self,
+        segment: SegmentId,
+        records: impl IntoIterator<Item = &'a LogRecord>,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), Error> {
+        let start = self.end;
+        let mut at = start;
+        let mut batch = Vec::new();
+        let mut each = Vec::new();
+        for record in records {
+            let framed = framed_as(record, at, self.salt, &self.encryption, self.format);
+            batch.extend_from_slice(&framed);
+            at += framed.len() as u64;
+            each.push(framed);
+        }
+        if !batch.is_empty() {
+            self.file.write_at(&batch, start)?;
+            crate::written::wrote(crate::written::Kind::Log, batch.len());
+            self.end = at;
+        }
+        let header = if start == LOG_RECORDS && !each.is_empty() {
+            log_header_as(self.salt, segment, &self.encryption, self.format)
+        } else {
+            Vec::new()
+        };
+        Ok((header, each))
+    }
 }
 
 /// `record` as a log holds it at `at`: encoded at cell-directory version `format`, MACed at `at`

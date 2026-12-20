@@ -28,7 +28,7 @@ use cladefs_core::host_cell::Opened;
 use extent_device::buffer::{BufferFuture, BufferRef, MutableBufferRef};
 use extent_device::{Device, DeviceHolder, DurableCallback, ExtentId, WriteOptions};
 use futures::TryStreamExt as _;
-use local_cell::wal_volume::WalVolume;
+use local_cell::peer_wal::{InProcessPeerWalClient, PeerWalClient, PeerWalDisk, PeerWalStore};
 use local_cell::{Description, HeldParts, HostDir, LocalCell, Options as LocalOptions};
 use object_store::ObjectStore as _;
 use object_store::memory::InMemory;
@@ -284,7 +284,7 @@ struct SqliteEnv {
     mem: Arc<InMemory>,
     bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     upload: local_cell::upload::Runtime,
-    volume: Arc<WalVolume>,
+    peer_wal: Arc<dyn PeerWalClient>,
     dir: tempfile::TempDir,
 }
 
@@ -311,8 +311,11 @@ impl SqliteEnv {
         local_kms.create(TENANT).unwrap();
         cladefs_core::bucket::set_kms_on(&host, Arc::new(local_kms)).unwrap();
         let upload = cladefs_core::bucket::runtime_on(&host).unwrap();
-        let volume = rt.block_on(WalVolume::open(dir.path(), None)).unwrap();
-        Self { host, mem, bucket, upload, volume, dir }
+        let root = dir.path().to_path_buf();
+        let host_disk = bucket_cell::host_disk::HostDisk::of(&root).unwrap();
+        let store = rt.block_on(PeerWalStore::open(vec![PeerWalDisk { root, host_disk }])).unwrap();
+        let peer_wal: Arc<dyn PeerWalClient> = InProcessPeerWalClient::new("in-process:1", store);
+        Self { host, mem, bucket, upload, peer_wal, dir }
     }
 
     fn open_cell(
@@ -349,7 +352,7 @@ impl SqliteEnv {
                 },
                 upload_closed: false,
                 held: Some(HeldParts::new()),
-                volume: Some(Arc::clone(&self.volume)),
+                peer_wal: Some(Arc::clone(&self.peer_wal)),
                 fsync: bucket_cell::layout::Fsync::Wal,
                 ..Default::default()
             };

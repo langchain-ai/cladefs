@@ -36,8 +36,6 @@ pub fn peer(host: u8) -> SocketAddr {
 /// What hosts' daemons keep, beyond their cells and their control API.
 #[derive(Clone, Copy, Debug)]
 pub struct Kept {
-    /// Simulate an ephemeral first disk on a single or mixed storage host.
-    pub scratch_first: bool,
     /// Of how many hosts, 1 to it, all serving their peers and asking each other: every host given
     /// the same list, itself among them, so that each finds a part's owner the same.
     pub peers: Option<u8>,
@@ -52,25 +50,14 @@ pub struct Kept {
     /// cladefs: the most their part caches keep, if not all they can (`CLADEFSD_PART_CACHE_BYTES`):
     /// so that they evict.
     pub cache_bytes: Option<u64>,
-    /// cladefs (board 16717): whether each host mounts a shared durable volume
-    /// (`[disk].shared_volume_dir`) at [`wal_dir`], separate from its local JBOD root so crashes
-    /// and StatefulSet PVC reattachment can be simulated independently.
-    pub wal: bool,
-    /// cladefs (board 16996): additional `ReadWrite` JBOD disks (`disk-1..disk-N`) alongside
-    /// `disk-0`, each under its own sibling directory (`<root>/disk0`, `<root>/disk1`, ...) so
-    /// per-disk volumes, single-disk `kill_disk`, and per-disk `stall_disk` faults are completely
-    /// isolated from one another.
+    /// Additional `ReadWrite` JBOD disks (`disk-1..disk-N`) alongside `disk-0`, each under its own
+    /// sibling directory (`<root>/disk0`, `<root>/disk1`, ...).
     pub extra_rw_disks: u8,
-    /// cladefs (board 16996): when `extra_rw_disks > 0` and `wal == false`, mount each durable
-    /// disk at a separate top-level PVC directory (`<root>/pvc{i}`) so per-disk PVCs can be
-    /// detached and reattached independently across hosts.
-    pub per_disk_wal_pvcs: bool,
-    /// Optional `[disk].detach_idle_secs` override for tests exercising idle detach while open.
-    pub wal_detach_idle_secs: Option<u64>,
-    /// Optional `[daemon].drain_mode` override (`Bucket` default, `Wal` for fast SIGTERM).
-    pub drain_mode: cladefs_core::config::DrainMode,
+    /// When true, assigns alternating failure-domain zones (`zone-0` / `zone-1`) to simulated
+    /// hosts via `[peers].zone` so Peer WAL cross-AZ preference is exercised.
+    pub alternating_zones: bool,
     /// When true, places `part-cache` on a separate local NVMe mount (`<root>/nvme-part-cache`)
-    /// via `[disk].part_cache_dirs` so cross-device seeding is exercised (board 17308).
+    /// via `[disk].part_cache_dirs`.
     pub nvme_part_cache: bool,
     /// `[bucket].ratchet`: whether booting ratchets the buckets to this build's latest (board
     /// 17383).
@@ -80,51 +67,30 @@ pub struct Kept {
 impl Kept {
     /// Nothing more.
     pub const NONE: Self = Self {
-        scratch_first: false,
         peers: None,
         part_cache: false,
         ephemeral: false,
         more_shards: 0,
         cache_bytes: None,
-        wal: false,
         extra_rw_disks: 0,
-        per_disk_wal_pvcs: false,
-        wal_detach_idle_secs: None,
-        drain_mode: cladefs_core::config::DrainMode::Bucket,
+        alternating_zones: false,
         nvme_part_cache: false,
         ratchet: cladefs_core::config::RatchetPolicy::Manual,
     };
 
-    /// Durable volume (`Fsync::Wal`, board 16717).
-    pub const fn wal() -> Self {
-        Self { wal: true, ..Self::NONE }
+    /// Peered cluster ready for distributed Peer WAL (`Fsync::Wal`, `docs/design/peer-wal.md`).
+    pub const fn peer_wal(count: u8) -> Self {
+        Self { peers: Some(count), ..Self::NONE }
     }
 
-    /// Multi-disk JBOD host (`1 + extra` independent `ReadWrite` durable disks, board 16996).
+    /// Multi-disk JBOD host (`1 + extra` independent `ReadWrite` disks, board 16996).
     pub const fn multi_disk(extra: u8) -> Self {
         Self { extra_rw_disks: extra, ..Self::NONE }
     }
 
-    /// Multi-disk JBOD host with separate per-disk PVC directories (`<root>/pvc{i}`, board 16996).
-    pub const fn multi_disk_pvc_wals(extra: u8) -> Self {
-        Self { extra_rw_disks: extra, per_disk_wal_pvcs: true, ..Self::NONE }
-    }
-
-    /// Multi-disk JBOD host forced onto a single shared `[disk].shared_volume_dir` (for comparing
-    /// single-volume vs per-disk multi-volume behavior on identical JBOD topologies).
-    pub const fn multi_disk_shared_wal(extra: u8) -> Self {
-        Self { wal: true, extra_rw_disks: extra, ..Self::NONE }
-    }
-
-    /// Overrides `[disk].detach_idle_secs` on booted hosts.
-    pub const fn with_wal_detach_idle_secs(mut self, secs: u64) -> Self {
-        self.wal_detach_idle_secs = Some(secs);
-        self
-    }
-
-    /// Overrides `[daemon].drain_mode` on booted hosts (board 17273).
-    pub const fn with_drain_mode(mut self, mode: cladefs_core::config::DrainMode) -> Self {
-        self.drain_mode = mode;
+    /// Assigns alternating failure-domain zones (`zone-0` / `zone-1`) per host.
+    pub const fn with_alternating_zones(mut self) -> Self {
+        self.alternating_zones = true;
         self
     }
 
@@ -134,7 +100,7 @@ impl Kept {
         self
     }
 
-    /// Places `part-cache` on a separate local NVMe directory via `[disk].part_cache_dirs` (board 17308).
+    /// Places `part-cache` on a separate local NVMe directory via `[disk].part_cache_dirs`.
     pub const fn with_nvme_part_cache(mut self) -> Self {
         self.nvme_part_cache = true;
         self
@@ -317,18 +283,11 @@ async fn boot_daemon(
     cfg.daemon.token = Some(token);
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
-    cfg.daemon.drain_mode = kept.drain_mode;
     cfg.bucket.ratchet = kept.ratchet;
     cfg.memory.bytes = Some(ByteSize(if fuzz.is_some() { 64 << 20 } else { 256 << 20 }));
     if kept.extra_rw_disks > 0 {
         for idx in 0..=kept.extra_rw_disks {
-            let disk_path = if kept.wal {
-                wal_dir(root).join(format!("disk{idx}"))
-            } else if kept.per_disk_wal_pvcs {
-                root.join(format!("pvc{idx}"))
-            } else {
-                root.join(format!("disk{idx}"))
-            };
+            let disk_path = root.join(format!("disk{idx}"));
             cfg.disks.push(DiskEntryConfig {
                 id: Some(format!("disk-{idx}")),
                 path: disk_path,
@@ -337,23 +296,17 @@ async fn boot_daemon(
                 cache_cap: None,
                 dirty_budget: None,
                 placement: PlacementSpec::ReadWrite,
-                durable: !kept.scratch_first || idx != 0,
             });
         }
     } else {
-        // When `kept.wal` is set, mount `disk-0` itself at `wal_dir(root)` (`<root>-wal`) so
-        // `volume.sb` + `cells/` live together on the simulated EBS/PVC volume while `<root>`
-        // holds ephemeral host state (boards 16717, 17308).
-        let disk0_path = if kept.wal { wal_dir(root) } else { root.to_path_buf() };
         cfg.disks.push(DiskEntryConfig {
             id: Some("disk-0".to_owned()),
-            path: disk0_path,
+            path: root.to_path_buf(),
             cap: None,
             headroom: None,
             cache_cap: None,
             dirty_budget: None,
             placement: PlacementSpec::ReadWrite,
-            durable: !kept.scratch_first,
         });
         for shard in 1..=kept.more_shards {
             cfg.disks.push(DiskEntryConfig {
@@ -366,7 +319,6 @@ async fn boot_daemon(
                 // Drain placement keeps cells on disk-0 while letting this shard cache parts and
                 // survive simulated `kill_disk` independently (board 15001, board 15027).
                 placement: PlacementSpec::Drain,
-                durable: true,
             });
         }
     }
@@ -379,16 +331,17 @@ async fn boot_daemon(
     if kept.ephemeral {
         cfg.disk.ephemeral_journal = Some(root.join("ephemeral"));
     }
-    if kept.wal && kept.extra_rw_disks > 0 {
-        cfg.disk.shared_volume_dir = Some(wal_dir(root));
-    }
-    if let Some(secs) = kept.wal_detach_idle_secs {
-        cfg.disk.detach_idle_secs = Some(secs);
-    }
     if let Some(peers) = peers {
         cfg.peers.address = Some(SocketAddr::new(ip, PEERS).to_string());
         cfg.peers.peers =
             peers.into_iter().map(|ip| SocketAddr::new(ip, PEERS).to_string()).collect();
+        if kept.alternating_zones {
+            let host_octet = match ip {
+                IpAddr::V4(v4) => v4.octets()[3],
+                IpAddr::V6(_) => 0,
+            };
+            cfg.peers.zone = Some(format!("zone-{}", host_octet % 2));
+        }
         // The tests' peer credentials (board 8437), read as a host's are: the simulated network
         // has no TLS.
         cfg.peers.tls_dir =
@@ -761,13 +714,6 @@ pub async fn connect_with(
 /// its name drawn from the test's thread's ID, which libtest gives its threads in the order the
 /// real host ran them: something outside the simulation, a seed's outcome changing with it.
 pub const ROOTS: &str = "/hosts";
-
-/// Separate mount directory for a host's POSIX WAL volume (outside its JBOD root so local JBOD
-/// loss and StatefulSet PVC detach/reattach operate independently; board 16717).
-pub fn wal_dir(root: &Path) -> PathBuf {
-    let name = root.file_name().and_then(|n| n.to_str()).unwrap_or("host");
-    root.with_file_name(format!("{name}-wal"))
-}
 
 /// cladefs: a run's cuts of the simulated network, each counted by the fault windows that hold it.
 /// madsim keeps one set of clogged links and nodes, not who clogged them, so two windows cutting

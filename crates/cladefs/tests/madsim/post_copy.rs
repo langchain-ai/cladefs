@@ -692,20 +692,30 @@ async fn paused_writer(
 async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
     let cell = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
     let (_, barrier) = paused_writer(&nodes[0], cell, cladefs::Commit::Ordered).await;
     let id = CellId { tenant: 0, id: cell };
     let before = head::read(&*bucket, id).await.unwrap();
-    assert!(before.head().unwrap().unwrap().wal.is_some());
+    assert!(before.head().unwrap().unwrap().wal_peer.is_some());
     assert_eq!(before.head().unwrap().unwrap().epoch, barrier.writer_epoch);
     // The placement token alone cannot detect this takeover.
-    let forced =
-        Taking { holder: 41, token: 10, wal: Some(wal), force_drop_wal: true, ..Taking::default() };
+    let forced = Taking {
+        holder: 41,
+        token: 10,
+        force_drop_wal: true,
+        peer_wal_enabled: true,
+        ..Taking::default()
+    };
     let after = head::take(&*bucket, id, before, &forced).await.unwrap();
-    assert_eq!(after.head.wal, None);
+    assert_eq!(after.head.wal_peer, None);
     assert_ne!(after.head.epoch, barrier.writer_epoch);
     let plan = CellHandover {
         source_memory_cell: 0,
@@ -717,7 +727,7 @@ async fn a_force_dropped_tail_cannot_be_migrated_back_into_service() {
             committed: barrier.committed,
             writer_epoch: barrier.writer_epoch,
             target_token: 12,
-            target_wal: wal.to_vec(),
+            target_wal: vec![],
             ..Default::default()
         }],
     };
@@ -801,9 +811,14 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
     };
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let (mut nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
     let mut roster = FinishHostMigrationRequest::default();
     let mut completed = Vec::new();
     let mut disks = Vec::new();
@@ -879,7 +894,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
                 committed: barrier.committed,
                 writer_epoch: barrier.writer_epoch,
                 target_token: 12,
-                target_wal: if n == 1 { wal.to_vec() } else { vec![] },
+                target_wal: vec![],
                 ..Default::default()
             });
         }
@@ -942,10 +957,7 @@ async fn retire_only_after_every_peer_has_ram_and_installed_cells() {
         if n == 1 {
             let disk = CellId { tenant: 0, id: disks[0].0 };
             let head = head::get(&*bucket, disk).await.unwrap().unwrap();
-            assert!(
-                head.wal.is_some() && head.wal != Some(wal),
-                "the test must hand over an attached source WAL"
-            );
+            assert!(head.wal_peer.is_some(), "the test must hand over an attached source Peer WAL");
             // Lose the destination after the durable decision but before
             // the first install. Recovery may only use its own disk.
             nodes[1]
@@ -1139,11 +1151,10 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
     };
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
     let disk = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
     let db = made_cell(&mgr, CellKind::Sqlite, FsyncLevel::Wal).await;
-    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
     let db_id = CellId { tenant: 0, id: db };
     let disk_id = CellId { tenant: 0, id: disk };
     let (first, last) = nodes[0]
@@ -1167,7 +1178,7 @@ async fn live_rounds_reuse_disk_and_sqlite_without_owning_either() {
                             cell,
                             source_token: 10,
                             target_token: 12,
-                            target_wal: wal.to_vec(),
+                            target_wal: vec![],
                             ..Default::default()
                         })
                         .collect(),
@@ -1653,9 +1664,14 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     };
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::peers(2) });
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peers(2));
     let mgr = manager();
-    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
 
     // 1. Quiesced WAL cell (writer_epoch != 0).
     let cell_a = made_cell(&mgr, CellKind::Disk, FsyncLevel::Wal).await;
@@ -1669,7 +1685,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
             cell: cell_a,
             source_token: 10,
             target_token: 12,
-            target_wal: wal.to_vec(),
+            target_wal: vec![],
             committed: barrier.committed,
             writer_epoch: barrier.writer_epoch,
             ..Default::default()
@@ -1774,7 +1790,22 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     );
     done_tx.send(()).unwrap();
     writer_a.await.unwrap();
-    assert!(head::get(&*bucket, id_a).await.unwrap().unwrap().swaps > swaps_live_a);
+    let deadline_a = madsim::time::Instant::now() + Duration::from_secs(10);
+    let final_a = loop {
+        mgr.spawn(async move {
+            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_a }).await.unwrap();
+        })
+        .await
+        .unwrap();
+        let h = head::get(&*bucket, id_a).await.unwrap().unwrap();
+        if h.wal_peer.is_none() && h.swaps > swaps_live_a {
+            break h;
+        }
+        assert!(madsim::time::Instant::now() < deadline_a, "cell_a close did not detach wal_peer");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(final_a.swaps > swaps_live_a);
+    assert_eq!(final_a.wal_peer, None);
 
     // 2. Idle WAL cell (writer_epoch == 0): reopening still keeps the same
     // source token, so late aborts on either host must not fence its WAL detach.
@@ -1788,7 +1819,7 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
             cell: cell_b,
             source_token: 10,
             target_token: 12,
-            target_wal: wal.to_vec(),
+            target_wal: vec![],
             ..Default::default()
         }],
     };
@@ -1845,9 +1876,23 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
     );
     done_tx.send(()).unwrap();
     writer_b.await.unwrap();
-    let final_b = head::get(&*bucket, id_b).await.unwrap().unwrap();
+    let deadline_b = madsim::time::Instant::now() + Duration::from_secs(10);
+    let final_b = loop {
+        mgr.spawn(async move {
+            connect(1).await.sync_cell(SyncCellRequest { tenant: 0, cell: cell_b }).await.unwrap();
+        })
+        .await
+        .unwrap();
+        let h = head::get(&*bucket, id_b).await.unwrap().unwrap();
+        if h.wal_peer.is_none() && h.swaps > swaps_live_b {
+            break h;
+        }
+        assert!(madsim::time::Instant::now() < deadline_b, "cell_b close did not detach wal_peer");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    };
     assert!(final_b.swaps > swaps_live_b);
     assert_eq!(final_b.wal, None);
+    assert_eq!(final_b.wal_peer, None);
 }
 
 async fn write_ephemeral_cell(
@@ -1932,9 +1977,8 @@ async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_
     };
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
-    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept { wal: true, ..Kept::ephemeral(2) });
+    let (mut nodes, roots) = hosts_keeping(2, &bucket, Kept::ephemeral(2));
     let mgr = manager();
-    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
     let source_inc = host_incarnation(&nodes[0]).await;
     let target_inc = host_incarnation(&nodes[1]).await;
 
@@ -1957,7 +2001,7 @@ async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_
                 committed: barrier.committed,
                 writer_epoch: barrier.writer_epoch,
                 target_token: 12,
-                target_wal: wal.to_vec(),
+                target_wal: vec![],
                 ..Default::default()
             },
             HandoverCell {
@@ -2016,7 +2060,7 @@ async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_
     kill_down(nodes[0].id()).await;
     restart_host(nodes[1].id()).await;
     nodes[1] = madsim::runtime::Handle::current().get_node(nodes[1].id()).unwrap();
-    let dst_disk = wal_dir(&roots[1]);
+    let dst_disk = roots[1].clone();
     let e_stage = handover_stage_path(&dst_disk, group_id, ephemeral);
     let e_final = final_cell_path(&dst_disk, ephemeral);
     let p_stage = handover_stage_path(&dst_disk, group_id, persistent);
@@ -2059,7 +2103,7 @@ async fn multi_member_persistent_coord_ephemeral_follower_survives_after_accept_
     let p_settled = head::get(&*bucket, p_id).await.unwrap().unwrap();
     assert!(p_settled.transfer.is_none());
     assert_eq!(p_settled.token, 12);
-    assert_eq!(p_settled.wal, Some(wal));
+    assert_eq!(p_settled.wal, None);
     let e_settled = head::get(&*bucket, e_id).await.unwrap().unwrap();
     assert!(e_settled.transfer.is_none());
     assert_eq!(e_settled.ephemeral_owner, Some(target_inc));
@@ -2093,13 +2137,12 @@ async fn multi_member_ephemeral_group_survives_after_accept_restart() {
     let (bucket, gate) = world();
     gate.set(Odds::NONE);
     let (mut nodes, roots) =
-        hosts_keeping(2, &bucket, Kept { wal: true, extra_rw_disks: 1, ..Kept::ephemeral(2) });
+        hosts_keeping(2, &bucket, Kept { extra_rw_disks: 1, ..Kept::ephemeral(2) });
     let mgr = manager();
-    let wal = nodes[1].spawn(async { serving().await.wal_id().unwrap() }).await.unwrap();
     let source_inc = host_incarnation(&nodes[0]).await;
     let target_inc = host_incarnation(&nodes[1]).await;
-    let dst_disk0 = wal_dir(&roots[1]).join("disk0");
-    let dst_disk1 = wal_dir(&roots[1]).join("disk1");
+    let dst_disk0 = roots[1].join("disk0");
+    let dst_disk1 = roots[1].join("disk1");
 
     // Part A: [ephemeral coordinator, ephemeral follower].
     let (p1, e1) = write_ephemeral_cell(&nodes[0], &mgr, 31).await;
@@ -2244,7 +2287,7 @@ async fn multi_member_ephemeral_group_survives_after_accept_restart() {
                 committed: p3_barrier.committed,
                 writer_epoch: p3_barrier.writer_epoch,
                 target_token: 12,
-                target_wal: wal.to_vec(),
+                target_wal: vec![],
                 ..Default::default()
             },
         ],

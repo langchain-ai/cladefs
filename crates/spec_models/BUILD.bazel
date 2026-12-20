@@ -60,7 +60,7 @@ _SPECS = [
     "host-migration",
     "part-slabs",
     "dax-revocation",
-    "wal",
+    "peer-wal",
     "reader-pins",
     "ephemeral",
     "bucket",

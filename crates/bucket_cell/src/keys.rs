@@ -1877,7 +1877,10 @@ pub async fn shred(bucket: &impl Bucket, cell: CellId) -> Result<usize, Error> {
         Some(found) if found.shredded => Ok(Step::Stop(0)),
         Some(found) => {
             let removed = found.keks.len();
-            Ok(Step::Write(Head { keks: Vec::new(), shredded: true, wal: None, ..found }, removed))
+            Ok(Step::Write(
+                Head { keks: Vec::new(), shredded: true, wal: None, wal_peer: None, ..found },
+                removed,
+            ))
         }
     })
     .await

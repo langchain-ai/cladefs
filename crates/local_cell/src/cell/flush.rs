@@ -294,6 +294,18 @@ impl<D: Dir> LocalCell<D> {
             .map(|(_, _, contents)| LogRecord::run_bytes(contents))
             .sum();
         let result = (|| -> Result<Vec<(SegmentId, LogRecord)>, Error> {
+            if self.peer_wal_capture.load(std::sync::atomic::Ordering::Acquire) {
+                // Peer WAL (`Fsync::Wal`, `docs/design/peer-wal.md`): capture `Runs::Held` records
+                // and any framed own extents without local `fdatasync`; durability comes from the
+                // backup peer's NVMe copy or object storage.
+                let records = self
+                    .records(commits, Runs::Held(Default::default()))
+                    .context("reading back runs for peer WAL replication")?;
+                let recorded = timed.phases.took(flush::DATA, started);
+                self.append_records_peer_wal(logs, &records)?;
+                timed.phases.took(flush::LOGS, recorded);
+                return Ok(records);
+            }
             let records = if syncs.holds_own() || sealed > CHECKED_MOST.max(self.options.held_most)
             {
                 syncs.extend(std::mem::take(&mut logs.unsynced));
@@ -451,6 +463,85 @@ impl<D: Dir> LocalCell<D> {
             let appended = records[at..at + run].iter().map(|(_, record)| record);
             log.append(appended).context("appending commits' records")?;
             at += run;
+        }
+        Ok(())
+    }
+
+    /// Peer WAL variant of [`Self::append_records`]: appends `Runs::Held` records without calling
+    /// local `fdatasync`, captures framed own extents, and queues [`crate::peer_wal::ReplicaRecord`]s
+    /// into `self.peer_wal_outbox`.
+    fn append_records_peer_wal(
+        &self,
+        logs: &mut Logs<D::File>,
+        records: &[(SegmentId, LogRecord)],
+    ) -> Result<(), Error> {
+        let mut staged: Vec<Arc<crate::peer_wal::ReplicaRecord>> =
+            Vec::with_capacity(records.len());
+        let mut at = 0;
+        while at < records.len() {
+            let segment = records[at].0;
+            let run = records[at..].iter().take_while(|(of, _)| *of == segment).count();
+            let log = match logs.by_segment.entry(segment) {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    let log = self.lock().segments.log_file(&*self.dir, segment)?;
+                    let dir_format = crate::layout::format_for_dir(&*self.dir)?;
+                    entry.insert(SegmentLog::new_with_format(
+                        log.file,
+                        log.salt,
+                        log.encryption,
+                        dir_format,
+                    ))
+                }
+            };
+            let slice = &records[at..at + run];
+            let (mut header, framed_list) = log
+                .append_no_sync(segment, slice.iter().map(|(_, record)| record))
+                .context("appending commits' records for peer WAL")?;
+            for ((_, record), framed_record) in slice.iter().zip(framed_list) {
+                let commit_raw = record
+                    .contents
+                    .continued
+                    .as_ref()
+                    .map(|c| c.commit)
+                    .or_else(|| record.contents.commits.last().copied());
+                let commit_seq = commit_raw.map_or(0, extent_frame::segment::epoch_of);
+                let mut own_extents = Vec::new();
+                for &(sequence, _) in &record.contents.own {
+                    let extent = ExtentId { cell: self.cell.id, sequence };
+                    let path = extent_path(extent);
+                    let file = self
+                        .dir
+                        .open(&path, false)
+                        .with_context(|| format!("opening own extent {path} for peer WAL"))?;
+                    let len = usize::try_from(file.size()?)
+                        .context("own extent length overflows usize")?;
+                    let mut bytes = vec![0u8; len];
+                    if !bytes.is_empty() {
+                        file.read_at(&mut bytes, 0)?;
+                    }
+                    own_extents.push((extent.sequence, bytes));
+                }
+                let log_header = std::mem::take(&mut header);
+                // A record with `continued.is_some()` is a non-final fragment of a commit
+                // spanning segments; `durable_through` must not advance until the final fragment
+                // (`continued.is_none()`) is ACKed (review #1540 #6488).
+                let completes_commit = record.contents.continued.is_none();
+                staged.push(Arc::new(crate::peer_wal::ReplicaRecord {
+                    commit_seq,
+                    segment: segment.number,
+                    log_header,
+                    framed_record,
+                    own_extents,
+                    completes_commit,
+                }));
+            }
+            at += run;
+        }
+        if !staged.is_empty() {
+            let mut outbox =
+                self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            outbox.extend(staged);
         }
         Ok(())
     }

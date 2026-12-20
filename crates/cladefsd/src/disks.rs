@@ -232,6 +232,25 @@ impl DiskPool {
                 })?;
                 let cells_dir = root.join(CELLS_SUBDIR);
                 let part_cache_dir = root.join(PART_CACHE_SUBDIR);
+                match host_fs::aio::symlink_metadata(&cells_dir).await {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err((
+                            false,
+                            format!(
+                                "disk {id} ({}): cells directory cannot be a symlink",
+                                cells_dir.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err((
+                            is_eio(&err),
+                            format!("disk {id} ({}): {err}", cells_dir.display()),
+                        ));
+                    }
+                }
                 host_fs::aio::create_dir_all(&cells_dir).await.map_err(|err| {
                     (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
                 })?;
@@ -326,7 +345,6 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
-                durable: false,
             })
             .collect();
         Self::open(host, &entries, &DiskDefaultsConfig::default(), false).await

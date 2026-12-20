@@ -132,7 +132,10 @@ impl Control {
             Ok(resolved) => resolved,
             Err(errno) => return reply(Err(errno)),
         };
-        reply(crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}))
+        reply(
+            crate::peers::set_local_with_zones_on(&self.daemon, resolved)
+                .map(|()| SetPeersResponse {}),
+        )
     }
 
     pub(super) async fn set_peers_rpc(
@@ -149,9 +152,11 @@ impl Control {
             };
         if !publish_events {
             return reply(
-                crate::peers::set_local_on(&self.daemon, resolved).map(|()| SetPeersResponse {}),
+                crate::peers::set_local_with_zones_on(&self.daemon, resolved)
+                    .map(|()| SetPeersResponse {}),
             );
         }
+        let resolved: Vec<String> = resolved.into_iter().map(|(addr, _)| addr).collect();
         // Refuse legacy flat `SetPeers` on a daemon already switched to scoped governance before
         // touching the bucket-global `events` log (review 517 finding 3315).
         if crate::peers::is_scoped_governed(&self.daemon) {

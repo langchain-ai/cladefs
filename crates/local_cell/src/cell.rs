@@ -312,6 +312,14 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
     /// host dies skips `close()` just as a killed process does (doc-24, board 16323).
     incarnation: node_local::Incarnation,
+    /// When `true` (`Fsync::Wal` Peer WAL cells), `flush` writes `Runs::Held` records without
+    /// local `fdatasync` and stages [`crate::peer_wal::ReplicaRecord`]s into `peer_wal_outbox`
+    /// for replication to the active backup peer.
+    peer_wal_capture: std::sync::atomic::AtomicBool,
+    /// Pending [`crate::peer_wal::ReplicaRecord`]s captured during `flush` and awaiting shipment
+    /// to the active backup peer (pruned as S3 acknowledges commits).
+    peer_wal_outbox:
+        std::sync::Mutex<std::collections::VecDeque<Arc<crate::peer_wal::ReplicaRecord>>>,
     /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
     /// flusher of an idle cell sleeps on, with no timer (board 16889).
     ordered: event_listener::Event,
@@ -1075,6 +1083,8 @@ impl<D: Dir> LocalCell<D> {
             local_punch_enabled,
             local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
+            peer_wal_capture: std::sync::atomic::AtomicBool::new(false),
+            peer_wal_outbox: std::sync::Mutex::new(std::collections::VecDeque::new()),
             ordered: event_listener::Event::new(),
         }
     }
@@ -2028,39 +2038,43 @@ impl<D: Dir> LocalCell<D> {
         self.read_into_entry(extent, offset, buf, Reader::Kept)
     }
 
-    /// Durably records the `wal-attached` marker file in this cell's directory before attaching
-    /// `<C>head.wal = Some(volume_id)` so O(cells) startup discovery always finds the cell even if
-    /// all local segments finish uploading before a crash or fast `SIGTERM` shutdown.
-    ///
-    /// Serialized under `self.opened` (`Option<Claim<D>>`) so it never touches the directory after
-    /// `LocalCell::close` has released the directory claim (C3).
-    pub(crate) fn mark_wal_attached(&self) -> Result<(), Error> {
-        let opened = self.opened.with(Mutex::lock);
-        ensure!(opened.is_some(), "cannot mark wal-attached on closed cell {}", self.cell);
-        self.dir.replace(crate::wal_volume::WAL_ATTACHED, &[])?;
-        self.dir.sync_dir("")?;
-        Ok(())
-    }
-
-    /// Removes the `wal-attached` marker file after `<C>head.wal = None` has been cleared in the
-    /// bucket (best-effort; leaving the marker on error only causes a harmless check on reboot).
-    ///
-    /// Serialized under `self.opened` (`Option<Claim<D>>`): if this opening has already closed and
-    /// released its directory claim, returns without unlinking so an outliving detach future can
-    /// NEVER delete a replacement opening's `wal-attached` marker (C3).
-    pub(crate) fn clear_wal_attached(&self) {
-        let opened = self.opened.with(Mutex::lock);
-        if opened.is_some() {
-            // Best-effort cleanup after bucket `set_wal(None)`: leaving the marker only triggers a
-            // harmless metadata check on the next startup.
-            let _ = self.dir.remove(crate::wal_volume::WAL_ATTACHED);
-        }
-    }
-
     /// cladefs: whether this local cell has entered a permanent failed state (`state.fail()`,
     /// review 288 finding 1655).
     pub fn is_failed(&self) -> bool {
         self.lock().standing.failed()
+    }
+
+    /// Enables Peer WAL capture on this cell: `flush` produces `Runs::Held` records without
+    /// blocking on local `fdatasync` and queues [`crate::peer_wal::ReplicaRecord`]s for shipment
+    /// to the active backup peer.
+    pub(crate) fn enable_peer_wal_capture(&self) {
+        self.peer_wal_capture.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Drains all captured [`crate::peer_wal::ReplicaRecord`]s with `commit_seq <= through` in
+    /// order.
+    pub(crate) fn take_peer_wal_records(
+        &self,
+        through: u64,
+    ) -> Vec<Arc<crate::peer_wal::ReplicaRecord>> {
+        let mut outbox =
+            self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut taken = Vec::new();
+        while outbox.front().is_some_and(|r| r.commit_seq <= through) {
+            if let Some(rec) = outbox.pop_front() {
+                taken.push(rec);
+            }
+        }
+        taken
+    }
+
+    /// Prunes any captured [`crate::peer_wal::ReplicaRecord`]s already acknowledged in S3.
+    pub(crate) fn trim_peer_wal_outbox(&self, cold_acked: u64) {
+        let mut outbox =
+            self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while outbox.front().is_some_and(|r| r.commit_seq <= cold_acked) {
+            outbox.pop_front();
+        }
     }
 
     /// Reads `buf.len()` bytes at `offset` in `extent`, as `locate` finds them.

@@ -189,6 +189,7 @@ pub use metered::{Metered, MeteredFile};
 pub mod footprint;
 mod on_disk;
 pub mod pages;
+pub mod peer_wal;
 pub mod pool;
 pub mod posix_wal;
 mod raw;

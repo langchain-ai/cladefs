@@ -89,22 +89,13 @@ headroom = "5%"
 # Small metadata journal for ephemeral cells (if using ephemeral forks).
 ephemeral_journal = "/var/lib/cladefsd/ephemeral"
 part_cache = true
-# Optional separate ephemeral NVMe directories for the object part-cache (keeps object-store
-# cache off EBS/PVC volumes while `[[disks]]` hosts durable `cells/` + `volume.sb`; board 17308).
+# Optional separate ephemeral NVMe directories for the object part-cache.
 # part_cache_dirs = ["/mnt/nvme0/part-cache"]
-# Optional shared durable volume root containing all managed `[[disks]]` on the same filesystem
-# under one `volume.sb` / `volume.lock` identity (default: each `durable = true` disk has its own).
-# shared_volume_dir = "/mnt/pvc"
-# Optional idle grace window in seconds before detaching `head.wal` on caught-up open `Fsync::Wal`
-# cells (unset = keep attached while writable).
-# detach_idle_secs = 2
 
-# Managed JBOD disks. cladefsd owns cells/ and part-cache/ inside each path
+# Managed JBOD disks. cladefsd owns cells/, peer-wal/, and part-cache/ inside each path
 # and automatically places cells on the healthiest ReadWrite disk with the most spare space.
 [[disks]]
 id = "nvme0-os"
-# Set true only for a durable, reattachable directory eligible for Fsync::Wal cells.
-durable = false
 path = "/mnt/fxdax-scratch/cladefsd"
 cap = "500GiB"
 headroom = "10%"
@@ -124,7 +115,9 @@ placement = "read_write"
 [peers]
 address = "10.0.0.1:9185"
 # Optional intra-site locality label (direct TCP peering stays within the same site).
-# site = "us-east-1a"
+# site = "us-east-1"
+# Optional failure-domain zone hint (Peer WAL prefers a backup peer in a different zone).
+# zone = "us-east-1a"
 peers = ["10.0.0.2:9185", "10.0.0.3:9185"]
 tls_dir = "/etc/cladefs/peer-tls"
 # Instead of tls_dir, on a network every host of which is trusted: peer calls in the clear,

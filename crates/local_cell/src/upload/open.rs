@@ -476,15 +476,7 @@ pub async fn inspect_for_read_on<D: Dir>(
         if !found.deleted() && found.forking().is_some() {
             return Err(bucket_cell::Error::NoCell.into());
         }
-        head::check_takeable_for(
-            cell,
-            &found,
-            placement,
-            claimed.kind(),
-            false,
-            options.volume.as_ref().map(|v| v.id()),
-            true,
-        )?;
+        head::check_takeable_for(cell, &found, placement, claimed.kind(), false, None, true)?;
         // Reject untrusted mid-take heads (`record.epoch > record.opened`): while a take has not
         // yet published its first state, `head::read` can join the new record to a late uncounted
         // state of the previous epoch (e.g. a fused version-cut state naming N+1 after the taker

@@ -74,7 +74,9 @@ pub const OLDEST_STORAGE: u32 = 6;
 /// 10: `bucket layout` v42 (a pending peer hand-over in the taking record).
 /// 11: `bucket layout` v43 (`Record::ephemeral_owner` unifying ephemeral cell ownership,
 /// promotion, and live migration onto `<C>head` + `Transfer` CAS).
-pub const CURRENT_STORAGE: u32 = 11;
+/// 12: `bucket layout` v44 (`Record::wal_peer` for process-scoped NVMe Peer WAL, replacing
+/// attached `WalVolume`s).
+pub const CURRENT_STORAGE: u32 = 12;
 
 /// Oldest host `storage` version this build writes: `CURRENT_STORAGE - 1`, never below
 /// [`OLDEST_STORAGE`] (the user, 2026-12-17; board 18791). Reading stays

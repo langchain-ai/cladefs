@@ -64,8 +64,15 @@ fn stats_response(
         // (ENOTSUP), it keeps no ephemeral cells, which 0 says.
         incarnation: cladefs_core::ephemeral_host::host_on(&daemon.host)
             .map_or(0, |host| host.incarnation()),
-        wal_id: daemon.wal_id().map(bucket_cell::layout::format_wal_uuid).unwrap_or_default(),
-        wal_ids: daemon.wal_ids().into_iter().map(bucket_cell::layout::format_wal_uuid).collect(),
+        wal_id: daemon
+            .peer_wal_incarnation()
+            .map(bucket_cell::layout::format_wal_uuid)
+            .unwrap_or_default(),
+        wal_ids: daemon
+            .peer_wal_incarnation()
+            .into_iter()
+            .map(bucket_cell::layout::format_wal_uuid)
+            .collect(),
     }
 }
 
@@ -216,12 +223,14 @@ impl Control {
                     DiskPlacement::Drain => DiskPlacementMode::DiskPlacementDrain,
                     DiskPlacement::ReadOnly => DiskPlacementMode::DiskPlacementReadOnly,
                 } as i32;
-                let (wal_id, wal_used_bytes, wal_max_bytes) = match daemon.wal_for_disk(&disk.id) {
-                    Some(entry) => {
-                        (bucket_cell::layout::format_wal_uuid(entry.wal.id()), hd.cells.bytes(), 0)
-                    }
-                    None => (String::new(), 0, 0),
-                };
+                let (wal_id, wal_used_bytes, wal_max_bytes) = (
+                    daemon
+                        .peer_wal_incarnation()
+                        .map(bucket_cell::layout::format_wal_uuid)
+                        .unwrap_or_default(),
+                    hd.wal.get(),
+                    0,
+                );
                 out.push(DiskInfo {
                     id: disk.id.clone(),
                     device,

@@ -336,6 +336,13 @@ pub struct Taking {
     /// cladefs (format 40, board 16717): optional explicit fsync durability level to record in
     /// `Head::level` on takeover (`None` preserves the existing head's `level`).
     pub level: Option<layout::Fsync>,
+    /// Format 44 (`storage` v12, `docs/design/peer-wal.md`): true when this host supports
+    /// process-scoped NVMe Peer WAL (`Fsync::Wal` without an attached `WalVolume`).
+    pub peer_wal_enabled: bool,
+    /// Format 44 (`storage` v12): when `Some(peer)`, require that EVERY takeover CAS attempt still
+    /// carries `head.wal_peer == Some(peer)`, returning [`Error::Fenced`] otherwise (used by
+    /// backup-side orphan self-drain so it never fences a live replacement writer).
+    pub require_wal_peer: Option<layout::WalPeer>,
     /// cladefs (review 1068 #5759, review 1083 #5788): distinct `head_epoch` values present in this
     /// host's local POSIX WAL recovered entries for `cell` (empty when none). When non-empty and
     /// `wal` is `Some(W)`, each [`take`] CAS attempt checks whether the pre-take `<C>head` still
@@ -363,6 +370,8 @@ impl std::fmt::Debug for Taking {
             .field("force_drop_wal", &self.force_drop_wal)
             .field("require_wal", &self.require_wal.map(layout::format_wal_uuid))
             .field("level", &self.level)
+            .field("peer_wal_enabled", &self.peer_wal_enabled)
+            .field("require_wal_peer", &self.require_wal_peer)
             .field("ordered_recovery_epochs", &self.ordered_recovery_epochs)
             .field("require_ordered_lineage", &self.require_ordered_lineage)
             .finish()
@@ -549,12 +558,16 @@ pub fn check_takeable_for(
 }
 
 /// Only a declaration for the UUID in this particular read authorizes clearing
-/// that attachment. Never carry this decision over a failed conditional write.
+/// that attachment (either legacy `head.wal` or format-44 `head.wal_peer.incarnation`).
+/// Never carry this decision over a failed conditional write.
 pub async fn lost_attachment(
     bucket: &impl Bucket,
     head: &Head,
     local: Option<[u8; 16]>,
 ) -> Result<bool, Error> {
+    if let Some(peer) = &head.wal_peer {
+        return bucket.wal_lost(peer.incarnation).await;
+    }
     match head.wal {
         Some(id) if Some(id) != local => bucket.wal_lost(id).await,
         _ => Ok(false),
@@ -636,6 +649,11 @@ pub(crate) async fn take_cancellable(
         {
             return Err(Error::Fenced);
         }
+        if let Some(required_peer) = &taking.require_wal_peer
+            && head.wal_peer.as_ref() != Some(required_peer)
+        {
+            return Err(Error::Fenced);
+        }
         let epoch = head
             .epoch
             .checked_add(1)
@@ -646,7 +664,7 @@ pub(crate) async fn take_cancellable(
         } else if taking.force_drop_wal {
             if let Some(dropped) = head.wal {
                 log::warn!(
-                    "cladefs: force-dropping POSIX WAL {} from cell {cell} on takeover \
+                    "cladefs: force-dropping legacy WAL {} from cell {cell} on takeover \
                      (epoch {} -> {epoch})",
                     layout::format_wal_uuid(dropped),
                     head.epoch
@@ -659,12 +677,30 @@ pub(crate) async fn take_cancellable(
         } else if !crate::rules().wal_preserve_on_take {
             None
         } else {
-            // Preserve `head.wal` across takes on the host holding that WAL until recovery
-            // uploads all WAL commits to object storage and detaches it via `Writer::set_wal(None)`.
             head.wal
         };
+        let next_wal_peer = if lost {
+            None
+        } else if taking.force_drop_wal {
+            if let Some(dropped) = &head.wal_peer {
+                log::warn!(
+                    "cladefs: force-dropping peer WAL {} ({}) from cell {cell} on takeover \
+                     (epoch {} -> {epoch})",
+                    dropped.addr,
+                    layout::format_wal_uuid(dropped.incarnation),
+                    head.epoch
+                );
+            }
+            None
+        } else if !crate::rules().wal_preserve_on_take {
+            None
+        } else {
+            // Preserve `head.wal_peer` across takes (`preserve_peer_on_take`) until recovery
+            // fences & reads the peer and uploads its tail to object storage.
+            head.wal_peer.clone()
+        };
         let level = taking.level.or(head.level);
-        if level == Some(layout::Fsync::Wal) && taking.wal.is_none() {
+        if level == Some(layout::Fsync::Wal) && taking.wal.is_none() && !taking.peer_wal_enabled {
             return Err(Error::WalUnavailable { cell });
         }
         let matched_ordered_origin = taking.wal.and_then(|wal_id| {
@@ -689,10 +725,25 @@ pub(crate) async fn take_cancellable(
             }
             _ => holder,
         };
-        let mut next =
-            Head { epoch, holder: take_holder, token, kind, wal: next_wal, level, ..head.clone() };
+        let mut next = Head {
+            epoch,
+            holder: take_holder,
+            token,
+            kind,
+            wal: next_wal,
+            wal_peer: next_wal_peer,
+            level,
+            ..head.clone()
+        };
         let storage = bucket.ratchet().storage();
         formats::gates::check_writable_storage(storage)?;
+        if level == Some(layout::Fsync::Wal) && storage < layout::STORAGE_PEER_WAL {
+            return Err(Error::FormatGated {
+                family: "storage",
+                needed: layout::STORAGE_PEER_WAL,
+                gated: storage,
+            });
+        }
         // Whether its writer opens the taking lazily after the claim.
         #[cfg(feature = "full")]
         let mut opens_later = false;
@@ -1117,6 +1168,24 @@ mod tests {
         ));
         ratchet.advance(Gates { storage: OLDEST_WRITABLE_STORAGE, ..below }).unwrap();
         lifecycle::create(&bucket, cell, 1).await.unwrap();
+        assert!(matches!(
+            take(
+                &bucket,
+                cell,
+                read(&bucket, cell).await.unwrap(),
+                &Taking {
+                    holder: 1,
+                    token: 8,
+                    wal: Some(wal),
+                    kind: Some(Kind::Disk),
+                    level: Some(layout::Fsync::Wal),
+                    ..Taking::default()
+                },
+            )
+            .await,
+            Err(Error::FormatGated { needed: layout::STORAGE_PEER_WAL, .. })
+        ));
+        ratchet.advance(Gates::current()).unwrap();
         let held = take(
             &bucket,
             cell,
@@ -1134,7 +1203,7 @@ mod tests {
         .unwrap();
         let attached =
             swap(&bucket, cell, &held, Head { wal: Some(wal), ..held.head.clone() }).await.unwrap();
-        assert_eq!(get(&bucket, cell).await.unwrap().unwrap().format, 42);
+        assert_eq!(get(&bucket, cell).await.unwrap().unwrap().format, 44);
         let pending = layout::Transfer::new(
             [3; 16],
             vec![(cell.id, attached.head.swaps)],

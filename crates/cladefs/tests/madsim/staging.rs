@@ -6,9 +6,9 @@
 //! staged bytes, but a listing may only map sealed extents (boards 16700, 17386).
 
 use super::{
-    Kept, MadsimGuestDevice, WalLatencyGuard, check_bytes, create_wal_disk, guest, hosts_keeping,
-    kill_down, manager, open_cell_retrying, take_wal_cell, verify_bd, wait_for_wal_id,
-    wait_head_wal_cleared, wal_block, world,
+    Kept, MadsimGuestDevice, WalLatencyGuard, check_bytes, connect, create_wal_disk, guest,
+    hosts_keeping, kill_down, manager, open_cell_retrying, take_wal_cell, verify_bd, wal_block,
+    world,
 };
 use block_device::{BlockDevice, Contents, Extents};
 use bucket_cell::faults::Odds;
@@ -77,12 +77,16 @@ async fn streamed_commit_lists_only_sealed_extents_across_crash() {
     let _latency = WalLatencyGuard::nvme();
     let (bucket, faults) = world();
     faults.set(Odds::NONE);
-    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::wal());
+    let (nodes, _roots) = hosts_keeping(2, &bucket, Kept::peer_wal(2));
     let _ended = crate::Ended(nodes.iter().map(|n| n.id()).collect());
     let mgr = manager();
     let gc = crate::collector(&bucket);
-    mgr.spawn(async { wait_for_wal_id(1).await }).await.unwrap();
-    mgr.spawn(async { wait_for_wal_id(2).await }).await.unwrap();
+    mgr.spawn(async {
+        let _ = connect(1).await;
+        let _ = connect(2).await;
+    })
+    .await
+    .unwrap();
     let id = create_wal_disk(&mgr).await;
     let (ready, crash) = futures::channel::oneshot::channel();
     let storage = bucket.clone();
@@ -108,12 +112,12 @@ async fn streamed_commit_lists_only_sealed_extents_across_crash() {
         bd.write_async(0, &sealed).await.unwrap();
         bd.flush_async().await.unwrap();
         wire.commit(cladefs::Commit::Uploaded).await.unwrap();
-        // Attach the WAL volume again after syncing the seed to the bucket.
+        // Attach a Peer WAL backup after syncing the seed to the bucket.
         let end = SIZE - PAGE;
         sealed[end..].copy_from_slice(&payload(5, PAGE));
         bd.write_async(end as u64, &sealed[end..]).await.unwrap();
         bd.flush_async().await.unwrap();
-        assert!(cell.wal_id().is_some(), "seed root must attach the WAL volume");
+        assert!(cell.wal_peer().is_some(), "seed root must attach a Peer WAL backup");
         let epoch = bd.tree_epoch();
 
         // Leave one block of the first extent live. The next stage compacts it,
@@ -194,9 +198,8 @@ async fn streamed_commit_lists_only_sealed_extents_across_crash() {
     writer.abort();
     kill_down(nodes[0].id()).await;
     faults.set(Odds::NONE);
-    node_local::start(nodes[0].id());
-    mgr.spawn(async { wait_for_wal_id(1).await }).await.unwrap();
-    wait_head_wal_cleared(&bucket, id, Duration::from_secs(30)).await.unwrap();
+    // Host 2 holds the Peer WAL replica; taking the cell on Host 2 fences and replays the
+    // acknowledged tail (ignoring the uncommitted staged group) and uploads it to the bucket.
     mgr.spawn(async move { take_wal_cell(2, id, 20, false).await.unwrap() }).await.unwrap();
     verify_bd(nodes[1].clone(), id, SIZE as u64, want, "recovered streamed commit").await;
 }

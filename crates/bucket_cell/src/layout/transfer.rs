@@ -114,6 +114,7 @@ impl Transfer {
                 || target.token != 0
                 || target.wal.is_some()
                 || record.wal.is_some()
+                || record.wal_peer.is_some()
         } else {
             record.epoch == 0
                 || record.epoch >= super::Head::FINAL - 2
@@ -121,7 +122,10 @@ impl Transfer {
                 || target.holder == record.holder
                 || target.token <= record.token
                 || target.wal.is_some_and(|wal| !is_valid_wal_uuid(wal) || Some(wal) == record.wal)
-                || ((record.level == Some(Fsync::Wal) || record.wal.is_some())
+                // Legacy v40–43 EBS WAL heads carry a target volume UUID; format 44+ Peer WAL
+                // cells attach/detach `Record::wal_peer` without an attached volume UUID.
+                || ((record.wal.is_some()
+                    || (record.format < 44 && record.level == Some(Fsync::Wal)))
                     && target.wal.is_none())
         };
         if common_invalid || mode_invalid {

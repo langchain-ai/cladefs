@@ -54,6 +54,7 @@ impl Record {
             wal: None,
             transfer: None,
             ephemeral_owner: None,
+            wal_peer: None,
         }
     }
 }

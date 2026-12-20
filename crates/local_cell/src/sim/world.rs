@@ -908,11 +908,10 @@ impl World {
             relocate: false,
             inline_cleanup: false,
             fetching: None,
-            volume: None,
-            wal_detach_idle: Some(Duration::ZERO),
+            peer_wal: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
             force_drop_wal: false,
-            require_wal: None,
+            require_wal_peer: None,
         };
         let (uploads, keys) = (self.hosts[host].uploads.clone(), self.hosts[host].keys.clone());
         let kept = Arc::<Mutex<Vec<BoxFuture<'static, ()>>>>::default();

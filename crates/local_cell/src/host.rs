@@ -259,13 +259,6 @@ pub struct Host {
     /// cladefs: what its cells' closed openings left, their takings, which their next openings
     /// here go on from.
     pub(crate) takings: crate::takings::Takings,
-    /// Set to `true` when `cladefsd` begins a `DrainMode::Wal` shutdown (board 17273): closing
-    /// uploaders stop immediately without waiting for object storage or detaching `Record::wal`.
-    pub(crate) wal_drain: tokio::sync::watch::Sender<bool>,
-    /// Records any final local durability barrier failure (`flush`/`close` `ENOSPC`/`EIO`) during
-    /// `DrainMode::Wal` shutdown so the daemon never reports a clean drain after losing dirty
-    /// writes (High #12).
-    wal_drain_failure: Mutex<Option<String>>,
     /// Host-wide upload lag-wait, segment framing, and commit-seal copy vs. new metrics (board 17254).
     pub(crate) upload_metrics: UploadHostMetrics,
 }
@@ -293,8 +286,6 @@ impl Host {
             deferred: Mutex::new(HashMap::new()),
             flush_turns: tokio::sync::Semaphore::new(FLUSH_TURNS),
             takings: crate::takings::Takings::default(),
-            wal_drain: tokio::sync::watch::channel(false).0,
-            wal_drain_failure: Mutex::new(None),
             upload_metrics: UploadHostMetrics::default(),
         })
     }
@@ -305,41 +296,6 @@ impl Host {
         // Outside the simulation: single default host context for standalone CLIs and tests.
         static PROCESS: OnceLock<Arc<Host>> = OnceLock::new();
         PROCESS.get_or_init(|| Self::with_bucket(Arc::clone(bucket_cell::Host::process())))
-    }
-
-    /// Signals whether this host is executing a `DrainMode::Wal` shutdown (board 17273), waking
-    /// active uploaders so closing cells exit cleanly without waiting for object storage.
-    ///
-    /// Preserves any previously recorded `wal_drain_failure` across repeated drain attempts so a
-    /// failed final durability flush is never forgotten on retry (M-lossy durability failure).
-    pub fn set_wal_drain(&self, draining: bool) {
-        self.wal_drain.send_replace(draining);
-    }
-
-    /// Records a final local durability failure (`ENOSPC`/`EIO`) encountered during `DrainMode::Wal`
-    /// shutdown so `drain_daemon` reports an error rather than false success (High #12).
-    pub fn record_wal_drain_failure(&self, detail: String) {
-        let mut slot =
-            self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if slot.is_none() {
-            *slot = Some(detail);
-        }
-    }
-
-    /// Returns the first local durability failure recorded during `DrainMode::Wal` shutdown, if
-    /// any.
-    pub fn wal_drain_failure(&self) -> Option<String> {
-        self.wal_drain_failure.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
-    }
-
-    /// Whether this host is currently in a `DrainMode::Wal` shutdown (board 17273).
-    pub fn wal_draining(&self) -> bool {
-        *self.wal_drain.borrow()
-    }
-
-    /// Subscribes to `DrainMode::Wal` shutdown transitions on this host (board 17273).
-    pub(crate) fn wal_drain_rx(&self) -> tokio::sync::watch::Receiver<bool> {
-        self.wal_drain.subscribe()
     }
 
     /// The underlying `bucket_cell::Host`.

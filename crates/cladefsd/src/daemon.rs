@@ -25,9 +25,9 @@ use crate::{
 use bucket_cell::cache::Cache;
 use bucket_cell::object_bucket::ObjectBucket;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, Once, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, Once, OnceLock, Weak};
 use tokio::sync::{Semaphore, watch};
 
 /// Worker threads for the daemon's consolidated async runtime (`cladefsd`), replacing the separate
@@ -116,39 +116,6 @@ impl Drop for VmSocketGuard {
     }
 }
 
-/// One opened durable EBS/PVC volume managed by [`Daemon`] (boards 16717, 16996, 17308): either
-/// bound to a single managed disk (`disk_id = Some(...)`, `cells_dir = Some(...)`) or shared
-/// across all managed disks when `[disk].shared_volume_dir` is explicitly configured
-/// (`disk_id = None`, `cells_dir = None`).
-pub(super) struct ManagedWal {
-    /// Owning managed disk ID (`[[disks]].id`), or `None` for a shared `[disk].shared_volume_dir`.
-    pub(super) disk_id: Option<String>,
-    /// Canonical `<disk>/cells` prefix routed to this volume, or `None` for a shared
-    /// `[disk].shared_volume_dir`.
-    pub(super) cells_dir: Option<PathBuf>,
-    /// The opened [`local_cell::wal_volume::WalVolume`] instance (`volume.sb` +
-    /// `volume.lock`).
-    pub(super) wal: Arc<local_cell::wal_volume::WalVolume>,
-    /// Open directory descriptor for periodic `fstatvfs` space sampling.
-    pub(super) dir: Option<host_fs::aio::File>,
-    /// Most recent cached `fstatvfs` sample of this volume directory (read by `/metrics` without
-    /// syscalls).
-    pub(super) device_space: Mutex<Option<bucket_cell::host_disk::Sample>>,
-}
-
-impl ManagedWal {
-    /// Prometheus `disk` label value identifying this WAL (`<disk_id>` or `"shared"`).
-    pub(super) fn metric_label(&self) -> &str {
-        self.disk_id.as_deref().unwrap_or("shared")
-    }
-
-    /// Returns the most recently cached `fstatvfs` sample of this WAL directory without issuing a
-    /// syscall during Prometheus scrapes.
-    pub(super) fn device_space(&self) -> Option<bucket_cell::host_disk::Sample> {
-        *self.device_space.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-}
-
 /// Explicit state and runtime of one extent daemon instance.
 pub struct Daemon {
     /// Explicit per-host context owning `local_cell::Host`, `bucket_cell::Host`, slabs, extent
@@ -211,23 +178,12 @@ pub struct Daemon {
     pub(super) bucket: OnceLock<Arc<ObjectBucket>>,
     /// The daemon's part cache, opened once from `CLADEFSD_PART_CACHE`.
     pub(super) part_cache: Mutex<Option<Option<Arc<Cache>>>>,
-    /// Opened durable volumes: either one per healthy durable disk (`[[disks]].durable = true`,
-    /// default) or a single shared volume (`[disk].shared_volume_dir`) (boards 16717, 16996).
-    pub(super) wals: OnceLock<Arc<[ManagedWal]>>,
-    /// The legacy rings of disks that aren't durable, checked at boot, their `wal.lock`s held
-    /// until a drain lets go of the volumes' too, as a volume holds its own: an older build,
-    /// whose `[wal].dir` could name a ring outside its disks, can't write to them meanwhile
-    /// (board 18528).
-    pub(super) legacy_rings: Mutex<Vec<local_cell::wal_volume::LegacyRing>>,
-    /// Configured `[disk].detach_idle_secs` (`None` = keep `Record::wal` attached while writable,
-    /// board 17272).
-    pub(super) wal_detach_idle: OnceLock<Option<std::time::Duration>>,
-    /// Configured `[daemon].drain_mode` (`Bucket` default, or `Wal` for fast WAL-preserving
-    /// `SIGTERM` shutdown on reattachable EBS/PVC WAL volumes; board 17273).
-    pub(super) drain_mode: OnceLock<cladefs_config::DrainMode>,
-    /// Coordinates background POSIX WAL recovery draining with foreground opens and `SIGTERM`
-    /// shutdown (board 17273).
-    pub(super) wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord,
+    /// Process-scoped NVMe backup store for distributed Peer WAL (`f = 1`, `storage` v12).
+    pub(super) peer_wal_store: OnceLock<Arc<local_cell::peer_wal::PeerWalStore>>,
+    /// Transport-agnostic Peer WAL client installed when peering is configured.
+    pub(super) peer_wal_client: OnceLock<Arc<dyn local_cell::peer_wal::PeerWalClient>>,
+    /// Optional `[peers].zone` failure-domain hint preferred when picking a backup peer.
+    pub(super) peer_zone: OnceLock<Option<String>>,
     /// Listening VM socket FDs, and what stops their accepts, stopped on drain.
     pub(super) accepting: Mutex<Vec<(std::os::fd::RawFd, Arc<server::StopAccepting>)>>,
     /// Total active VM connections across all tenants.
@@ -371,11 +327,9 @@ const _: () = {
             max_lag_bytes,
             bucket,
             part_cache,
-            wals,
-            legacy_rings,
-            wal_detach_idle,
-            drain_mode,
-            wal_drainers,
+            peer_wal_store,
+            peer_wal_client,
+            peer_zone,
             accepting,
             connected,
             default_tenant_memory,
@@ -448,11 +402,9 @@ const _: () = {
         assert_send_sync(max_lag_bytes);
         assert_send_sync(bucket);
         assert_send_sync(part_cache);
-        assert_send_sync(wals);
-        assert_send_sync(legacy_rings);
-        assert_send_sync(wal_detach_idle);
-        assert_send_sync(drain_mode);
-        assert_send_sync(wal_drainers);
+        assert_send_sync(peer_wal_store);
+        assert_send_sync(peer_wal_client);
+        assert_send_sync(peer_zone);
         assert_send_sync(accepting);
         assert_send_sync(connected);
         assert_send_sync(default_tenant_memory);
@@ -537,11 +489,9 @@ impl Daemon {
             max_lag_bytes: OnceLock::new(),
             bucket: OnceLock::new(),
             part_cache: Mutex::new(None),
-            wals: OnceLock::new(),
-            legacy_rings: Mutex::new(Vec::new()),
-            wal_detach_idle: OnceLock::new(),
-            drain_mode: OnceLock::new(),
-            wal_drainers: cladefs_core::wal_drainer::WalDrainerCoord::new(),
+            peer_wal_store: OnceLock::new(),
+            peer_wal_client: OnceLock::new(),
+            peer_zone: OnceLock::new(),
             accepting: Mutex::new(Vec::new()),
             connected: Mutex::new(0),
             default_tenant_memory: OnceLock::new(),
@@ -598,168 +548,48 @@ impl Daemon {
         &self.host
     }
 
-    /// All opened durable volumes on this daemon (one per healthy durable disk by default, or one
-    /// shared volume when `[disk].shared_volume_dir` is configured; boards 16717, 16996).
-    pub(super) fn wals(&self) -> &[ManagedWal] {
-        self.wals.get().map_or(&[], |wals| &wals[..])
-    }
-
-    /// Configured idle detach window for open `Fsync::Wal` cells (`[disk].detach_idle_secs`;
-    /// `None` keeps `Record::wal` attached while writable, board 17272).
-    pub(super) fn wal_detach_idle(&self) -> Option<std::time::Duration> {
-        self.wal_detach_idle.get().copied().flatten()
-    }
-
     /// Whether writers delete their own cell's dead data inline (`[bucket].inline_cleanup`,
     /// board 18874). Defaults to `true`.
     pub(super) fn inline_cleanup(&self) -> bool {
         self.inline_cleanup.get().copied().unwrap_or(true)
     }
 
-    /// Configured `SIGTERM` drain mode (`[daemon].drain_mode`, defaulting to `Bucket`; board
-    /// 17273).
-    pub fn drain_mode(&self) -> cladefs_config::DrainMode {
-        self.drain_mode.get().copied().unwrap_or_default()
+    /// Process-scoped NVMe Peer WAL store opened at daemon startup, if enabled.
+    pub fn peer_wal_store(&self) -> Option<&Arc<local_cell::peer_wal::PeerWalStore>> {
+        self.peer_wal_store.get()
     }
 
-    /// Yields any active background POSIX WAL drainer holding `cell` so a foreground open or
-    /// `CreateCell` can take/adopt `cell` immediately without `EBUSY`/`EEXIST` (board 17273).
-    pub(super) async fn yield_wal_drainer(&self, cell: cladefs_core::CellId) {
-        self.wal_drainers.yield_for_foreground(cell).await;
+    /// Installs the daemon's process-scoped NVMe Peer WAL store.
+    pub(super) fn set_peer_wal_store(&self, store: Arc<local_cell::peer_wal::PeerWalStore>) {
+        // OnceLock: initialized once during daemon boot.
+        let _ = self.peer_wal_store.set(store);
     }
 
-    /// Whether at least one durable volume is open on this daemon.
-    pub fn has_wal(&self) -> bool {
-        !self.wals().is_empty()
+    /// Peer WAL client used by `Fsync::Wal` cells and takeover recovery, if peering is enabled.
+    pub fn peer_wal_client(&self) -> Option<Arc<dyn local_cell::peer_wal::PeerWalClient>> {
+        self.peer_wal_client.get().cloned()
     }
 
-    /// The daemon's primary (first) opened durable volume, if any.
-    pub fn wal(&self) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
-        self.wals().first().map(|entry| &entry.wal)
+    /// Installs the daemon's Peer WAL gRPC client when peering is prepared.
+    pub(super) fn set_peer_wal_client(&self, client: Arc<dyn local_cell::peer_wal::PeerWalClient>) {
+        // OnceLock: initialized once when peers are prepared.
+        let _ = self.peer_wal_client.set(client);
     }
 
-    /// The durable volume bound to managed disk `disk_id` (or the single shared
-    /// `[disk].shared_volume_dir`).
-    pub fn disk_wal(&self, disk_id: &str) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
-        self.wal_for_disk(disk_id).map(|entry| &entry.wal)
+    /// Configured `[peers].zone` failure-domain hint for cross-AZ backup peer selection.
+    pub(super) fn peer_zone(&self) -> Option<&str> {
+        self.peer_zone.get().and_then(|z| z.as_deref())
     }
 
-    /// Persistent RFC 9562 UUIDv7 of this daemon's primary (first) opened durable volume, if any.
-    pub fn wal_id(&self) -> Option<[u8; 16]> {
-        self.wal().map(|wal| wal.id())
+    /// Installs `[peers].zone` during daemon boot.
+    pub(super) fn set_peer_zone(&self, zone: Option<String>) {
+        // OnceLock: initialized once during daemon boot.
+        let _ = self.peer_zone.set(zone);
     }
 
-    /// Persistent RFC 9562 UUIDv7s of all opened durable volumes on this daemon in disk/config order.
-    pub fn wal_ids(&self) -> Vec<[u8; 16]> {
-        self.wals().iter().map(|entry| entry.wal.id()).collect()
-    }
-
-    /// Returns the durable volume bound to managed disk `disk_id` (or the single shared
-    /// `[disk].shared_volume_dir` volume when configured).
-    pub(super) fn wal_for_disk(&self, disk_id: &str) -> Option<&ManagedWal> {
-        let wals = self.wals();
-        wals.iter()
-            .find(|entry| entry.disk_id.as_deref() == Some(disk_id))
-            .or_else(|| wals.iter().find(|entry| entry.disk_id.is_none()))
-    }
-
-    /// Routes a cell directory `path` to its managed disk's durable volume (or the single shared
-    /// `[disk].shared_volume_dir` volume when configured). On single-disk hosts (`disks + degraded <= 1`), falls
-    /// back to the sole open volume for non-pool test paths; on multi-disk hosts, never routes an
-    /// unmatched path to another disk's volume regardless of whether sibling disks degraded at boot.
-    pub(super) fn wal_for_path(
-        &self,
-        path: &Path,
-    ) -> Option<&Arc<local_cell::wal_volume::WalVolume>> {
-        let wals = self.wals();
-        if let Some(entry) = wals
-            .iter()
-            .find(|entry| entry.cells_dir.as_ref().is_some_and(|dir| path.starts_with(dir)))
-        {
-            return Some(&entry.wal);
-        }
-        if let Some(shared) = wals.iter().find(|entry| entry.cells_dir.is_none()) {
-            return Some(&shared.wal);
-        }
-        let total_disks = self.disk_pool().map_or(0, |p| p.disks().len() + p.degraded().len());
-        if wals.len() == 1 && total_disks <= 1 {
-            return Some(&wals[0].wal);
-        }
-        if self.disk_pool().is_some_and(|pool| pool.disk_id_for_path(path).is_some()) {
-            return None;
-        }
-        if !wals.is_empty() {
-            log::warn!(
-                "cladefsd: cell path {} matched no managed disk's durable volume on {total_disks}-disk host",
-                path.display()
-            );
-        }
-        None
-    }
-
-    /// Installs all opened durable volumes and their directory descriptors for periodic `fstatvfs`
-    /// sampling (boards 16717, 16996, 17308).
-    pub(super) async fn set_wals(
-        &self,
-        entries: Vec<(
-            Option<String>,
-            Option<PathBuf>,
-            PathBuf,
-            Arc<local_cell::wal_volume::WalVolume>,
-        )>,
-    ) {
-        let mut managed = Vec::with_capacity(entries.len());
-        for (disk_id, cells_dir, wal_dir, wal) in entries {
-            let dir = match host_fs::aio::File::open(&wal_dir).await {
-                Ok(file) => Some(file),
-                Err(err) => {
-                    log::warn!(
-                        "cladefsd: opening WAL volume dir {} for space metrics failed: {err}",
-                        wal_dir.display()
-                    );
-                    None
-                }
-            };
-            managed.push(ManagedWal {
-                disk_id,
-                cells_dir,
-                wal,
-                dir,
-                device_space: Mutex::new(None),
-            });
-        }
-        // Once initialized, keep the first registration.
-        let _ = self.wals.set(managed.into());
-        host_fs::blocking_async(|| self.sample_wal_devices()).await;
-        self.refresh_host_disk_wal_bytes();
-    }
-
-    /// Refreshes the cached `fstatvfs` space sample of every open durable volume from the disk
-    /// governor thread.
-    pub(super) fn sample_wal_devices(&self) {
-        for entry in self.wals() {
-            let Some(dir) = &entry.dir else { continue };
-            match bucket_cell::host_disk::sample_dir(dir) {
-                Ok(sample) => {
-                    *entry.device_space.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(sample);
-                }
-                Err(err) => {
-                    log::warn!(
-                        "cladefsd: sampling durable volume space ({}) failed: {err}",
-                        entry.metric_label()
-                    );
-                }
-            }
-        }
-    }
-
-    /// Keeps `HostDisk::wal` at 0 now that durable commits live directly inside each disk's
-    /// `cells/` directory and are already counted by `HostDisk::cells` (board 17308).
-    pub(super) fn refresh_host_disk_wal_bytes(&self) {
-        for disk in bucket_cell::host_disk::HostDisk::all_on(self.host.bucket_host()) {
-            disk.wal.set(0);
-        }
+    /// This daemon process's random RFC 9562 UUIDv7 Peer WAL incarnation, if enabled.
+    pub fn peer_wal_incarnation(&self) -> Option<[u8; 16]> {
+        self.peer_wal_store().map(|s| s.incarnation())
     }
 
     /// The daemon's opened part cache, if configured (`CLADEFSD_PART_CACHE`), for tests.
@@ -1012,7 +842,7 @@ impl Daemon {
     /// tenant, which only this process's user may connect to (TASK-155), on a thread of its own,
     /// until the daemon drains: as cladefsd serves its VM socket.
     #[cfg(not(madsim))]
-    pub fn serve_vm_socket(self: &Arc<Self>, socket: &Path) -> anyhow::Result<()> {
+    pub fn serve_vm_socket(self: &Arc<Self>, socket: &std::path::Path) -> anyhow::Result<()> {
         use anyhow::Context;
         let (stop, accepting) = self.prepare_vm_socket()?;
         let bound = crate::bind_daemon_socket(socket)

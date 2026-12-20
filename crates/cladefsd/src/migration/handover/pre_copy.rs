@@ -68,7 +68,7 @@ pub(crate) async fn allow(d: &Arc<Daemon>, req: Option<CellHandover>) -> Result<
         let h = held(&b, m.cell).await?.head;
         let matches = match m.mode {
             Mode::Persistent { source_token, wal, .. } => {
-                h.token == source_token && (h.level == Some(Fsync::Wal)) == wal.is_some()
+                h.token == source_token && h.wal.is_none() && wal.is_none()
             }
             Mode::Ephemeral { source_inc, .. } => {
                 h.end == 0

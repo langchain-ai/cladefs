@@ -23,7 +23,7 @@ use bucket_cell::{
         self,
         handover::{self, Member},
     },
-    layout::{CellId, Decision, Fsync},
+    layout::{CellId, Decision},
     object_bucket::ObjectBucket,
 };
 use cladefs_core::Errno;
@@ -143,13 +143,6 @@ struct Placement {
 }
 
 impl Placement {
-    fn wal(&self) -> Option<[u8; 16]> {
-        match self.mode {
-            Mode::Persistent { wal, .. } => wal,
-            Mode::Ephemeral { .. } => None,
-        }
-    }
-
     fn is_ephemeral(&self) -> bool {
         matches!(self.mode, Mode::Ephemeral { .. })
     }
@@ -243,7 +236,6 @@ fn bound(h: &head::Held, id: Group) -> Result<&bucket_cell::layout::Transfer, St
 
 struct LocalLog {
     committed: u64,
-    has_wal: bool,
 }
 
 impl LocalLog {
@@ -309,7 +301,6 @@ async fn validate(
                 .last_commit_held()
                 .or(r.start())
                 .map_or(0, extent_frame::segment::epoch_of),
-            has_wal: r.has_wal(),
         })
     })
     .await
@@ -346,16 +337,12 @@ pub(crate) async fn start(
             Mode::Persistent { source_token, target_token, wal } => {
                 let local = validate(d, &path, m.cell, Some(source_token), false).await?;
                 // An intervening take may have the same token, even after force-drop.
+                // Peer WAL cells have no persistent target volume UUID (`wal` is `None`);
+                // `source.head.wal_peer` stays on `<C>head` across Accept until cold upload catches up.
                 if source.head.token != source_token
                     || (m.writer_epoch != 0 && source.head.epoch != m.writer_epoch)
-                    || (source.head.level == Some(Fsync::Wal)) != wal.is_some()
-                    // As on ordinary reopen, never resurrect a force-dropped WAL
-                    // by giving its remaining local files a new volume identity.
-                    || (wal.is_some() && source.head.wal.is_none() && local.has_wal)
-                    || source
-                        .head
-                        .wal
-                        .is_some_and(|w| d.wal_for_path(&path).map(|v| v.id()) != Some(w))
+                    || source.head.wal.is_some()
+                    || wal.is_some()
                 {
                     return Err(stale());
                 }
@@ -778,21 +765,8 @@ impl Install {
         }
         let out = match selected {
             Some(out) => out,
-            None => match m.wal() {
-                None => at(&pool.pick_disk().map_err(errno)?),
-                Some(w) => at(pool
-                    .disks()
-                    .iter()
-                    .find(|disk| {
-                        disk.accepts_new_cells()
-                            && d.disk_wal(&disk.id).is_some_and(|v| v.id() == w)
-                    })
-                    .ok_or_else(stale)?),
-            },
+            None => at(&pool.pick_disk().map_err(errno)?),
         };
-        if m.wal().is_some_and(|w| d.wal_for_path(&out.path).map(|v| v.id()) != Some(w)) {
-            return Err(stale());
-        }
         Ok(out)
     }
 
@@ -1216,6 +1190,31 @@ async fn accept(
         i.install(d).await?;
     }
     handover::recover(&*b, p.first, p.group).await.map_err(failed)?;
+    // If a persistent member's preserved `wal_peer` points to THIS host's own address with an
+    // older (pre-restart) incarnation—e.g. a 2-host migration where the target was also the
+    // source's backup peer and restarted between `Accept` and `install`—the digest-verified tail
+    // is now durably installed on this host's disk, so clear the dead self-incarnation while
+    // leaving any third-host `wal_peer` intact until cold upload catches up (review #1540 #6492).
+    if let Some(own_addr) = peers::address_on(d)
+        && let Some(store) = d.peer_wal_store()
+    {
+        let own_inc = store.incarnation();
+        for i in &installs {
+            if let Mode::Persistent { target_token, .. } = i.placement.mode
+                && let Ok(h) = held(&*b, i.placement.cell).await
+                && h.head.token == target_token
+                && h.head.transfer.is_none()
+                && h.head
+                    .wal_peer
+                    .as_ref()
+                    .is_some_and(|peer| peer.addr == own_addr && peer.incarnation != own_inc)
+            {
+                let next = bucket_cell::layout::Head { wal_peer: None, ..h.head.clone() };
+                // Best-effort CAS clear: if another holder already took the cell, leave it alone.
+                let _ = head::swap(&*b, i.placement.cell, &h, next).await;
+            }
+        }
+    }
     for i in &installs {
         if i.placement.is_ephemeral() {
             d.migrations.note_installed(i.placement.cell, migration_id);
@@ -1238,10 +1237,7 @@ async fn settled(b: &ObjectBucket, m: Placement) -> Result<u64, Status> {
     }
     match m.mode {
         Mode::Persistent { target_token, wal, .. } => {
-            if h.token != target_token
-                || h.wal.is_some_and(|w| Some(w) != wal)
-                || (h.level == Some(Fsync::Wal)) != wal.is_some()
-            {
+            if h.token != target_token || h.wal.is_some() || wal.is_some() {
                 return Err(stale());
             }
             Ok(h.holder)

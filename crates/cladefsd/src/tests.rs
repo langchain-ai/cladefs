@@ -1529,15 +1529,7 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
     let taking = bucket_cell::head::Taking {
         holder: 0x1848_2dead,
         token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
+        ..bucket_cell::head::Taking::default()
     };
     control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
     let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();

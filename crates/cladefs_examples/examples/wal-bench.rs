@@ -24,7 +24,7 @@ use bucket_cell::object_bucket::ObjectBucket;
 use cladefs::testing::heap::{self, Bounded};
 use extent_device::ExtentId;
 use futures::TryStreamExt as _;
-use local_cell::wal_volume::WalVolume;
+use local_cell::peer_wal::{InProcessPeerWalClient, PeerWalClient, PeerWalDisk, PeerWalStore};
 use local_cell::{Description, HeldParts, HostDir, LocalCell, Options};
 use object_store::ObjectStore as _;
 use object_store::memory::InMemory;
@@ -65,7 +65,7 @@ struct BenchEnv {
     mem: Arc<InMemory>,
     bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     upload: local_cell::upload::Runtime,
-    volume: Arc<WalVolume>,
+    peer_wal: Arc<dyn PeerWalClient>,
     _dir: tempfile::TempDir,
 }
 
@@ -98,8 +98,16 @@ impl BenchEnv {
             uploads,
             keys,
         };
-        let volume = WalVolume::open(dir.path(), None).await.unwrap();
-        Self { mem, bucket, upload, volume, _dir: dir }
+        let root = dir.path().to_path_buf();
+        let host_disk = host_fs::blocking_async({
+            let root = root.clone();
+            move || bucket_cell::host_disk::HostDisk::of(&root)
+        })
+        .await
+        .unwrap();
+        let store = PeerWalStore::open(vec![PeerWalDisk { root, host_disk }]).await.unwrap();
+        let peer_wal: Arc<dyn PeerWalClient> = InProcessPeerWalClient::new("in-process:1", store);
+        Self { mem, bucket, upload, peer_wal, _dir: dir }
     }
 
     async fn open_cell(
@@ -128,7 +136,7 @@ impl BenchEnv {
             },
             upload_closed: false,
             held: Some(HeldParts::new()),
-            volume: Some(Arc::clone(&self.volume)),
+            peer_wal: Some(Arc::clone(&self.peer_wal)),
             fsync: bucket_cell::layout::Fsync::Wal,
             ..Default::default()
         };

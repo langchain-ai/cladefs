@@ -115,11 +115,13 @@ pub struct Child {
 ///   while the current writer and WAL volume stay in place until the decision.
 /// - 43, ungated at `storage` v11 ([`STORAGE_EPHEMERAL_HEAD`]), adds [`Record::ephemeral_owner`]
 ///   so ephemeral cells, promotions, and live migrations are fenced by `<C>head` + `Transfer` CAS.
-pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 43);
+/// - 44, ungated at `storage` v12 ([`STORAGE_PEER_WAL`]), adds [`Record::wal_peer`] for
+///   process-scoped NVMe Peer WAL (`f = 1`), replacing attached `WalVolume`s.
+pub const FORMAT: formats::Format = formats::Format::new("bucket layout", 39, 44);
 
 /// Format version range accepted on read for unchanged immutable framed-object footers and
 /// checkpoint appendices (`segment-footer`, `checkpoint-footer`, `checkpoint-appendix`,
-/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 43.
+/// `own-extent-footer`), whose wire layout did not change between bucket layouts 31 and 44.
 /// Keeps pre-39 framed data objects readable in place without copying data after a metadata-only
 /// migration to layout 39+ (hotbed question 738).
 pub const DATA_FOOTER_FORMAT: formats::Format =
@@ -136,24 +138,28 @@ pub const STORAGE_TRANSFER: u32 = 10;
 /// and ephemeral/promoting [`Transfer`] hand-overs).
 pub const STORAGE_EPHEMERAL_HEAD: u32 = 11;
 
+/// Bucket `storage` ratchet version that ungates `bucket layout` v44 ([`Record::wal_peer`]
+/// process-scoped NVMe Peer WAL).
+pub const STORAGE_PEER_WAL: u32 = 12;
+
 /// Returns the bucket layout format version to write for a bucket gated at `storage` (doc-28),
 /// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
 /// [`formats::gates::check_writable_storage`].
 ///
-/// Writes bucket layout 43 (`FORMAT.current`) at `CURRENT_STORAGE` (`STORAGE_EPHEMERAL_HEAD` = 11)
-/// and layout 42 at `OLDEST_WRITABLE_STORAGE` (`STORAGE_TRANSFER` = 10). When a future storage
-/// version introduces a new bucket layout format, add the new arm for `CURRENT_STORAGE`, keep the
-/// previous arm for `OLDEST_WRITABLE_STORAGE`, drop any older arm, and update the `const`
+/// Writes bucket layout 44 (`FORMAT.current`) at `CURRENT_STORAGE` (`STORAGE_PEER_WAL` = 12)
+/// and layout 43 at `OLDEST_WRITABLE_STORAGE` (`STORAGE_EPHEMERAL_HEAD` = 11). When a future
+/// storage version introduces a new bucket layout format, add the new arm for `CURRENT_STORAGE`,
+/// keep the previous arm for `OLDEST_WRITABLE_STORAGE`, drop any older arm, and update the `const`
 /// assertion below so a bump that forgets to drop the pre-floor arm does not compile.
 pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
     const _: () = assert!(
-        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_TRANSFER
-            && formats::gates::CURRENT_STORAGE == STORAGE_EPHEMERAL_HEAD,
+        formats::gates::OLDEST_WRITABLE_STORAGE == STORAGE_EPHEMERAL_HEAD
+            && formats::gates::CURRENT_STORAGE == STORAGE_PEER_WAL,
         "storage ratchet floor/current moved: update bucket_cell::layout::format_for_storage arms \
          and drop pre-floor encoders"
     );
     formats::gates::check_writable_storage(storage)?;
-    if storage >= STORAGE_EPHEMERAL_HEAD { Ok(FORMAT.current) } else { Ok(42) }
+    if storage >= STORAGE_PEER_WAL { Ok(FORMAT.current) } else { Ok(43) }
 }
 
 /// Returns whether `uuid` carries RFC 9562 UUIDv7 version (`0x7`) and variant (`0b10`) bits.
@@ -400,8 +406,49 @@ pub struct Head {
     /// A pending hand-over. Ordinary takes must wait for its decision.
     pub transfer: Option<Transfer>,
     /// Format 43 (`storage` v11): host incarnation owning an ephemeral cell while `end == 0`.
-    /// Mutually exclusive with `promoting`, `wal`, and `epoch != 0`.
+    /// Mutually exclusive with `promoting`, `wal`, `wal_peer`, and `epoch != 0`.
     pub ephemeral_owner: Option<u64>,
+    /// Format 44 (`storage` v12): process-scoped NVMe backup peer holding un-uploaded `Fsync::Wal`
+    /// commits (`docs/design/peer-wal.md`). Mutually exclusive with legacy `wal`, `ephemeral_owner`,
+    /// `promoting`, deleted, shredded, and unclaimed (`epoch == 0`) records.
+    pub wal_peer: Option<WalPeer>,
+}
+
+/// Process-scoped backup peer holding un-uploaded `Fsync::Wal` commits (`storage` v12 / `bucket
+/// layout` v44, `docs/design/peer-wal.md`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, TypeFingerprint)]
+pub struct WalPeer {
+    /// Writer epoch that attached this backup peer.
+    pub epoch: u64,
+    /// Backup daemon's per-process random RFC 9562 UUIDv7 incarnation.
+    pub incarnation: [u8; 16],
+    /// Peer gRPC endpoint (`host:port`) for direct recovery contact.
+    pub addr: String,
+}
+
+/// Maximum byte length of [`WalPeer::addr`].
+pub const MAX_WAL_PEER_ADDR_LEN: usize = 256;
+
+impl WalPeer {
+    /// Validates `self` against the owning taking record's epoch at the untrusted decode boundary.
+    pub fn check(&self, record_epoch: u64) -> Result<(), String> {
+        if self.epoch == 0 || self.epoch > record_epoch {
+            return Err(format!("wal_peer epoch {} outside 1..={record_epoch}", self.epoch));
+        }
+        if !is_valid_wal_uuid(self.incarnation) {
+            return Err(format!(
+                "invalid wal_peer incarnation UUIDv7 {}",
+                format_wal_uuid(self.incarnation)
+            ));
+        }
+        if self.addr.is_empty()
+            || self.addr.len() > MAX_WAL_PEER_ADDR_LEN
+            || self.addr.chars().any(|c| c.is_control() || c.is_whitespace())
+        {
+            return Err(format!("invalid wal_peer addr ({} bytes)", self.addr.len()));
+        }
+        Ok(())
+    }
 }
 
 /// cladefs: legacy host-shared multi-cell fast WAL stream coordinates (retired, kept for layout
@@ -520,6 +567,7 @@ mod transfer;
 pub(crate) mod v39;
 pub(crate) mod v41;
 pub(crate) mod v42;
+pub(crate) mod v43;
 pub use transfer::{Decision, Transfer};
 
 /// cladefs: a cell's taking record, format 39+ (doc-33, board 16319; format 40 adds `wal`, board
@@ -576,8 +624,12 @@ pub struct Record {
     /// A pending hand-over. Ordinary takes must wait for its decision.
     pub transfer: Option<Transfer>,
     /// Format 43 (`storage` v11): host incarnation owning an ephemeral cell while `end == 0`.
-    /// Mutually exclusive with `promoting`, `wal`, and `epoch != 0`.
+    /// Mutually exclusive with `promoting`, `wal`, `wal_peer`, and `epoch != 0`.
     pub ephemeral_owner: Option<u64>,
+    /// Format 44 (`storage` v12): process-scoped NVMe backup peer holding un-uploaded `Fsync::Wal`
+    /// commits (`docs/design/peer-wal.md`). Mutually exclusive with legacy `wal`, `ephemeral_owner`,
+    /// `promoting`, deleted, shredded, and unclaimed (`epoch == 0`) records.
+    pub wal_peer: Option<WalPeer>,
 }
 
 /// cladefs: the taking record of format 39 as its first writers wrote it, before it named its
@@ -638,6 +690,7 @@ impl Record {
             wal: head.wal,
             transfer: head.transfer.clone(),
             ephemeral_owner: head.ephemeral_owner,
+            wal_peer: head.wal_peer.clone(),
         }
     }
 
@@ -655,7 +708,8 @@ impl Record {
             39 => Self::decode_v39_fields(bytes)?,
             40 | 41 => decode::<v41::Record>(bytes)?.into(),
             42 => decode::<v42::Record>(bytes)?.into(),
-            43 => decode::<Self>(bytes)?,
+            43 => decode::<v43::Record>(bytes)?.into(),
+            44 => decode::<Self>(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         let corrupt = |what: String| Err(crate::Error::Corrupt(format!("{cell}'s record: {what}")));
@@ -780,6 +834,31 @@ impl Record {
                 record.made
             ));
         }
+        // Format 44 process-scoped Peer WAL (`storage` v12, `docs/design/peer-wal.md`): mutually
+        // exclusive with legacy `wal`, `ephemeral_owner`, `promoting`, deleted, shredded, and
+        // unclaimed (`epoch == 0`) records.
+        if let Some(peer) = &record.wal_peer {
+            if record.deleted()
+                || record.shredded
+                || record.epoch == 0
+                || record.promoting.is_some()
+                || record.ephemeral_owner.is_some()
+                || record.wal.is_some()
+            {
+                return corrupt(format!(
+                    "wal_peer on invalid record (epoch {}, shredded {}, promoting {:?}, \
+                     ephemeral_owner {:?}, wal {})",
+                    record.epoch,
+                    record.shredded,
+                    record.promoting,
+                    record.ephemeral_owner,
+                    record.wal.is_some()
+                ));
+            }
+            if let Err(why) = peer.check(record.epoch) {
+                return corrupt(why);
+            }
+        }
         if record.format < 43 && record.promoting.is_some() && record.transfer.is_some() {
             return corrupt("promoting transfer requires bucket layout 43".into());
         }
@@ -812,11 +891,32 @@ impl Record {
     }
 
     /// Encodes `self` for a bucket gated at `storage` (doc-28, board 18791): refuses buckets below
-    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], writes format 43 when
-    /// `storage >= STORAGE_EPHEMERAL_HEAD`, or frozen format 42 ([`v42::Record`]) at the write
-    /// floor (`storage == STORAGE_TRANSFER`).
+    /// [`formats::gates::OLDEST_WRITABLE_STORAGE`], writes format 44 when
+    /// `storage >= STORAGE_PEER_WAL`, or frozen format 43 ([`v43::Record`]) at the write floor
+    /// (`storage == STORAGE_EPHEMERAL_HEAD`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<(u32, Vec<u8>), crate::Error> {
         let format = format_for_storage(storage)?;
+        if let Some(peer) = &self.wal_peer {
+            if storage < STORAGE_PEER_WAL {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_PEER_WAL,
+                    gated: storage,
+                });
+            }
+            if self.deleted()
+                || self.shredded
+                || self.epoch == 0
+                || self.promoting.is_some()
+                || self.ephemeral_owner.is_some()
+                || self.wal.is_some()
+            {
+                return Err(crate::Error::Corrupt(
+                    "invalid wal_peer on non-active or conflicting record".into(),
+                ));
+            }
+            peer.check(self.epoch).map_err(crate::Error::Corrupt)?;
+        }
         if self.ephemeral_owner.is_some() || (self.promoting.is_some() && self.transfer.is_some()) {
             if storage < STORAGE_EPHEMERAL_HEAD {
                 return Err(crate::Error::FormatGated {
@@ -832,6 +932,7 @@ impl Record {
                     || self.shredded
                     || self.promoting.is_some()
                     || self.wal.is_some()
+                    || self.wal_peer.is_some()
                     || self.holder != 0
                     || self.token != 0
                     || self.opened.is_some()
@@ -847,10 +948,10 @@ impl Record {
         if let Some(transfer) = &self.transfer {
             transfer.check(self)?;
         }
-        if storage >= STORAGE_EPHEMERAL_HEAD {
+        if storage >= STORAGE_PEER_WAL {
             Ok((format, encode(&Self { format, ..self.clone() })))
         } else {
-            Ok((format, encode(&v42::Record::for_storage(self, format))))
+            Ok((format, encode(&v43::Record::for_storage(self, format))))
         }
     }
 
@@ -905,7 +1006,7 @@ impl EpochState {
         let format = FORMAT.check(format).map_err(|_| crate::Error::Format { cell, format })?;
         let state: Self = match format {
             39 => decode::<v39::EpochState>(bytes)?.into_current(),
-            40..=43 => decode(bytes)?,
+            40..=44 => decode(bytes)?,
             _ => return Err(crate::Error::Format { cell, format }),
         };
         if (state.epoch, state.n) != (epoch, n) {
@@ -1089,6 +1190,7 @@ impl Head {
             wal: record.wal,
             transfer: record.transfer,
             ephemeral_owner: record.ephemeral_owner,
+            wal_peer: record.wal_peer,
         }))
     }
 

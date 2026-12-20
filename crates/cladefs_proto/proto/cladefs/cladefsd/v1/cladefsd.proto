@@ -1585,6 +1585,9 @@ message PeerEndpoint {
   // Locality / datacenter / private-network site identifier matching `[peers].site` (e.g.
   // `"home-lan"`, `"vultr-cdg"`). Empty for the default unscoped site.
   string site = 2;
+  // Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`) matching
+  // `[peers].zone`. Peer WAL prefers a backup peer in a distinct zone when available.
+  string zone = 3;
 }
 
 // The hosts sharing the daemon's bucket (legacy flat RPC).

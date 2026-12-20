@@ -8,16 +8,14 @@
 use super::disks_stats::disk_pool_of;
 use super::proto::*;
 use super::status::{
-    bounded, bucket_status, cell_id, cell_status, errno, input_path, parse_cell_kind,
-    parse_fsync_level, parse_import_filesystem, reply, resolve_fork_ephemeral, saying,
-    stat_response, status,
+    bounded, cell_id, cell_status, errno, input_path, parse_cell_kind, parse_fsync_level,
+    parse_import_filesystem, reply, resolve_fork_ephemeral, saying, stat_response, status,
 };
 use super::{Control, ServeVmCellsStream};
 use crate::Daemon;
 use crate::cells;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
 use crate::memory;
-use crate::storage;
 use bucket_cell::cell::Kind;
 use cladefs_core::Errno;
 #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -44,14 +42,54 @@ fn room_for_a_cell(daemon: &Daemon) -> Result<(), Status> {
     }
 }
 
-/// cladefs: checks the requested `fsync` level (doc-12, board 16717).
-fn check_fsync_level(daemon: &Daemon, fsync: i32) -> Result<bucket_cell::layout::Fsync, Status> {
+/// cladefs: checks the requested `fsync` level (doc-12, `docs/design/peer-wal.md`).
+async fn check_fsync_level(
+    daemon: &std::sync::Arc<Daemon>,
+    fsync: i32,
+) -> Result<bucket_cell::layout::Fsync, Status> {
     let parsed = parse_fsync_level(fsync)?;
-    if parsed == bucket_cell::layout::Fsync::Wal && !daemon.has_wal() {
-        return Err(saying(
-            Errno::ENOTSUP,
-            "FSYNC_LEVEL_WAL requires a durable managed disk".to_owned(),
-        ));
+    if parsed == bucket_cell::layout::Fsync::Wal {
+        if daemon.peer_wal_client().is_none() {
+            return Err(saying(
+                Errno::ENOTSUP,
+                "FSYNC_LEVEL_WAL requires Peer WAL peering ([peers].address)".to_owned(),
+            ));
+        }
+        let mut gated = daemon.host.bucket_host().ratchet().storage();
+        let needed = bucket_cell::layout::STORAGE_PEER_WAL;
+        // On cache miss (`gated < STORAGE_PEER_WAL`), refresh the home bucket's live gates once so
+        // an operator's `cladefsctl ratchet` takes effect immediately without waiting for the
+        // background poller.
+        if gated < needed
+            && let Ok(bucket) = crate::storage::daemon_bucket_on(daemon)
+            && let Ok(Ok(Some(gates))) = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                bucket_cell::gates::Poller::new().poll_once(&*bucket),
+            )
+            .await
+        {
+            let host_ratchet = daemon.host.bucket_host().ratchet();
+            // Advancing a live ratchet may return Err only if gates are incompatible, in which
+            // case the stale level stays and fails below.
+            let _ = host_ratchet.advance(gates);
+            let bucket_ratchet = bucket_cell::Bucket::ratchet(&*bucket);
+            if !std::ptr::eq(bucket_ratchet, host_ratchet.as_ref()) {
+                // Same: best-effort mirror to the routed bucket ratchet.
+                let _ = bucket_ratchet.advance(gates);
+            }
+            gated = host_ratchet.storage();
+        }
+        if gated < needed {
+            let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
+                .filter(|u| !u.contains('@') && !u.contains('?'))
+                .unwrap_or_else(|| "<bucket-url>".to_owned());
+            let message = format!(
+                "bucket storage format gate is {gated}, Peer WAL (FSYNC_LEVEL_WAL) requires \
+                 storage version {needed}; run `cladefsctl ratchet {url}` to raise it"
+            );
+            log::warn!("cladefsd: FSYNC_LEVEL_WAL: {message}");
+            return Err(Status::failed_precondition(message));
+        }
     }
     Ok(parsed)
 }
@@ -261,13 +299,9 @@ async fn stage_for(
 
 fn pick_for_fsync(
     daemon: &Daemon,
-    fsync: bucket_cell::layout::Fsync,
+    _fsync: bucket_cell::layout::Fsync,
 ) -> Result<Arc<crate::disks::ManagedDisk>, Status> {
-    disk_pool_of(daemon)?
-        .pick_matching(|disk| {
-            fsync != bucket_cell::layout::Fsync::Wal || daemon.disk_wal(&disk.id).is_some()
-        })
-        .map_err(status)
+    disk_pool_of(daemon)?.pick_disk().map_err(status)
 }
 
 /// Like [`stage_for`], choosing a managed disk for staging a new cell directory.
@@ -657,15 +691,11 @@ impl Control {
         let upload_interval =
             cells::parse_upload_interval_ms(upload_interval_ms).map_err(status)?;
         room_for_a_cell(&self.daemon)?;
-        let fsync = check_fsync_level(&self.daemon, fsync)?;
+        let fsync = check_fsync_level(&self.daemon, fsync).await?;
         let kind = parse_cell_kind(kind, cell != 0)?;
         let pool = Arc::clone(self.disk_pool()?);
         if cell != 0 {
             let target_id = cladefs_core::CellId { tenant, id: cell };
-            // Yield any background POSIX WAL startup drainer currently staging or opening
-            // `target_id` so foreground `CreateCell` takes/opens it immediately without `EEXIST`
-            // or waiting for cold uploads (board 17273).
-            self.daemon.yield_wal_drainer(target_id).await;
             let _reserved = pool.reserve_cell(target_id).map_err(status)?;
             let existing = cells::find_managed_cell(&pool, target_id).await.map_err(status)?;
             if let Some(existing) = existing {
@@ -698,26 +728,7 @@ impl Control {
             // publish the `UNMADE`-marked directory to `final_path` before opening so the taken
             // `OpenCell` stays parked in `daemon.table` (`Kept`) for zero-RTT `FUSE_LOOKUP` and
             // `FUSE_OPEN` adoption (board 16873).
-            // A take without an explicit level inherits a WAL head. Only a mixed
-            // pool needs this extra read to distinguish placement candidates.
-            // The real take still checks the current head before its CAS.
-            let placement = if fsync == bucket_cell::layout::Fsync::Ordered
-                && self.daemon.has_wal()
-                && pool.disks().iter().any(|disk| self.daemon.disk_wal(&disk.id).is_none())
-            {
-                let bucket = storage::daemon_bucket_on(&self.daemon).map_err(status)?;
-                cladefs_core::caller::until_gone(bucket_cell::head::get(
-                    &*bucket,
-                    bucket_cell::layout::CellId { tenant, id: cell },
-                ))
-                .await
-                .ok_or_else(|| Status::cancelled("placement cancelled"))?
-                .map_err(|err| bucket_status("reading the cell's placement requirements", err))?
-                .and_then(|head| head.level)
-                .unwrap_or(fsync)
-            } else {
-                fsync
-            };
+            let placement = fsync;
             let (disk, staging) = stage_for_cell(&self.daemon, tenant, placement).await?;
             #[cfg(not(madsim))]
             if kind == Kind::Disk {
@@ -897,7 +908,7 @@ impl Control {
             fsync,
         } = request.into_inner();
         let of = cell_id(of_tenant, cell)?;
-        let fsync = check_fsync_level(&self.daemon, fsync)?;
+        let fsync = check_fsync_level(&self.daemon, fsync).await?;
         let is_ephemeral = resolve_fork_ephemeral(ephemeral, persistent)?;
         if is_ephemeral && fsync == bucket_cell::layout::Fsync::Wal {
             return Err(status(Errno::EINVAL));

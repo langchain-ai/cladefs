@@ -299,24 +299,19 @@ pub struct Options {
     /// Defaults to `true` (`[bucket].inline_cleanup`); set `false` to defer all dead-data
     /// deletion to the collector sweep.
     pub inline_cleanup: bool,
-    /// Durable EBS/PVC volume (`volume.sb` + `volume.lock`) bound to this cell's disk, if opened
-    /// on this host (board 17308).
-    pub volume: Option<Arc<crate::wal_volume::WalVolume>>,
+    /// Distributed Peer WAL client (`f = 1`, `docs/design/peer-wal.md`) used to replicate
+    /// `Fsync::Wal` commits to a backup peer and recover `<C>head.wal_peer` on takeover.
+    pub peer_wal: Option<Arc<dyn crate::peer_wal::PeerWalClient>>,
     /// Durability level for guest `fsync` commits on this cell (`Fsync::Ordered` or `Fsync::Wal`).
     pub fsync: bucket_cell::layout::Fsync,
-    /// Optional idle grace window after cold uploads catch up before detaching `<C>head.wal = None`
-    /// on an open cell (`None` by default, board 17272: keep `Record::wal` attached while the cell
-    /// stays writable so writes after an idle gap never stall on a bucket CAS round trip; still
-    /// detaches on clean close or explicit `SyncCell`).
-    pub wal_detach_idle: Option<Duration>,
     /// Operator disaster-recovery override allowing takeover of a cell whose head names an
-    /// unavailable durable volume UUIDv7, clearing `Record::wal` and dropping un-uploaded local
+    /// unavailable backup peer incarnation, clearing `Record::wal_peer` and dropping un-uploaded
     /// commits.
     pub force_drop_wal: bool,
-    /// Recovery-only drainer guard: when `Some(W)`, require `head.wal == Some(W)` on every head
-    /// check and takeover CAS attempt so a stale drainer never fences a live replacement writer
-    /// after `--force-drop-wal` or detachment (review 932 #5402).
-    pub require_wal: Option<[u8; 16]>,
+    /// Recovery-only orphan self-drainer guard: when `Some(peer)`, require
+    /// `head.wal_peer == Some(peer)` on every head check and takeover CAS attempt so a stale
+    /// drainer never fences a live replacement writer.
+    pub require_wal_peer: Option<bucket_cell::layout::WalPeer>,
 }
 
 /// cladefs: the budget of a host's fetchers' GETs and the memory they keep tails and parts in
@@ -355,11 +350,10 @@ impl Default for Options {
             relocate: true,
             inline_cleanup: true,
             fetching: None,
-            volume: None,
+            peer_wal: None,
             fsync: bucket_cell::layout::Fsync::Ordered,
-            wal_detach_idle: None,
             force_drop_wal: false,
-            require_wal: None,
+            require_wal_peer: None,
         }
     }
 }
@@ -465,15 +459,14 @@ pub(crate) struct Shared<D: Dir, B: bucket_cell::Bucket = ObjectBucket> {
     /// (relocation worker) so `host.uploaders` and `Stopped` only fire once every task holding
     /// the cell has dropped (board 14867, hotbed review 266 #1456).
     stop_token: std::sync::OnceLock<std::sync::Weak<RunningUploader>>,
-    /// Per-cell 5-state `Record::wal` CAS controller (`Fsync::Wal`, boards 16717, 17308).
-    volume_head: std::sync::OnceLock<Arc<crate::wal_volume::VolumeHeadAttachment>>,
+    /// Writer-side distributed Peer WAL replicator (`Fsync::Wal`, `docs/design/peer-wal.md`).
+    peer_wal_replicator: std::sync::OnceLock<Arc<crate::peer_wal::PeerWalReplicator>>,
+    /// Serializes `flush` + outbox drain + `PeerWalReplicator::replicate` so concurrent `fsync`
+    /// callers ship records in strict commit order and never ACK ahead of peer durability.
+    peer_wal_send_lock: tokio::sync::Mutex<()>,
     /// True once this cell has been opened in `Fsync::Wal` mode (from either `options.fsync` or
     /// the persisted `head.level == Some(Fsync::Wal)`).
     wal_active: std::sync::atomic::AtomicBool,
-    /// Dynamic idle grace window before background `<C>head.wal = None` detachment; initialized
-    /// from `options.wal_detach_idle` and updated when a foreground open adopts a drainer-parked
-    /// cell (Medium #20).
-    wal_detach_idle: Mutex<Option<Duration>>,
 }
 
 /// Refcounted teardown guard for an uploader and its child tasks: decrements `host.uploaders` and
@@ -745,11 +738,6 @@ pub struct UploadStatus {
 }
 
 impl Progress {
-    /// The epoch the cell's commits are in the bucket through, as far as its uploader knows.
-    fn uploaded_through(&self) -> u64 {
-        self.head_acknowledged.max(self.in_bucket)
-    }
-
     /// Notes the cell's commits through `epoch` acknowledged in the bucket head, clearing their
     /// unuploaded age entries so `upload_oldest_pending_seconds` reflects only commits not yet
     /// acknowledged in the bucket (board 16616, board 16774).
@@ -791,24 +779,13 @@ impl<D: Dir> Uploader<D> {
         }
     }
 
-    /// Synchronously clears `<C>head.wal = None` if cold object storage has already acknowledged
-    /// every WAL-durable commit for this cell, so an explicit `SyncCell` handoff barrier allows
-    /// another host to take the cell immediately without waiting for [`Options::wal_detach_idle`]
-    /// (board 16921).
+    /// Synchronously clears `<C>head.wal_peer = None` and drops the backup peer after an explicit
+    /// `Uploader::uploaded` / `SyncCell` barrier once cold storage has acknowledged all commits.
     pub fn detach_wal_if_caught_up(
         &self,
     ) -> impl std::future::Future<Output = Result<(), Failure>> + Send + use<D> {
         let shared = self.shared.clone();
         async move { shared.detach_wal_if_caught_up().await }
-    }
-
-    /// Updates the idle grace window for background `<C>head.wal = None` detachment (used when a
-    /// foreground open adopts a startup-drainer-parked cell so the foreground detach policy
-    /// replaces the drainer's immediate-detach policy; Medium #20).
-    pub fn set_wal_detach_idle(&self, idle: Option<Duration>) {
-        *self.shared.wal_detach_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
-            idle;
-        self.shared.wake.notify_one();
     }
 
     /// What waiting for the commits up to `epoch` uploaded waits for, if they aren't, their
@@ -878,7 +855,7 @@ impl<D: Dir> Uploader<D> {
             } else {
                 bucket_cell::layout::Fsync::Ordered
             },
-            wal: self.wal_id(),
+            wal: self.wal_peer().map(|peer| peer.incarnation),
         })
     }
 
@@ -1173,30 +1150,22 @@ impl<D: Dir> Uploader<D> {
         self.shared.waits_for_wal()
     }
 
-    /// Whether its host's `DrainMode::Wal` shutdown stops it without uploading
-    /// ([`Shared::wal_drains`], boards 17273, 17370): an `Fsync::Wal` cell's, never an
-    /// `Fsync::Ordered` cell's.
-    pub fn wal_drains(&self) -> bool {
-        self.shared.wal_drains()
-    }
-
     /// The writer that took the head, even after its last upload detached the WAL.
     pub fn writer_epoch(&self) -> Option<u64> {
         self.shared.writer().map(|writer| writer.epoch())
     }
 
-    /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
-    pub fn wal_id(&self) -> Option<[u8; 16]> {
+    /// Returns the backup peer currently attached to this cell's bucket head, if any.
+    pub fn wal_peer(&self) -> Option<bucket_cell::layout::WalPeer> {
         self.shared
-            .volume_head
+            .peer_wal_replicator
             .get()
-            .and_then(|ctrl| ctrl.attached_wal())
-            .or_else(|| self.shared.writer().and_then(|w| w.wal()))
+            .and_then(|r| r.attached_peer())
+            .or_else(|| self.shared.writer().and_then(|w| w.wal_peer()))
     }
 
-    /// Makes all local commits up through `through` durable in `cell_dir` on the cell's durable
-    /// volume and guarantees `<C>head.wal == Some(vol_id)` via CAS before returning (boards
-    /// 16717, 17308).
+    /// Makes all local commits up through `through` durable via the distributed Peer WAL
+    /// (or cold object storage if no backup peer is attached) before returning.
     ///
     /// Boxed so awaiting durability from `OpenCell::commit_*` keeps `cladefsd::server`'s request
     /// future under the 4 KiB TASK-707 size cap.
@@ -1309,9 +1278,6 @@ struct Slots {
     ack_urgent: bool,
     ack_wait: Option<BoxFuture<'static, ()>>,
     ack_wanted: bool,
-    wal_detach_ready: bool,
-    wal_detach_wait: Option<BoxFuture<'static, ()>>,
-    wal_detach_work: Option<BoxFuture<'static, Result<bool, bucket_cell::Error>>>,
     state_work: Option<BoxFuture<'static, Result<(), bucket_cell::Error>>>,
     checkpoint_work: Option<BoxFuture<'static, ()>>,
     ack_work: Option<BoxFuture<'static, Result<Option<u64>, bucket_cell::Error>>>,
@@ -1337,16 +1303,6 @@ impl Slots {
             && let Poll::Ready(done) = work.poll_unpin(cx)
         {
             return Poll::Ready(Happened::StateWritten(done));
-        }
-        if let Some(work) = self.wal_detach_work.as_mut()
-            && let Poll::Ready(done) = work.poll_unpin(cx)
-        {
-            return Poll::Ready(Happened::WalDetached(done));
-        }
-        if let Some(wait) = self.wal_detach_wait.as_mut()
-            && let Poll::Ready(()) = wait.poll_unpin(cx)
-        {
-            return Poll::Ready(Happened::WalDetachDue);
         }
         if let Poll::Ready(Some(uploaded)) = in_flight.poll_next(cx) {
             return Poll::Ready(Happened::Uploaded(uploaded));
@@ -1426,9 +1382,6 @@ struct UploadLoop {
     /// (`Writer::write_checkpoint`), so multi-second checkpoint uploads never stall
     /// acknowledgements or WAL release (TASK-690).
     slots: Slots,
-    /// Subscribe to host-level `DrainMode::Wal` shutdown transitions so already-closing or
-    /// bucket-stalled uploaders wake immediately when `SIGTERM` begins (board 17273).
-    wal_drain_rx: Option<tokio::sync::watch::Receiver<bool>>,
     /// Persistent open-segment close interval timer: survives upload/ack completions so steady
     /// upload traffic never starves or resets the open-segment close cadence.
     interval_wait: Option<BoxFuture<'static, ()>>,
@@ -1465,7 +1418,6 @@ impl UploadLoop {
             freed: writer.recovered_freed(),
             in_flight: InFlight::new(writer.chain().next_segment()),
             slots: Slots::default(),
-            wal_drain_rx: shared.host.as_ref().map(|h| h.wal_drain_rx()),
             interval_wait: None,
             relocating: None,
             relocate_wanted: false,
@@ -1503,7 +1455,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         (clock, spawn): (Clock, Spawn),
         keys: keys::Host,
     ) -> Arc<Self> {
-        let wal_detach_idle = options.wal_detach_idle;
         Arc::new(Self {
             host,
             cell: std::sync::OnceLock::new(),
@@ -1526,9 +1477,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             held: Mutex::default(),
             relocation: Mutex::default(),
             stop_token: std::sync::OnceLock::new(),
-            volume_head: std::sync::OnceLock::new(),
+            peer_wal_replicator: std::sync::OnceLock::new(),
+            peer_wal_send_lock: tokio::sync::Mutex::new(()),
             wal_active: std::sync::atomic::AtomicBool::new(false),
-            wal_detach_idle: Mutex::new(wal_detach_idle),
         })
     }
 
@@ -1590,48 +1541,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         self.progress().failed.clone()
     }
 
-    /// Whether guest `fsync` commits on this cell wait for durable EBS/PVC local flush
+    /// Whether guest `fsync` commits on this cell wait for the distributed Peer WAL
     /// (`Fsync::Wal`) instead of cold object storage upload.
     pub(crate) fn waits_for_wal(&self) -> bool {
         self.wal_active.load(std::sync::atomic::Ordering::Acquire)
-    }
-
-    /// Whether its host's `DrainMode::Wal` shutdown stops this uploader at once, leaving what it
-    /// hasn't uploaded in its cell directory on the durable volume (board 17273): only a cell
-    /// whose commits wait for that volume ([`Shared::waits_for_wal`]) and are fenced
-    /// ([`Shared::wal_fenced`]), its head's `Record::wal` fencing another host's taking and its
-    /// restart here uploading them. An `Fsync::Ordered` cell's commits nothing fences, nor those
-    /// an `Fsync::Wal` cell committed with its head detached (a version's, a capacity's): it
-    /// uploads them first, as every cell does in a `DrainMode::Bucket` drain, or the drain fails
-    /// (board 17370). Never asked holding its progress, which it locks.
-    pub(crate) fn wal_drains(&self) -> bool {
-        self.waits_for_wal()
-            && self.host.as_ref().is_some_and(|host| host.wal_draining())
-            && self.wal_fenced()
-    }
-
-    /// Whether what its cell committed and didn't upload is fenced: its head names its durable
-    /// volume (`Record::wal`, as last attached, not attaching, detaching or unknown), or there is
-    /// nothing of it ([`Shared::all_uploaded`]). Never asked holding its progress.
-    fn wal_fenced(&self) -> bool {
-        let attached = self.volume_head.get().is_some_and(|head| head.attached_wal().is_some());
-        attached || self.all_uploaded()
-    }
-
-    /// Whether every commit its cell made is in the bucket, as far as it knows: none if its cell
-    /// isn't open, or its last commit can't be read. Never asked holding its progress, which it
-    /// locks.
-    fn all_uploaded(&self) -> bool {
-        self.cell.get().is_some_and(|cell| {
-            let uploaded = self.progress().uploaded_through();
-            cell.last_commit().is_ok_and(|last| last <= uploaded)
-        })
-    }
-
-    /// Durable volume UUIDv7 advertised to bucket `head::take` / `check_takeable_for` when a
-    /// [`crate::wal_volume::WalVolume`] is bound to this cell.
-    fn explicit_wal_id(&self) -> Option<[u8; 16]> {
-        self.options.volume.as_ref().map(|v| v.id())
     }
 
     /// The cell's writer, once one took it.
@@ -1965,7 +1878,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             if failed {
                 return;
             }
-            let wal_drain = self.wal_drains();
             // cladefs: stopping relocates nothing more, which keeps a drain short (doc-27): what a
             // round under way committed, the write-ahead log keeps. Also stop unbounded local
             // framing retries so graceful shutdown cannot stall behind a full disk.
@@ -1973,12 +1885,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 self.abort_round();
                 self.cell().stop_framing_retries();
             }
-            // Cut short (TASK-216) or an `Fsync::Wal` cell's `DrainMode::Wal` shutdown (board
-            // 17273, board 17370): stop immediately without waiting on object storage or
-            // detaching `Record::wal`, leaving un-uploaded commits durable directly in `cell_dir`
-            // on EBS/PVC for the next opening.
-            if stop && (cut || wal_drain) {
-                return self.finish_cut_or_wal_drain(&writer, &mut state, cut, wal_drain).await;
+            // Cut short (TASK-216): stop immediately without waiting on object storage.
+            if stop && cut {
+                return self.fail(&writer, Failure::msg("the uploader stopped, cut short"));
             }
             match self.gather_step(&writer, &mut state, stop).await {
                 GatherStep::Proceed => {}
@@ -1996,7 +1905,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 }
                 GatherStep::Failed(err) => return self.fail(&writer, err),
             }
-            self.schedule_work(&writer, &bucket, &mut state, stop, wal_drain);
+            self.schedule_work(&writer, &bucket, &mut state, stop);
             let happened = self.poll_next_event(&mut state, stop).await;
             if let Err(err) = self.handle_event(&writer, &mut state, happened, stop).await {
                 return self.fail(&writer, err);
@@ -2068,31 +1977,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         state.slots.ack_urgent |= wanted;
         state.close |= state.urgent;
         (progress.stop, progress.cut, progress.failed.is_some())
-    }
-
-    async fn finish_cut_or_wal_drain(
-        &self,
-        writer: &Writer<B>,
-        state: &mut UploadLoop,
-        cut: bool,
-        wal_drain: bool,
-    ) {
-        drop(state.slots.wal_detach_work.take());
-        if wal_drain && !cut && self.cell().flush_pending() {
-            if let Err(err) = self.cell().flush().await {
-                log::warn!(
-                    "cladefs: WAL-drain final local flush for cell {} failed: {err:#}",
-                    writer.cell()
-                );
-                if let Some(host) = &self.host {
-                    host.record_wal_drain_failure(format!(
-                        "final local flush for cell {} failed: {err:#}",
-                        writer.cell()
-                    ));
-                }
-            }
-        }
-        self.fail(writer, Failure::msg("the uploader stopped, cut short"));
     }
 
     async fn gather_step(
@@ -2170,7 +2054,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             && state.slots.checkpoint_work.is_none()
             && state.slots.state_work.is_none()
             && !writer.periodic_state_due()
-            && state.slots.wal_detach_work.is_none()
             && !state.slots.ack_wanted
             && state.relocating.is_none()
         {
@@ -2185,7 +2068,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         bucket: &Arc<B>,
         state: &mut UploadLoop,
         stop: bool,
-        wal_drain: bool,
     ) {
         let ack_due = state.slots.ack_urgent
             || state.urgent
@@ -2210,7 +2092,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             state.slots.state_work =
                 Some(async move { writer.write_periodic_state().await }.boxed());
         }
-        self.schedule_wal_detach(writer, &mut state.slots, stop, wal_drain);
         // cladefs: a relocation and/or inline cleanup round after a checkpoint (or once a take's
         // first state counts with predecessor leftovers), once any earlier round is done and
         // the uploader isn't stopping (doc-27, board 10918, board 18874).
@@ -2254,22 +2135,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             || (!stop && self.cell().local_punch_enabled())
             || ((state.waiting_for_framing || (self.options.upload_closed && !state.more))
                 && state.gather_retry_wait.is_none());
-        // Armed whatever the drain says now: `changed` is ready at once for a drain begun
-        // since it was last seen (as this turn gathered, say), and never again after.
-        let mut wal_drain_wait = state.wal_drain_rx.as_mut().map(|rx| {
-            Box::pin(async move {
-                // Sender lives as long as `local_cell::Host`; closed means host is gone.
-                let _ = rx.changed().await;
-            })
-        });
         let mut wake = std::pin::pin!(self.wake.notified());
         let mut segment_ready = std::pin::pin!(self.segment_ready.notified());
         futures::future::poll_fn(|cx| {
-            if let Some(wait) = wal_drain_wait.as_mut()
-                && let Poll::Ready(()) = wait.as_mut().poll(cx)
-            {
-                return Poll::Ready(Happened::Woken);
-            }
             if let Poll::Ready(event) = state.slots.poll(cx, &mut state.in_flight) {
                 return Poll::Ready(event);
             }
@@ -2396,14 +2264,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                             }
                             Err(err) => Err(err),
                         };
-                        // Advance the `VolumeHeadAttachment` cold watermark so the loop's
-                        // detach slot (or clean close / `SyncCell`) can clear
-                        // `Record::wal = None` once cold uploads catch up.
-                        if acked.is_ok()
-                            && let Some(volume_head) = self.volume_head.get()
-                        {
-                            volume_head.note_cold_acked(self.progress().head_acknowledged);
-                        }
                         state.slots.maybe_checkpoint(
                             self.options.checkpoint_every,
                             4223,
@@ -2442,19 +2302,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             Happened::StateWritten(done) => {
                 state.slots.state_work = None;
                 done.map_err(Failure::from)
-            }
-            Happened::WalDetachDue => {
-                state.slots.wal_detach_wait = None;
-                state.slots.wal_detach_ready = true;
-                Ok(())
-            }
-            Happened::WalDetached(done) => {
-                state.slots.wal_detach_work = None;
-                state.slots.wal_detach_ready = false;
-                match done {
-                    Ok(_) => Ok(()),
-                    Err(err) => Err(writer.stopped().unwrap_or(err).into()),
-                }
             }
             Happened::Relocated(allowance, ended) => {
                 state.relocating = None;
@@ -2512,19 +2359,14 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             true
         };
         // Clean shutdown: all durable local commits are now cold-acknowledged, so
-        // clear `Record::wal = None` via CAS before close returns (boards 16717,
-        // 17308).
-        if let Some(volume_head) = self.volume_head.get() {
+        // clear `Record::wal_peer = None` via CAS and drop the backup peer before close returns.
+        if let Some(replicator) = self.peer_wal_replicator.get() {
             let cold_acked = self.progress().head_acknowledged;
-            let cell = self.cell().clone();
-            match Self::detach_volume(volume_head, writer, cold_acked, cell).await {
-                Ok(_) => {}
-                Err(err) => {
-                    log::warn!(
-                        "cladefs: detaching durable volume marker on close for cell {}: {err}",
-                        writer.cell()
-                    );
-                }
+            if let Err(err) = replicator.detach_and_close(cold_acked).await {
+                log::warn!(
+                    "cladefs: detaching peer WAL on close for cell {}: {err}",
+                    writer.cell()
+                );
             }
         }
         // cladefs: having uploaded nothing, nor run a periodic checkpoint (nor relocated,
@@ -2639,21 +2481,6 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         progress.failed = Some(err.clone());
         drop(progress);
         self.changed.notify(usize::MAX);
-        // An uploader failing in a `DrainMode::Wal` drain, stopping or not (a connection's going
-        // uploads before its cell closes), that leaves commits not uploaded and nothing fencing
-        // them ([`Shared::wal_drains`]: an `Fsync::Ordered` cell's, an unfenced `Fsync::Wal`
-        // cell's) fails the drain, which would otherwise find its uploaders gone and say it is
-        // clean (board 17370).
-        if let Some(host) = &self.host
-            && host.wal_draining()
-            && !self.wal_drains()
-            && !self.all_uploaded()
-        {
-            host.record_wal_drain_failure(format!(
-                "cell {}'s uploader stopped with commits not uploaded: {err}",
-                writer.cell()
-            ));
-        }
     }
 
     /// Opens the cell `recovering` recovered, as the bucket holds its cell (see the module's
@@ -2740,28 +2567,63 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             // legacy-replicated, legacy-Fast-WAL, or wrong-kind cells immediately after the head read,
             // before unwrapping keys or downloading checkpoints/segments from object storage (board
             // 14867).
+            let wal_lost = self.options.force_drop_wal
+                || head::lost_attachment(&**bucket, &found, None).await?;
             head::check_takeable_for(
                 cell,
                 &found,
                 placement,
                 recovering.kind(),
                 false,
-                self.explicit_wal_id(),
-                self.options.force_drop_wal
-                    || head::lost_attachment(&**bucket, &found, self.explicit_wal_id()).await?,
+                None,
+                wal_lost,
             )?;
-            if let Some(required_wal) = self.options.require_wal
-                && found.wal != Some(required_wal)
+            if let Some(required_peer) = &self.options.require_wal_peer
+                && found.wal_peer.as_ref() != Some(required_peer)
             {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
             }
-            // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without a
-            // durable volume so a non-WAL host never fences a live writer or force-drops a marker
-            // before failing (review 899 #5291, #5292).
+            // Refuse WAL-level cells BEFORE key unwrap and BEFORE `head::take` on hosts without
+            // Peer WAL enabled (or on buckets not yet ratcheted to `STORAGE_PEER_WAL`) so a
+            // non-WAL host never fences a live writer before failing.
             let is_wal_cell = self.options.fsync == bucket_cell::layout::Fsync::Wal
                 || found.level == Some(bucket_cell::layout::Fsync::Wal);
-            if is_wal_cell && self.explicit_wal_id().is_none() {
+            if is_wal_cell && self.options.peer_wal.is_none() {
                 return Err(Failure::WalUnavailable);
+            }
+            if is_wal_cell {
+                let storage = bucket.ratchet().storage();
+                if storage < bucket_cell::layout::STORAGE_PEER_WAL {
+                    return Err(Failure::from(bucket_cell::Error::FormatGated {
+                        family: "storage",
+                        needed: bucket_cell::layout::STORAGE_PEER_WAL,
+                        gated: storage,
+                    }));
+                }
+            }
+            // Rule `check_peer_before_take` (`spec_models::peer_wal`): if `<C>head.wal_peer` names
+            // an active backup peer and it has NOT been declared lost / force-dropped, verify that
+            // the backup peer is live with matching `incarnation` BEFORE `head::take` bumps
+            // `<C>head.epoch` so a spurious takeover while `B1` is crashed never fences a live
+            // writer `W`.
+            if let Some(peer) = &found.wal_peer
+                && !wal_lost
+            {
+                let Some(client) = &self.options.peer_wal else {
+                    return Err(Failure::WalUnavailable);
+                };
+                if let Err(err) = crate::peer_wal::preflight_peer(client.as_ref(), cell, peer).await
+                {
+                    log::warn!(
+                        "cladefs: peer WAL preflight for cell {} on {} failed: {err}",
+                        cell,
+                        peer.addr
+                    );
+                    return Err(Failure::from(bucket_cell::Error::WalHeld {
+                        cell,
+                        wal: peer.incarnation,
+                    }));
+                }
             }
             // cladefs: recovered before the taking under its keys, as the taking will hold them,
             // unwrapped once for it (TASK-411.3); a head with none yet, a fork's child's or a new
@@ -2826,7 +2688,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // via `head::take`, review 916 #5357).
         let kept = self
             .options
-            .require_wal
+            .require_wal_peer
             .is_none()
             .then(|| {
                 self.host.as_ref().and_then(|host| {
@@ -2835,8 +2697,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             })
             .flatten()
             .filter(|kept| {
-                self.options.fsync != bucket_cell::layout::Fsync::Wal
-                    || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal)
+                kept.held.head.wal_peer.is_none()
+                    && (self.options.fsync != bucket_cell::layout::Fsync::Wal
+                        || kept.held.head.level == Some(bucket_cell::layout::Fsync::Wal))
             });
         let (held, cell_keys) = match kept {
             Some(Kept { held, .. }) => {
@@ -2887,9 +2750,11 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             kind,
             keys: None,
             for_promotion: false,
-            wal: self.explicit_wal_id(),
+            wal: None,
             force_drop_wal: self.options.force_drop_wal,
-            require_wal: self.options.require_wal,
+            require_wal: None,
+            peer_wal_enabled: self.options.peer_wal.is_some(),
+            require_wal_peer: self.options.require_wal_peer.clone(),
             level: (self.options.fsync == bucket_cell::layout::Fsync::Wal)
                 .then_some(bucket_cell::layout::Fsync::Wal),
             ordered_recovery_epochs: Vec::new(),
@@ -2913,8 +2778,16 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let placement = recovering.token().unwrap_or(self.options.token);
         let storage = bucket.ratchet().storage();
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal;
-        if is_wal && self.explicit_wal_id().is_none() {
+        if is_wal && self.options.peer_wal.is_none() {
             return Err(Failure::WalUnavailable);
+        }
+        if is_wal && storage < bucket_cell::layout::STORAGE_PEER_WAL {
+            return Err(bucket_cell::Error::FormatGated {
+                family: "storage",
+                needed: bucket_cell::layout::STORAGE_PEER_WAL,
+                gated: storage,
+            }
+            .into());
         }
         let level = is_wal.then_some(bucket_cell::layout::Fsync::Wal);
         // cladefs: claimed in its create, its first claim's epoch opened (doc-33: `opened` = 1), so
@@ -2956,7 +2829,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// with the fencing token `placement`, then the cell opened as the writer found it. Returns the
     /// writer.
     async fn opened(
-        &self,
+        self: &Arc<Self>,
         writer: Writer<B>,
         _bucket: &Arc<B>,
         mut recovering: Recovering<D>,
@@ -2972,25 +2845,72 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
         let head_now = writer.head();
         let head_level = head_now.level;
-        let head_wal = writer.wal();
+        let head_wal_peer = writer.wal_peer();
         let is_wal = self.options.fsync == bucket_cell::layout::Fsync::Wal
             || head_level == Some(bucket_cell::layout::Fsync::Wal);
-        if is_wal && self.explicit_wal_id().is_none() {
+        if is_wal && self.options.peer_wal.is_none() {
             return Err(Failure::WalUnavailable);
         }
-        // `replayOnlyIfHeadMatches` (Wal.tla): when an already-`Fsync::Wal` cell opens with
-        // `<C>head.wal == None` (crash before `set_wal` CAS or after foreign `force_drop_wal`),
-        // discard any un-uploaded local segments so un-acked or force-dropped commits can never
-        // resurrect on reopen (preserve local commits when `head_wal` matches or on an in-place
-        // `Ordered -> Wal` upgrade where `prior_level != Some(Fsync::Wal)`).
-        let discard_stale_wal =
-            writer.prior_level() == Some(bucket_cell::layout::Fsync::Wal) && head_wal.is_none();
-        if discard_stale_wal {
-            log::warn!(
-                "cladefs: discarding stale local WAL on reopen for cell {} (prior_level={:?}, head_wal=None)",
-                writer.cell(),
-                writer.prior_level()
-            );
+        let state = writer.state();
+        let cold_acked = state.last_commit.map_or(0, epoch_of);
+
+        // Rule `fence_before_read` (`spec_models::peer_wal`): if `<C>head.wal_peer` names a
+        // predecessor backup peer preserved across `head::take`, fence it at `writer.epoch()`,
+        // authenticate every segment log + own extent under `keys`, and stage them into
+        // `recovering`'s directory so `recovering.open` replays and uploads them to S3 before
+        // clearing `<C>head.wal_peer` (`upload_before_clear`).
+        let mut recovered_peer_commit: u64 = 0;
+        if let Some(peer) = &head_wal_peer {
+            let client = self.options.peer_wal.as_ref().ok_or(Failure::WalUnavailable)?;
+            let records = client
+                .fence_and_read(writer.cell(), writer.epoch(), peer)
+                .await
+                .map_err(|err| {
+                    log::warn!(
+                        "cladefs: peer WAL fence_and_read for cell {} on {} failed: {err}",
+                        writer.cell(),
+                        peer.addr
+                    );
+                    Failure::from(bucket_cell::Error::WalHeld {
+                        cell: writer.cell(),
+                        wal: peer.incarnation,
+                    })
+                })?;
+            let cell_id = writer.cell();
+            let keys_clone = keys.clone();
+            let cold_last = state.last_commit;
+            let (reloaded, max_rec) =
+                host_fs::blocking_async(move || -> Result<_, anyhow::Error> {
+                    let max_peer = records.iter().map(|r| r.commit_seq).max().unwrap_or(0);
+                    let local_last = recovering.last_commit_held().map_or(0, epoch_of);
+                    // If `recovering` already holds a verified handed-over local WAL covering every
+                    // commit replicated on `peer` (e.g. a live-migration target with trailing
+                    // `Ordered` commits after the last `Wal` commit), preserve it while still keeping
+                    // `<C>head.wal_peer` until S3 uploads it (review #1540 #6492). Otherwise drop any
+                    // stale local files and stage from the fenced backup peer.
+                    if recovering.has_wal() && local_last >= max_peer && local_last > cold_acked {
+                        Ok((recovering, max_peer))
+                    } else {
+                        if recovering.has_wal() {
+                            recovering.drop_wal()?;
+                        }
+                        let max_rec = crate::peer_wal::stage_recovered_records(
+                            cell_id,
+                            &records,
+                            recovering.dir(),
+                            &keys_clone,
+                            cold_last,
+                        )?;
+                        recovering.reload_wal()?;
+                        Ok((recovering, max_rec))
+                    }
+                })
+                .await?;
+            recovering = reloaded;
+            recovered_peer_commit = max_rec;
+        } else if self.options.force_drop_wal {
+            // Explicit force-drop: discard any stale local WAL files so force-dropped commits
+            // never resurrect on reopen.
             recovering =
                 host_fs::blocking_async(move || -> Result<Recovering<D>, anyhow::Error> {
                     recovering.drop_wal()?;
@@ -2998,8 +2918,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 })
                 .await?;
         }
-        let state = writer.state();
-        let cold_acked = state.last_commit.map_or(0, epoch_of);
+
         let layer = writer.layer();
         let taken = Some(TakenCell::of(head_now, &state, writer.chain()));
         let opening = Opening { state, layer, taken, cache, keys: keys.clone(), held: parts };
@@ -3009,44 +2928,48 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .last_commit()
             .map_err(|err| Failure::Local(Arc::new(err.context("reading local commit"))))?;
 
-        // Initialize the per-cell `Record::wal` controller from the recovered local cell
-        // directory (boards 16717, 17272, 17308). No separate WAL replay is needed because
-        // `cell_dir` itself sits on the durable volume with 1:1 commit numbering.
-        let recovered_pending = if local_epoch > cold_acked { local_epoch } else { 0 };
-        let volume_head = Arc::new(crate::wal_volume::VolumeHeadAttachment::new(
-            head_wal,
-            cold_acked,
-            recovered_pending,
-        ));
-        // OnceLock: initialized once when the cell opens.
-        let _ = self.volume_head.set(volume_head.clone());
+        if is_wal {
+            open_cell.enable_peer_wal_capture();
+            self.wal_active.store(true, std::sync::atomic::Ordering::Release);
+        }
 
-        if local_epoch > cold_acked {
-            // Kick uploader immediately so durable local commits upload to cold object storage.
-            self.progress().wanted = true;
-            self.wake.notify_one();
-        } else if head_wal.is_some()
-            && !(*self.wal_detach_idle.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
-                == None
-                && self.options.require_wal.is_none()
-                && is_wal)
+        if let Some(client) = self.options.peer_wal.clone()
+            && (is_wal || head_wal_peer.is_some())
         {
-            // Cold object storage already holds every commit from `cell_dir`, and this opening
-            // does not keep `Record::wal` attached across idle periods (e.g. a startup drainer or
-            // explicit `wal_detach_idle`): clear `Record::wal = None` right away.
-            let cell = open_cell.clone();
-            match Self::detach_volume(&volume_head, &writer, cold_acked, cell).await {
-                Ok(_) => {}
-                Err(err) => {
-                    log::warn!(
-                        "cladefs: clearing caught-up volume marker for cell {}: {err}",
-                        writer.cell()
-                    );
+            let weak = Arc::downgrade(self);
+            let urge: crate::peer_wal::UrgeUpload = Arc::new(move |_target| {
+                if let Some(shared) = weak.upgrade() {
+                    shared.progress().wanted = true;
+                    shared.wake.notify_one();
+                }
+            });
+            let replicator = crate::peer_wal::PeerWalReplicator::new(
+                writer.cell(),
+                writer.epoch(),
+                cold_acked,
+                client.clone(),
+                Arc::new(crate::peer_wal::replicator::WriterWalHead(writer.clone())),
+                urge,
+            );
+            // OnceLock: initialized once when the cell opens.
+            let _ = self.peer_wal_replicator.set(replicator.clone());
+            if let Some(peer) = head_wal_peer {
+                let target_recovered = recovered_peer_commit.max(local_epoch);
+                if target_recovered > cold_acked {
+                    // Rule `upload_before_clear`: keep `<C>head.wal_peer = Some(peer)` until S3
+                    // acknowledges all recovered commits, then CAS clear and drop `peer`.
+                    replicator.start_recovery_cleanup(peer, target_recovered);
+                } else {
+                    // Nothing past `cold_acked` on `peer`: clear head and drop immediately.
+                    if writer.swap_wal_peer(Some(&peer), None).await.is_ok() {
+                        // Best-effort drop on old backup peer after `<C>head.wal_peer` cleared.
+                        let _ = client.drop_replica(writer.cell(), &peer).await;
+                    }
                 }
             }
-        }
-        if is_wal {
-            self.wal_active.store(true, std::sync::atomic::Ordering::Release);
+        } else if local_epoch > cold_acked {
+            self.progress().wanted = true;
+            self.wake.notify_one();
         }
 
         assert!(self.cell.set(open_cell).is_ok(), "an uploader opens its cell once");
@@ -3091,44 +3014,24 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     }
 
     /// Writes `writer`'s clean-shutdown checkpoint, unless the uploader is cut short
-    /// ([`Uploader::cut_short`]) or its cell enters `DrainMode::Wal` shutdown first
-    /// ([`Shared::wal_drains`]; `Err(())` then), so a slow checkpoint PUT never stalls a
-    /// foreground VM waiting to reopen the cell or a fast WAL shutdown.
-    /// Returns `Ok(true)` if the checkpoint completed and counted cleanly (safe for
-    /// same-epoch taking handoff), `Ok(false)` if skipped or failed (do not hand off),
-    /// or `Err(())` if cut short or WAL-draining.
+    /// ([`Uploader::cut_short`]), so a slow checkpoint PUT never stalls a foreground VM waiting to
+    /// reopen the cell.
     async fn checkpoint_unless_cut(&self, writer: &Writer<B>) -> Result<bool, ()> {
         let mut checkpointing = std::pin::pin!(writer.checkpoint());
-        let mut wal_drain_rx = self.host.as_ref().map(|h| h.wal_drain_rx());
         loop {
             let mut woken = std::pin::pin!(self.wake.notified());
             woken.as_mut().enable();
-            // Its progress let go before `wal_drains`, which locks it.
             let (cut, skip) = {
                 let progress = self.progress();
                 (progress.cut, progress.skip_close_checkpoint)
             };
-            if cut || self.wal_drains() {
+            if cut {
                 return Err(());
             }
             if skip {
-                // Continue clean shutdown, including detaching the durable volume.
                 return Ok(false);
             }
-            let drain_changed = async {
-                match wal_drain_rx.as_mut() {
-                    Some(rx) => {
-                        if rx.changed().await.is_err() {
-                            // Host watch sender gone; stop waking on this branch rather than spinning.
-                            std::future::pending::<()>().await;
-                        }
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            };
-            let mut drain_changed = std::pin::pin!(drain_changed);
-            let cancel = futures::future::select(woken, drain_changed.as_mut());
-            match futures::future::select(checkpointing.as_mut(), cancel).await {
+            match futures::future::select(checkpointing.as_mut(), woken).await {
                 futures::future::Either::Left((done, _)) => match done {
                     Ok(_) => return Ok(true),
                     Err(err) => {
@@ -3306,7 +3209,21 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         // (board 15110). The commits' upload waiters are told now too, not after the record on the
         // cell's disk below, which a loaded host's disk held for seconds (board 16616).
         if let Some(last_epoch) = acked.last().map(|segment| segment.epoch()) {
+            let max_local_seg = acked
+                .iter()
+                .filter_map(|u| match &u.spec {
+                    crate::cell::AckSpec::Single { number, .. } => Some(*number),
+                    crate::cell::AckSpec::Coalesced { numbers, .. } => {
+                        numbers.iter().copied().max()
+                    }
+                    crate::cell::AckSpec::Continued => None,
+                })
+                .max();
             self.progress().head_acknowledged_through(last_epoch);
+            self.cell().trim_peer_wal_outbox(last_epoch);
+            if let Some(replicator) = self.peer_wal_replicator.get() {
+                replicator.note_cold_ack(last_epoch, max_local_seg);
+            }
             self.changed.notify(usize::MAX);
         }
         in_flight.acknowledging.extend(acked);
@@ -3464,10 +3381,6 @@ enum Happened {
     Checkpointed,
     /// A background periodic layout-39 state write finished (board 16672).
     StateWritten(Result<(), bucket_cell::Error>),
-    /// A background volume `Record::wal = None` head-detach CAS finished (boards 16717, 17308).
-    WalDetached(Result<bool, bucket_cell::Error>),
-    /// The idle grace window before background POSIX WAL head detachment elapsed.
-    WalDetachDue,
     /// The head-swap coalescing window elapsed (hotbed question 535).
     AckDue,
     /// Backoff after a transient local error recording acknowledgements elapsed (board 15015,

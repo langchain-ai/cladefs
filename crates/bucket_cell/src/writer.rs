@@ -332,6 +332,8 @@ struct Inner {
     in_flight_state: bool,
     /// Mirror of `held.head.wal` for lock-free/sync reads (`Writer::wal`).
     wal: Option<[u8; 16]>,
+    /// Mirror of `held.head.wal_peer` for lock-free/sync reads (`Writer::wal_peer`).
+    wal_peer: Option<layout::WalPeer>,
     /// True after a `Writer::set_wal` future was dropped while its `head::swap` was in flight
     /// (review 899 #5288): the next `set_wal` must reconcile against `head::read` before
     /// short-circuiting or swapping, and `held_for_handoff` returns `None`.
@@ -506,6 +508,7 @@ impl<B: Bucket> Writer<B> {
         let inherited_dropped: BTreeSet<u64> = held.head.dropped.iter().copied().collect();
         let dropped = inherited_dropped.clone();
         let initial_wal = held.head.wal;
+        let initial_wal_peer = held.head.wal_peer.clone();
         let prior_level = held.prior_level;
         let mut known_data = BTreeSet::new();
         let mut take_leftovers_pending = false;
@@ -583,6 +586,7 @@ impl<B: Bucket> Writer<B> {
                 uncounted_pub: None,
                 in_flight_state: false,
                 wal: initial_wal,
+                wal_peer: initial_wal_peer,
                 wal_uncertain: false,
                 prior_level,
                 track_cleanup,
@@ -737,12 +741,110 @@ impl<B: Bucket> Writer<B> {
         };
         let opens_later = held.opens_later;
         let remote_wal = refreshed.head.wal;
+        let remote_wal_peer = refreshed.head.wal_peer.clone();
         *held = refreshed;
         held.opens_later = opens_later;
         let mut inner = self.inner();
         inner.wal = remote_wal;
+        inner.wal_peer = remote_wal_peer;
         inner.wal_uncertain = false;
         Ok(())
+    }
+
+    /// The `Record::wal_peer` currently recorded on `<C>head` for this writer's taking.
+    pub fn wal_peer(&self) -> Option<layout::WalPeer> {
+        self.inner().wal_peer.clone()
+    }
+
+    /// Conditionally updates `Record::wal_peer` on `<C>head` to `wal_peer` (`storage` v12 /
+    /// `bucket layout` v44, `docs/design/peer-wal.md`), respecting `STORAGE_PEER_WAL`.
+    pub async fn set_wal_peer(&self, wal_peer: Option<layout::WalPeer>) -> Result<bool, Error> {
+        self.swap_wal_peer_inner(None, wal_peer).await
+    }
+
+    /// Conditionally swaps `Record::wal_peer` from `expected` to `wal_peer` (used for zero-pause
+    /// controlled backup handoff `B1 -> B2`). Returns `Ok(false)` if the current head's `wal_peer`
+    /// does not match `expected`.
+    pub async fn swap_wal_peer(
+        &self,
+        expected: Option<&layout::WalPeer>,
+        wal_peer: Option<layout::WalPeer>,
+    ) -> Result<bool, Error> {
+        self.swap_wal_peer_inner(Some(expected.cloned()), wal_peer).await
+    }
+
+    async fn swap_wal_peer_inner(
+        &self,
+        expected: Option<Option<layout::WalPeer>>,
+        wal_peer: Option<layout::WalPeer>,
+    ) -> Result<bool, Error> {
+        if let Some(error) = &self.inner().stopped {
+            return Err(error.clone());
+        }
+        if let Some(peer) = &wal_peer {
+            peer.check(self.epoch).map_err(Error::Corrupt)?;
+            let mut storage = self.storage();
+            if storage < layout::STORAGE_PEER_WAL {
+                storage = self.bucket.ratchet().storage();
+                self.storage.store(storage, std::sync::atomic::Ordering::Release);
+            }
+            if storage < layout::STORAGE_PEER_WAL {
+                return Err(Error::FormatGated {
+                    family: "storage",
+                    needed: layout::STORAGE_PEER_WAL,
+                    gated: storage,
+                });
+            }
+        }
+        if expected.is_none() {
+            let inner = self.inner();
+            if !inner.wal_uncertain && inner.wal_peer == wal_peer {
+                return Ok(false);
+            }
+        }
+        failpoint!("writer::set_wal_peer");
+        let mut held = self.held.lock().await;
+        if let Some(error) = &self.inner().stopped {
+            return Err(error.clone());
+        }
+        let was_uncertain = self.inner().wal_uncertain;
+        self.reconcile_wal_if_uncertain(&mut held).await?;
+        if let Some(ref exp) = expected
+            && held.head.wal_peer != *exp
+        {
+            return Ok(false);
+        }
+        if !was_uncertain && held.head.wal_peer == wal_peer {
+            self.inner().wal_peer = wal_peer;
+            return Ok(false);
+        }
+        let mut next = held.head.clone();
+        next.wal_peer = wal_peer.clone();
+        struct UncertainGuard<'a, B: Bucket> {
+            writer: &'a Writer<B>,
+            armed: bool,
+        }
+        impl<B: Bucket> Drop for UncertainGuard<'_, B> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.writer.inner().wal_uncertain = true;
+                }
+            }
+        }
+        let mut guard = UncertainGuard { writer: self, armed: true };
+        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
+        guard.armed = false;
+        match swapped {
+            Ok(swapped) => {
+                *held = swapped;
+                let mut inner = self.inner();
+                inner.wal_peer = wal_peer;
+                inner.wal_uncertain = false;
+                Ok(true)
+            }
+            Err(err @ Error::FormatGated { .. }) => Err(err),
+            Err(error) => Err(self.stop(error)),
+        }
     }
 
     /// Conditionally updates `Record::wal` on `<C>head` to `wal` (board 16717).
@@ -1466,6 +1568,7 @@ impl<B: Bucket> Writer<B> {
             // always carry `held.head.wal` so a concurrent `set_wal` is never reverted by an
             // uncounted state publication retry.
             next.wal = held.head.wal;
+            next.wal_peer = held.head.wal_peer.clone();
             let prev_named: BTreeSet<u64> = base_head.versions.iter().map(|v| v.id).collect();
             let prior_named: BTreeSet<u64> =
                 inner.uncounted_pub.as_ref().map(|p| p.named.clone()).unwrap_or_default();

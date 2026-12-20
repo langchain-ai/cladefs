@@ -330,12 +330,7 @@ pub(crate) async fn fork_version_with_fsync(
             .await??;
         }
         let opened = attached_detailed(daemon, &path, async |keeping| {
-            let keeping = local_cell::upload::Options {
-                fsync,
-                wal_detach_idle: (fsync == bucket_cell::layout::Fsync::Wal)
-                    .then_some(local_cell::upload::WAL_DETACH_IDLE),
-                ..keeping
-            };
+            let keeping = local_cell::upload::Options { fsync, ..keeping };
             let opening = Opening::keeping_on(
                 daemon.host.clone(),
                 keeping,

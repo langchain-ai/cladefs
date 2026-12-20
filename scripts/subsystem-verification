@@ -45,6 +45,7 @@ e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/head/handover.rs one_d
 e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs every_frozen_version_is_read
   layout/v41.rs
   layout/v42.rs
+  layout/v43.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/golden.rs transfer_reserves_room_for_either_decision_with_unknown_fields
   layout/transfer.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_means_nothing_is_refused
@@ -87,7 +88,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   open_cell/opening.rs open_cell/tests.rs pages.rs protocol.rs read_only.rs request.rs
   shuttle_testing.rs signals.rs slabs.rs slabs/arena.rs slabs/object.rs slabs/quarantine.rs
   slabs/relief.rs slabs/shuttle_tests.rs slabs/sync.rs stacks.rs stats.rs sync.rs
-  test_checkpoints.rs test_data.rs testing.rs thread.rs wal_drainer.rs window_slot.rs
+  test_checkpoints.rs test_data.rs testing.rs thread.rs window_slot.rs
 shuttle //crates/cladefs_core:cladefs_core_shuttle_test cladefs_core/src/dax/shuttle_tests.rs faults_wait_for_the_pager_randomly
   dax.rs dax/failures.rs dax/hvf.rs dax/hvf/ram.rs dax/shuttle_tests.rs
   dax/uffd/ioctl.rs dax/uffd/mod.rs dax/uffd/pages.rs dax/uffd/rules.rs dax/uffd/shuttle_tests.rs
@@ -170,6 +171,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs untouched_
   post_copy.rs
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim/post_copy.rs retire_only_after_every_peer_has_ram_and_installed_cells
   migration/handover.rs migration/handover/pre_copy.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_steady_state_commits_without_bucket_writes
+  peer_wal.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/post_copy.rs peer_reads_stay_within_one_ram_region
   memory_backend/handler/post_copy.rs
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/memory_backend/handler_tests.rs vq_commit_decoders_reject_hostile_chains_and_overflows
@@ -297,8 +300,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
   uploads.rs wal.rs wal_volume.rs written.rs
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs wal_upgrade_checks_retained_commits_against_the_bucket
-  wal_volume/legacy.rs
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim/wal.rs peer_wal_writer_crash_recovers_acked_tail_from_backup_peer
+  peer_wal/mod.rs peer_wal/recovery.rs peer_wal/replicator.rs
 hostile //crates/local_cell:local_cell_test local_cell/src/making_record.rs what_no_making_planned_is_refused
   making_record.rs
 
@@ -327,8 +330,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 crate spec_models harness
 e2e //crates/spec_models:spec_models_test spec_models/src/lib.rs placed_parts_model_and_mutations_hold
   bucket.rs check.rs dax_revocation.rs ephemeral.rs fdisk_reclaim.rs host_migration.rs
-  lib.rs liveness.rs part_slabs.rs placed_parts.rs promote.rs reader_pins.rs
-  wal.rs
+  lib.rs liveness.rs part_slabs.rs peer_wal.rs placed_parts.rs promote.rs reader_pins.rs
 e2e //crates/spec_models:spec_models_runner_test spec_models/src/bin/spec_models.rs cli_dispatches_placed_parts_spec
   bin/spec_models.rs
 

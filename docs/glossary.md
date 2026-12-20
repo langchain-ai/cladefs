@@ -256,10 +256,10 @@ _Avoid_: local bucket, own bucket for the root bucket
 Making a bucket never formatted the root bucket, number 1 (`cladefsctl format-bucket`, or its first allocator), writing its identity, registry, and initial format gates.
 
 **Format gate** / **Ratchet**:
-The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Every build reads `OLDEST_STORAGE..=CURRENT_STORAGE` and writes only `CURRENT_STORAGE - 1` (`OLDEST_WRITABLE_STORAGE`) and `CURRENT_STORAGE`, refusing hard to write to any bucket ratcheted lower (board 18791). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead (ratcheting before checking the write floor). The retired `fxfs` field stays at 66 for compatibility.
+The monotonic `storage` number in a bucket's `metadata.json` (`formats::Gates`, `formats::Ratchet`, doc-28; its `formats` object before board 17383). Operators advance it with `cladefsctl ratchet` once the fleet supports the new writes. A host configured with `[bucket] ratchet = "latest"` advances it to its build's latest at every boot instead. The retired `fxfs` field stays at 66 for compatibility.
 
 **Bucket metadata** (`metadata.json`):
-A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Every build checks `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` when opening a bucket for cells (readers and writers alike) and refuses hard if any version is unreadable; `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working. Readers keep fields they don't know, so a field is added with no version bump.
+A bucket's JSON root object (`bucket_cell::metadata`, board 17383): its format gates and `storage_versions`, every storage version it may hold objects of. Readers keep fields they don't know, so a field is added with no version bump.
 
 **Bucket's clock**:
 The time by the bucket's backend, which dates its objects, as a host reads it: from the dates of the backend's responses, never the host's own clock (a bucket of files or memory dates by the host's, its own). Never ahead of the backend's, so that a window measured from an object's date closes late, never early; every collector lease and grace period is by it.
@@ -270,7 +270,7 @@ A tenant's unit of placement, fencing, encryption and collection, with one write
 _Avoid_: volume, disk, store
 
 **Cell directory**:
-The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID. On a **WAL volume**, the cell directory itself holds un-uploaded `Fsync::Wal` commits (there is no separate POSIX WAL ring).
+The directory holding a cell's description, checkpoint, segments and logs on a managed disk (`<disk>/cells/<TENANT>/<CELL>`). Control RPCs identify it by tenant and cell ID.
 _Avoid_: store, store directory
 
 **Open cell**:
@@ -282,19 +282,19 @@ A cell's contents as an array of logical blocks backed by extents (`block_device
 _Avoid_: file set (retired 2026-11-21, board 5790), volume
 
 **Version**:
-An immutable read-only cut of a bucket-backed cell, made by its writer. Control-API `MakeVersion` waits until the cut is uploaded and epoch-fenced in the bucket (`states::count`), so any returned version is immediately immutable, readable, and forkable on any host; VM-socket `CellClient::make_version` returns once durable locally so VM pause snapshots incur no bucket round-trip. Every fork (`ForkCell`) and placement-free read-only open operates on a version. Only the writer can make or drop versions.
+A read-only state of a bucket-backed cell, made by its writer with a local commit. Other hosts can fork it once it has been uploaded. Only the writer can make or drop versions.
 _Avoid_: checkpoint (recovery's)
 
-**Version reader** ([board 17046](design/version-readers.md)):
-An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring storage-v8 **reader pin** (`ReaderPin` + `PinKeeper`, `ENOTSUP` below storage v8) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a fork's own reference, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
+**Version reader** ([board 17046](docs/design/version-readers.md)):
+An authorized handle to one named version (`VersionReader`, `cladefsd::versions`). Readers on a host share immutable state by bucket, cell, version ID and exact origin. Each open holds an expiring storage-v8 **reader pin** (`ReaderPin` + `PinKeeper`, `ENOTSUP` below storage v8) and rechecks the trusted name and permission, even on a cache hit. Dropping the name or withdrawing a share stops new grants. The pin refreshes in the background within its local monotonic lease (`PIN_LIVE`), lasts through outstanding reads, mapping teardown and handoff to a provisional local fork's hold, deletes on last drop, and is reaped automatically by `cladefs-gc` after `PIN_STALE` (10 min) on crash or outage. Cached metadata alone grants no access and keeps no objects alive.
 _Avoid_: reader incarnation (retired: version readers now use expiring reader pins)
 
 **SQLite extension**:
-`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` with `TENANT/CELL@VERSION` for a placement-free read-only open of an immutable version via the daemon's shared `VersionReader`) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
+`libsqlite_cladefs_ext.so` (`crates/sqlite_cladefs_ext`, board 16879): a SQLite loadable extension any program's SQLite loads, registering the VFS `cladefs`, whose databases are `Kind::Sqlite` cells of the host's running daemon, opened as a VM process opens a cell, their pages the daemon's cache's mapped into its memory. The program grants each cell through a C function (`sqlite_cladefs_grant` for the cell's writer; `sqlite_cladefs_grant_readonly` for a placement-free read-only snapshot of its latest uploaded bucket state without a fencing token or head write, board 16957) and opens it by the name the grant gives (`file:NAME?vfs=cladefs` or `file:NAME?vfs=cladefs&mode=ro`), a capability no SQL can make up (board 16904).
 _Avoid_: plugin, driver (the program's SQLite binding's), embedded (the daemon in the caller's process, `create_embedded`)
 
 **Reader pin**:
-A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written internally by a **version reader** (`VersionReader`) or standalone at-version open (`OpenCell::create_at_version`). Refreshed periodically (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the version's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
+A disjoint, expiring per-reader GC pin (`<C>refs/<at>/reader-pins/<run>`, `Kind::ReaderPin`, storage ratchet v8 / bucket layout v41, board 16957) written by a read-only open of a cell's uploaded bucket state (`ReadOnlyCell`) or a **version reader** (`VersionReader`). Refreshed periodically by the reader daemon (~every 3m20s against a 10-minute bucket-clock TTL, `reader_pin::PIN_STALE`) and deleted on close; keeps the snapshot's state at `at` (and a deleted cell's head) alive across `cladefs-gc` sweeps without modifying the cell's head, and is reaped automatically by `cladefs-gc` after 10 minutes if a reader host crashes.
 _Avoid_: lease (a collector lease), mirror pin (a cross-bucket mirror's pin under `refs/<at>/pins/`)
 
 **FUSE disk file**:
@@ -364,19 +364,19 @@ _Avoid_: working set, boot profile (TASK-38's per-host file, which it replaces)
 What a version's next fork will read, as its tenant's newest recordings say: every unit any of them read, the earliest read first. A host fetches it into its part cache as the fork opens, behind the guest's reads, then reads it from there into the extent cache, as the guest's page-ins would (board 6225); but for a host-mounted image (an embedded cell, a FUSE disk file's), whose device reads around the extent cache, its opening says so, and the host fetches it into the part cache alone (board 16958). The host counts how well each boot was predicted as it goes, every second (TASK-702.3, board 16958). One read of no recordings is not kept: the next fork reads it again (board 5337).
 
 **Head**:
-A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions (doc-33). Taking the record is taking the cell. From bucket layout 40 (storage 7, board 16717) the record also carries `wal` (`Option<[u8; 16]>`), the RFC 9562 UUIDv7 of the **WAL volume** holding un-uploaded `Fsync::Wal` commits.
+A reader's view of a cell (`layout::Head`): its **taking record** joined with its newest **state** — what made the cell, its keys, who writes it, the commit it ends at, its checkpoint, and its versions (doc-33). Taking the record is taking the cell. From bucket layout 44 (storage 12, `docs/design/peer-wal.md`) the record carries `wal_peer` (`Option<WalPeer>`), naming the backup peer `(epoch, incarnation, addr)` holding un-uploaded `Fsync::Wal` commits; legacy layout 40–43 records may still carry `wal` (`Option<[u8; 16]>`).
 
 **WAL loss declaration**:
 An immutable root bucket object at `lost-wal-volumes/<uuid>` authorizing
-all cells attached to that WAL volume to recover from their uploaded state. The operator
-must fence the old writer and volume first.
+all cells attached to that backup peer incarnation (or legacy WAL volume) to recover from their
+uploaded state after double-node loss. The operator must confirm the peer is permanently lost first.
 
-**WAL volume**:
-A managed disk explicitly configured as durable (`local_cell::wal_volume::WalVolume`) carrying an exclusive `volume.lock` and persistent RFC 9562 UUIDv7 in `volume.sb` (auto-upgraded on startup from a legacy `<disk>/wal/wal.sb` superblock) whose **cell directories** hold un-uploaded `Fsync::Wal` commits until acknowledged in the bucket (boards 17271, 17308). Setting `[disk].shared_volume_dir` shares one WAL volume identity across disks. Legacy frozen `local wal` v1 (`local_cell::posix_wal`) is read-only for backward compatibility. See [WAL volumes](operating.md#posix-wal).
-_Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), durable volume, local log (a cell directory's per-cell commit log)
+**Peer WAL**:
+Process-scoped `f = 1` primary-backup WAL replication (`local_cell::peer_wal`, `docs/design/peer-wal.md`, storage 12 / bucket layout 44). A writer replicates each `Fsync::Wal` commit over mTLS peer gRPC (`PeerWalStream`) to one backup peer's process-scoped `O_DIRECT` local NVMe scratch (`<disk>/peer-wal/`, wiped on startup with a fresh RFC 9562 UUIDv7 **peer WAL incarnation**), recording `(epoch, incarnation, addr)` in `<C>head.wal_peer`. Controlled backup `SIGTERM` drain uses make-before-break `B1 -> B2` handoff with zero `fsync` pause. Retired **WAL volume** (`local_cell::wal_volume`, `storage` 7–11 EBS/PVC) retains only its read-only frozen decoder for `formats/wal-volume/1/`.
+_Avoid_: Fast WAL (removed object-storage WAL, board 16674), POSIX WAL (retired live ring buffer), WAL volume (retired EBS/PVC WAL), durable volume, local log (a cell directory's per-cell commit log)
 
 **Taking record**:
-A cell's one mutable head object (`<C>head`, `layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen only on a take (the claim), deletion, or attaching/detaching a WAL volume.
+A cell's one mutable head object (`<C>head`, `layout::Record`, doc-33): what made it, its keys, its epoch, holder and token, and the epoch its first claim opened; updated conditionally on the version last seen only on a take (the claim), deletion, or attaching/swapping/detaching `wal_peer`.
 _Avoid_: head (for the object alone), lease
 
 **State** (of an epoch):
@@ -427,7 +427,7 @@ Sealed extents packed in commit order, with a footer saying what each commit did
 The segment an open cell is writing, raw, with its log of commits.
 
 **Write-ahead log**:
-In the cell directory, the closed segments awaiting bucket acknowledgement (which on a **WAL volume** directly back `Fsync::Wal`, with pre-upload coalescing and `storage >= 9` local hole-punching).
+In the cell directory, the closed segments awaiting bucket acknowledgement (with pre-upload coalescing and `storage >= 9` local hole-punching).
 _Avoid_: log (the log is an open segment's)
 
 **Own extent**:
@@ -486,8 +486,8 @@ _Avoid_: lease alone (cells' writers have no lease), gc lease
 The daemon has captured the changes in order. The default guest flush policy (`FSYNC_LEVEL_ORDERED`) allows a reply before local sync or upload.
 
 **Wal**:
-The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for synced cell-directory segments on the **WAL volume** and bucket-recorded ownership (`Record::wal`) while the volume holds un-uploaded commits. Recovery requires the owning WAL volume until the bucket catches up.
-_Avoid_: replicated (the WAL volume determines what failures it survives)
+The guest flush policy (`FSYNC_LEVEL_WAL`) that waits for Peer WAL replication (`Record::wal_peer`) to one backup peer's process-scoped local NVMe (or falls back to object storage if no backup peer is reachable) without blocking on object-storage writes in the steady state. Survives any single-node loss; controlled backup shutdown performs zero-pause `B1 -> B2` handoff.
+_Avoid_: WAL volume (retired)
 
 **Local**:
 A commit synced to host storage. The default FUSE disk file fsync setting. The deprecated guest RPC value `FSYNC_LEVEL_LOCAL` maps to Ordered.
@@ -600,11 +600,11 @@ lets them answer, and checks that every path works again with no restart (`fault
 _Avoid_: window alone, which is a **DAX window**
 
 **Nightly**:
-In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](../guest/tests/test_cases/src/lib.rs).
+In historical measurements, the test host's A/B of main against the night before. The current **nightly suite** selects guest cases tagged `nightly` in [the registry](guest/tests/test_cases/src/lib.rs).
 
 **Perf nightly**:
 The bench host's measurement of main's DAX paths each night, on CI's nightly build, compared with
-the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](../profiles/NIGHTLY.md),
+the night before's, a metric worse past its **gate** filed as a task ([profiles/NIGHTLY.md](profiles/NIGHTLY.md),
 `scripts/perf_nightly.py`, hotbed schedule `perf-nightly`). Its records are **nights** in R2, not
 the repository.
 _Avoid_: nightly alone
@@ -618,7 +618,7 @@ One of several records of one build measured back to back, from whose spread **g
 _Avoid_: round, which is an A/B's
 
 **Cells per host** (a cell a host holds):
-The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](testing.md#measurements).
+The number of concurrent VMs on forks of a base that a single host can sustain within its resource and latency budgets. For current density cases, see [measurements](docs/testing.md#measurements).
 
 **Hunt**:
 The nightly CI workflow hunting bugs with seeds and faults the push CI doesn't reach.

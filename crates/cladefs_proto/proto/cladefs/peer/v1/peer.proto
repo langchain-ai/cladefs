@@ -92,6 +92,20 @@ service Peer {
   rpc PreCopyEphemeralHandover(PreCopyEphemeralHandoverRequest) returns (PreCopyEphemeralHandoverResponse);
   rpc CancelEphemeralPreCopy(CancelEphemeralPreCopyRequest) returns (CancelEphemeralPreCopyResponse);
   rpc ReceiveEphemeralHandover(ReceiveEphemeralHandoverRequest) returns (ReceiveEphemeralHandoverResponse);
+
+  // Storage v12 process-scoped NVMe Peer WAL RPCs (`f = 1`, `docs/design/peer-wal.md`).
+  // Bidirectional replication stream for one `(cell, writer_epoch)` session: Open -> Opened,
+  // Append -> Ack, Trim, Drop, and server-pushed DrainRequested for zero-pause controlled
+  // shutdown handoff (`B1 -> B2`).
+  rpc PeerWalStream(stream PeerWalClientMsg) returns (stream PeerWalServerMsg);
+  // Preflight check before `Take` (`check_peer_before_take`): verifies this backup is live with
+  // the incarnation named by `<C>head.wal_peer`.
+  rpc PeerWalCheck(PeerWalCheckRequest) returns (PeerWalCheckResponse);
+  // Atomically fences `cell` at `new_epoch` (`fence_before_read`) and streams back every stored
+  // `ReplicaRecord` in segment/append order.
+  rpc PeerWalFenceAndRead(PeerWalFenceAndReadRequest) returns (stream PeerWalRecordChunk);
+  // Explicitly drops a replica after clearing or replacing `<C>head.wal_peer`.
+  rpc PeerWalDrop(PeerWalDropRequest) returns (PeerWalDropResponse);
 }
 
 // The versions of the format families a peer's calls carry (doc-28, board 10054): each family
@@ -380,3 +394,113 @@ message ReceiveEphemeralHandoverResponse {
   uint64 transferred_bytes = 2;
   uint64 reused_bytes = 3;
 }
+
+// One own-extent `(sequence, framed_bytes)` carried alongside a Peer WAL commit record.
+message PeerWalOwnExtent {
+  uint64 sequence = 1;
+  bytes framed_bytes = 2;
+}
+
+// Client-to-server message on a bidirectional `PeerWalStream`.
+message PeerWalClientMsg {
+  oneof body {
+    PeerWalOpen open = 1;
+    PeerWalAppend append = 2;
+    PeerWalTrim trim = 3;
+    PeerWalStreamDrop drop = 4;
+  }
+}
+
+message PeerWalOpen {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  uint64 writer_epoch = 7;
+  uint64 base_commit = 8;
+}
+
+message PeerWalAppend {
+  uint64 commit_seq = 1;
+  uint64 segment = 2;
+  bytes log_header = 3;
+  bytes framed_record = 4;
+  repeated PeerWalOwnExtent own_extents = 5;
+}
+
+message PeerWalTrim {
+  uint64 through_segment = 1;
+}
+
+message PeerWalStreamDrop {}
+
+// Server-to-client message on a bidirectional `PeerWalStream`.
+message PeerWalServerMsg {
+  oneof body {
+    PeerWalOpened opened = 1;
+    PeerWalAck ack = 2;
+    PeerWalDrainRequested drain_requested = 3;
+  }
+}
+
+message PeerWalOpened {
+  // Backup daemon's 16-byte RFC 9562 UUIDv7 process incarnation.
+  bytes incarnation = 1;
+  string site = 2;
+}
+
+message PeerWalAck {
+  uint64 commit_seq = 1;
+}
+
+// Pushed by the backup peer when it enters controlled shutdown (`SIGTERM`) so active writers
+// perform a zero-pause make-before-break handoff (`B1 -> B2`).
+message PeerWalDrainRequested {}
+
+message PeerWalCheckRequest {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  bytes expected_incarnation = 7;
+}
+
+message PeerWalCheckResponse {
+  bool matches = 1;
+}
+
+message PeerWalFenceAndReadRequest {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  uint64 new_epoch = 7;
+  bytes expected_incarnation = 8;
+}
+
+message PeerWalRecordChunk {
+  uint64 commit_seq = 1;
+  uint64 segment = 2;
+  bytes log_header = 3;
+  bytes framed_record = 4;
+  repeated PeerWalOwnExtent own_extents = 5;
+}
+
+message PeerWalDropRequest {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  uint64 writer_epoch = 7;
+  bytes expected_incarnation = 8;
+}
+
+message PeerWalDropResponse {}

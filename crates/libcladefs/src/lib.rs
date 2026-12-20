@@ -136,7 +136,6 @@ impl Config {
             cache_cap: None,
             dirty_budget: None,
             placement: Default::default(),
-            durable: false,
         });
         Self::from_config(config)
     }

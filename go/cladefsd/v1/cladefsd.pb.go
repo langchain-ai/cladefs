@@ -6532,7 +6532,10 @@ type PeerEndpoint struct {
 	Address string `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
 	// Locality / datacenter / private-network site identifier matching `[peers].site` (e.g.
 	// `"home-lan"`, `"vultr-cdg"`). Empty for the default unscoped site.
-	Site          string `protobuf:"bytes,2,opt,name=site,proto3" json:"site,omitempty"`
+	Site string `protobuf:"bytes,2,opt,name=site,proto3" json:"site,omitempty"`
+	// Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`) matching
+	// `[peers].zone`. Peer WAL prefers a backup peer in a distinct zone when available.
+	Zone          string `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -6577,6 +6580,13 @@ func (x *PeerEndpoint) GetAddress() string {
 func (x *PeerEndpoint) GetSite() string {
 	if x != nil {
 		return x.Site
+	}
+	return ""
+}
+
+func (x *PeerEndpoint) GetZone() string {
+	if x != nil {
+		return x.Zone
 	}
 	return ""
 }
@@ -10225,10 +10235,11 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x14SetDiskWeightRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x16\n" +
 	"\x06weight\x18\x02 \x01(\x04R\x06weight\"\x17\n" +
-	"\x15SetDiskWeightResponse\"<\n" +
+	"\x15SetDiskWeightResponse\"P\n" +
 	"\fPeerEndpoint\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
-	"\x04site\x18\x02 \x01(\tR\x04site\"\x88\x01\n" +
+	"\x04site\x18\x02 \x01(\tR\x04site\x12\x12\n" +
+	"\x04zone\x18\x03 \x01(\tR\x04zone\"\x88\x01\n" +
 	"\x0fSetPeersRequest\x12\x1c\n" +
 	"\taddresses\x18\x01 \x03(\tR\taddresses\x12;\n" +
 	"\x05peers\x18\x02 \x03(\v2!.cladefs.cladefsd.v1.PeerEndpointB\x02\x18\x01R\x05peers\x12\x1a\n" +
