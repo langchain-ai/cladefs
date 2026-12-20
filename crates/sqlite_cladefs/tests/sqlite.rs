@@ -596,3 +596,121 @@ fn forks_see_commits_under_exclusive_locking_and_synchronous_off() {
         }
     });
 }
+
+/// End-to-end daemon regression test (board 19195): reopen a populated daemon-backed SQLite
+/// database so its initial pages are demand-faulted as `MAP_PRIVATE` arena mappings
+/// (`SqliteStage::inner.backed`), then drive >64 distinct flushes overwriting those pages so
+/// `cladefsd`'s `reclaim_dying_safely` sends real `STAGE_REMAP(Private::Keep, [Anew::Map])`
+/// notifications while back-to-back async `Ordered` commits proceed. Verifies zero silent
+/// corruption both live through `PRAGMA mmap_size` and after reopening.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[test]
+fn daemon_reclaim_remap_preserves_live_sqlite_writes() {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let sock_dir = tempfile::tempdir().unwrap();
+    let cell_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cell_dir = cell_root.path().join("sqlite-reclaim");
+
+    let host = cladefs::Host::new();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.bucket.url = Some("memory:///sqlite-daemon-reclaim-remap".to_owned());
+    cfg.daemon.token = Some(1);
+    host.configure(&cfg).unwrap();
+    let daemon = cladefs::cladefsd::Daemon::with_host(host);
+    let socket = sock_dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = Arc::clone(&daemon);
+    std::thread::spawn(move || serving.serve(listener));
+
+    let open_db = |vfs_name: &str| {
+        let db = sqlite_cladefs::daemon::open(
+            &socket,
+            &cell_dir,
+            256 << 20,
+            64 << 20,
+            Options::default(),
+        )
+        .unwrap();
+        let reg = register(vfs_name, db.clone()).unwrap();
+        let conn =
+            Connection::open_with_flags_and_vfs("main.db", OpenFlags::default(), vfs_name).unwrap();
+        conn.execute_batch("PRAGMA mmap_size = 1073741824").unwrap();
+        (db, reg, conn)
+    };
+
+    // 1. Populate initial rows across many 4 KiB pages and close so they seal into arena extents.
+    let mut expected = BTreeMap::new();
+    {
+        let (db, _reg, conn) = open_db("cladefs-daemon-reclaim-init");
+        conn.execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)").unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for k in 0..64i64 {
+            let v = vec![(k as u8).wrapping_add(1); 3500];
+            tx.execute("INSERT INTO t VALUES (?1, ?2)", params![k, v]).unwrap();
+            expected.insert(k, v);
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        db.close().unwrap();
+    }
+
+    // 2. Reopen and read every row through mmap so all initial database pages are demand-faulted
+    //    into `SqliteStage::inner.backed` (arena-backed).
+    {
+        let (db, _reg, conn) = open_db("cladefs-daemon-reclaim-run");
+        assert_eq!(rows(&conn), expected);
+        assert!(db.fetched() > 0, "expected mmap xFetch reads to fault initial pages");
+
+        // 3. Drive >64 distinct flushes (> DYING_KEPT = 64) by pacing commits past
+        //    `COALESCE_WINDOW` (5 ms), and on every round fire rapid back-to-back async `Ordered`
+        //    commits overwriting all initial rows while `reclaim_dying_safely` sends real
+        //    `STAGE_REMAP(Private::Keep)` notifications for the retired initial extents.
+        for round in 1..=90i64 {
+            // Burst 4 rapid transactions back-to-back so async commits sit queued in `BlockQueue`
+            // while `run_flusher` flushes earlier batches and triggers `reclaim_dying_safely`.
+            for step in 0..4i64 {
+                let key = (round * 7 + step * 13) % 64;
+                let v = vec![(round as u8).wrapping_mul(3).wrapping_add(step as u8 + 5); 3500];
+                conn.execute("UPDATE t SET v = ?2 WHERE k = ?1", params![key, v]).unwrap();
+                expected.insert(key, v);
+            }
+            // Let `run_flusher`'s 5 ms coalesce window flush and advance dying-extent count, then
+            // immediately issue another async update to the same key so `WindowMem` moves ahead
+            // of the batch currently being flushed/reclaimed.
+            std::thread::sleep(Duration::from_millis(7));
+            let key = (round * 7) % 64;
+            let v = vec![(round as u8).wrapping_mul(11).wrapping_add(17); 3500];
+            conn.execute("UPDATE t SET v = ?2 WHERE k = ?1", params![key, v]).unwrap();
+            expected.insert(key, v);
+        }
+
+        // Also exercise a shrinking VACUUM (triggers `DaemonBlock::truncate`) followed by more
+        // updates and flushes.
+        conn.execute("DELETE FROM t WHERE k >= 32", []).unwrap();
+        expected.retain(|&k, _| k < 32);
+        conn.execute_batch("VACUUM").unwrap();
+        for round in 91..=110i64 {
+            let key = round % 32;
+            let v = vec![round as u8; 3500];
+            conn.execute("UPDATE t SET v = ?2 WHERE k = ?1", params![key, v]).unwrap();
+            expected.insert(key, v);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        assert_eq!(integrity(&conn), "ok");
+        assert_eq!(rows(&conn), expected);
+        drop(conn);
+        db.close().unwrap();
+    }
+
+    // 4. Reopen once more to confirm on-disk durability matches live window state.
+    {
+        let (db, _reg, conn) = open_db("cladefs-daemon-reclaim-verify");
+        assert_eq!(integrity(&conn), "ok");
+        assert_eq!(rows(&conn), expected);
+        drop(conn);
+        db.close().unwrap();
+    }
+}

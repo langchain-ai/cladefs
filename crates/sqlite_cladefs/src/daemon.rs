@@ -306,6 +306,52 @@ impl SqliteStage {
         inner.backed.contains_key(&hp) || inner.private.contains(&hp)
     }
 
+    /// Moves every arena-backed host page overlapping `start..end` out of `inner.backed` and into
+    /// `inner.private`, breaking `MAP_PRIVATE` COW under `self.inner` lock before removing it from
+    /// `inner.backed`.
+    ///
+    /// Must be called before writing or zeroing into `WindowMem` so that:
+    /// - subsequent `STAGE_MAP` / `STAGE_REMAP(Private::Keep)` never overwrite written or zeroed
+    ///   bytes even after an async `Ordered` commit resets `state_table[pfn]` from `2` to `1`, and
+    /// - `STAGE_UNMAP` / `STAGE_REMAP` / `release` never ACK `cladefsd` while a host PTE still
+    ///   references a daemon arena slab.
+    ///
+    /// Unmapped (`PROT_NONE`) host pages (present in neither `backed` nor `private`, e.g. cold
+    /// tails during `DaemonBlock::truncate`) are left untouched so they are never mistaken for
+    /// mapped private pages.
+    fn mark_private_range(&self, start: u64, end: u64) -> Result<(), Error> {
+        if start >= end {
+            return Ok(());
+        }
+        let hp_start = (start / self.host_ps) * self.host_ps;
+        let hp_end = end.next_multiple_of(self.host_ps).min(self.window.len);
+        let mut inner = self.inner.lock().unwrap();
+        if inner.revoked {
+            bail!(Failed("the window's backing daemon was lost".to_owned()));
+        }
+        if inner.backed.is_empty() {
+            return Ok(());
+        }
+        let mut hp = hp_start;
+        while hp < hp_end {
+            if inner.backed.contains_key(&hp) {
+                // SAFETY: `hp` is a host-page-aligned mapped page inside `WindowMem`.
+                let dest = unsafe { self.window.base.as_ptr().add(hp as usize) };
+                if let Err(err) = force_cow_break(dest, self.host_ps, self.read_only) {
+                    log::error!("sqlite_cladefs: COW break before write at {hp:#x}: {err}");
+                    self.failed.store(true, Ordering::Release);
+                    return Err(
+                        Error::new(err).context(format!("privatizing SQLite page at {hp:#x}"))
+                    );
+                }
+                inner.backed.remove(&hp);
+                inner.private.insert(hp);
+            }
+            hp += self.host_ps;
+        }
+        Ok(())
+    }
+
     fn map_anon_range(&self, start: u64, len: u64) -> Result<(), Error> {
         let mut inner = self.inner.lock().unwrap();
         if inner.revoked {
@@ -501,7 +547,7 @@ impl CustomStage for SqliteStage {
 
     fn release(&self) {
         self.failed.store(true, Ordering::Release);
-        let mut inner = self.inner.lock().unwrap();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         inner.revoked = true;
         let drained: Vec<u64> = inner.backed.drain().map(|(hp, _)| hp).collect();
         for hp in drained {
@@ -867,8 +913,11 @@ impl DaemonBlock {
             }
         }
 
-        // SAFETY: `offset..end` is verified mapped RW inside `WindowMem`, and `data` is a separate
-        // SQLite caller buffer.
+        self.stage.mark_private_range(offset, end)?;
+
+        // SAFETY: `offset..end` is verified mapped RW and privatized in `SqliteStage` (removed
+        // from `inner.backed` and inserted into `inner.private` with COW broken), and `data` is a
+        // separate SQLite caller buffer.
         unsafe {
             std::ptr::copy_nonoverlapping(
                 data.as_ptr(),
@@ -908,7 +957,12 @@ impl DaemonBlock {
         if new_size == old_size {
             return Ok(());
         }
+        let _fault = (new_size < old_size).then(|| self.fault_lock.lock().unwrap());
         if new_size < old_size {
+            // Privatize every mapped host page in `new_size..old_size` before zeroing `WindowMem`
+            // (lock order: `write_state -> fault_lock -> stage.inner`), so a subsequent
+            // `STAGE_REMAP(Private::Keep)` never restores stale arena bytes over zeroed pages.
+            self.stage.mark_private_range(new_size, old_size)?;
             // Zero any already-mapped bytes in `new_size..old_size` so a subsequent growth reads
             // zeros rather than stale pre-truncate data.
             let bs = self.block_size;
@@ -922,7 +976,7 @@ impl DaemonBlock {
                     let zero_start = page_start.max(new_size);
                     let zero_end = (page_start + bs).min(old_size);
                     if zero_end > zero_start {
-                        // SAFETY: `pfn` is mapped RW inside `WindowMem`.
+                        // SAFETY: `pfn` is mapped RW and privatized inside `WindowMem`.
                         unsafe {
                             std::ptr::write_bytes(
                                 self.window.base.as_ptr().add(zero_start as usize),
@@ -947,6 +1001,7 @@ impl DaemonBlock {
             }
         }
         self.size.store(new_size, Ordering::Release);
+        drop(_fault);
         ws.size_dirty = true;
         self.has_dirty.store(true, Ordering::Release);
         Ok(())
@@ -1368,4 +1423,234 @@ fn over_embedded(
     let device = cell.device()?;
     drop(cell);
     Database::open(DeviceHolder::new(device), options)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    fn start_test_daemon(dir: &Path, name: &str) -> (Arc<cladefs::cladefsd::Daemon>, PathBuf) {
+        let host = cladefs::Host::new();
+        let mut cfg = cladefs::config::Config::default();
+        cfg.bucket.url = Some(format!("memory:///{name}"));
+        cfg.daemon.token = Some(1);
+        host.configure(&cfg).unwrap();
+        let daemon = cladefs::cladefsd::Daemon::with_host(host);
+        let socket = dir.join("cladefsd.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let serving = Arc::clone(&daemon);
+        std::thread::spawn(move || serving.serve(listener));
+        (daemon, socket)
+    }
+
+    fn open_block(socket: &Path, cell_dir: &Path, capacity: u64, window: u64) -> Arc<DaemonBlock> {
+        let cell = cladefs::DaemonConnection::connect(socket)
+            .and_then(|daemon| daemon.open_sqlite(cell_dir, capacity))
+            .unwrap();
+        DaemonBlock::open(Arc::new(cell), window).unwrap()
+    }
+
+    fn read_page(block: &DaemonBlock, offset: u64, len: usize) -> Vec<u8> {
+        let mut buf = vec![0u8; len];
+        // SAFETY: `buf` is a freshly allocated writable buffer disjoint from `WindowMem`.
+        let n = unsafe { block.read_raw(offset, buf.as_mut_ptr(), len) }.unwrap();
+        assert_eq!(n, len);
+        buf
+    }
+
+    /// Regression test (board 19195): `DaemonBlock::write` + async `sync` (which resets
+    /// `state_table[pfn]` from `2` back to `1`) and `DaemonBlock::truncate` must move arena-backed
+    /// host pages out of `SqliteStage::inner.backed` into `inner.private` before mutating
+    /// `WindowMem`, so a subsequent `STAGE_REMAP(Private::Keep, [Anew::Map])` (as sent by
+    /// `reclaim_dying_safely`) never overwrites written or zeroed bytes with stale arena pages.
+    #[test]
+    fn stage_remap_keep_preserves_written_and_truncated_pages() {
+        let sock_dir = tempfile::tempdir().unwrap();
+        let cell_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let (_daemon, socket) =
+            start_test_daemon(sock_dir.path(), "sqlite-stage-remap-privatization");
+        let cell_dir = cell_root.path().join("cell");
+        let host_ps = cladefs::pages::page_size();
+        let ps = host_ps as usize;
+        let capacity = 64 << 20;
+        let window = 16 << 20;
+
+        // 1. Populate 4 host pages on the daemon and close so they live in sealed arena extents.
+        let p0_init = vec![0x11u8; ps];
+        let p1_init = vec![0x22u8; ps];
+        let p2_init = vec![0x33u8; ps];
+        let p3_init = vec![0x44u8; ps];
+        {
+            let block = open_block(&socket, &cell_dir, capacity, window);
+            block.write(0, &p0_init).unwrap();
+            block.write(host_ps, &p1_init).unwrap();
+            block.write(2 * host_ps, &p2_init).unwrap();
+            block.write(3 * host_ps, &p3_init).unwrap();
+            block.close().unwrap();
+        }
+
+        // 2. Reopen and fault all 4 pages via reads so every page is arena-backed (`inner.backed`).
+        let block = open_block(&socket, &cell_dir, capacity, window);
+        assert_eq!(read_page(&block, 0, ps), p0_init);
+        assert_eq!(read_page(&block, host_ps, ps), p1_init);
+        assert_eq!(read_page(&block, 2 * host_ps, ps), p2_init);
+        assert_eq!(read_page(&block, 3 * host_ps, ps), p3_init);
+
+        let (phys0, phys1, phys2, phys3) = {
+            let inner = block.stage.inner.lock().unwrap();
+            (
+                *inner.backed.get(&0).expect("page 0 should be arena-backed after fault"),
+                *inner.backed.get(&host_ps).expect("page 1 should be arena-backed after fault"),
+                *inner
+                    .backed
+                    .get(&(2 * host_ps))
+                    .expect("page 2 should be arena-backed after fault"),
+                *inner
+                    .backed
+                    .get(&(3 * host_ps))
+                    .expect("page 3 should be arena-backed after fault"),
+            )
+        };
+
+        // 3. Case A: full write + async `sync()` (resets state_table 2 -> 1), then
+        // `STAGE_REMAP(Private::Keep, [Anew::Map { phys0 }])` must NOT revert page 0.
+        let p0_new = vec![0xAAu8; ps];
+        block.write(0, &p0_new).unwrap();
+        let p0_privatized_on_write = {
+            let inner = block.stage.inner.lock().unwrap();
+            inner.private.contains(&0) && !inner.backed.contains_key(&0)
+        };
+        block.sync().unwrap();
+        block
+            .stage
+            .remap(0, host_ps, Private::Keep, &[Anew::Map { offset: 0, phys: phys0, len: host_ps }])
+            .unwrap();
+        assert_eq!(
+            read_page(&block, 0, ps),
+            p0_new,
+            "STAGE_REMAP(Private::Keep) clobbered written+synced page 0 with stale arena bytes"
+        );
+        assert!(
+            p0_privatized_on_write,
+            "page 0 must move from backed to private immediately on write"
+        );
+        // Verify xFetch pointer also sees the preserved bytes.
+        let fetched = block.fetch(0, host_ps).unwrap().expect("page 0 fetch");
+        // SAFETY: `fetched` points to `ps` live readable bytes in `WindowMem`.
+        let fetched_slice = unsafe { std::slice::from_raw_parts(fetched, ps) };
+        assert_eq!(fetched_slice, p0_new.as_slice());
+
+        // 4. Case B: partial sub-page write + sync + `STAGE_REMAP(Private::Keep)` preserves both
+        // the newly written slice and untouched sibling bytes.
+        let patch = vec![0xBBu8; 128];
+        block.write(host_ps + 64, &patch).unwrap();
+        block.sync().unwrap();
+        block
+            .stage
+            .remap(
+                host_ps,
+                host_ps,
+                Private::Keep,
+                &[Anew::Map { offset: host_ps, phys: phys1, len: host_ps }],
+            )
+            .unwrap();
+        let mut p1_expected = p1_init.clone();
+        p1_expected[64..64 + 128].copy_from_slice(&patch);
+        assert_eq!(
+            read_page(&block, host_ps, ps),
+            p1_expected,
+            "STAGE_REMAP(Private::Keep) clobbered partially written page 1"
+        );
+
+        // 5. Case C: `truncate` zeroes mapped page 2 and page 3, then
+        // `STAGE_REMAP(Private::Keep, [Anew::Map { phys2/phys3 }])` must NOT restore pre-truncate
+        // bytes. First verify unmodified clean page 3 stays arena-backed and accepts a compaction
+        // remap before shrinking past it.
+        block
+            .stage
+            .remap(
+                3 * host_ps,
+                host_ps,
+                Private::Keep,
+                &[Anew::Map { offset: 3 * host_ps, phys: phys0, len: host_ps }],
+            )
+            .unwrap();
+        let p3_still_backed = {
+            let inner = block.stage.inner.lock().unwrap();
+            inner.backed.get(&(3 * host_ps)) == Some(&phys0)
+                && !inner.private.contains(&(3 * host_ps))
+        };
+        assert!(
+            p3_still_backed,
+            "unmodified clean page 3 should stay arena-backed and accept compaction remap"
+        );
+        assert_eq!(read_page(&block, 3 * host_ps, ps), p0_init);
+        // Restore page 3 mapping before truncate check.
+        block
+            .stage
+            .remap(
+                3 * host_ps,
+                host_ps,
+                Private::Keep,
+                &[Anew::Map { offset: 3 * host_ps, phys: phys3, len: host_ps }],
+            )
+            .unwrap();
+
+        // Now shrink from 4 pages down to `2 * host_ps + 1024` (partial-page truncate on
+        // arena-backed page 2, full-page truncate on arena-backed page 3), sync so page 2's
+        // `state_table` resets `2 -> 1`, then deliver `STAGE_REMAP(Private::Keep)`.
+        let partial_keep = 1024usize;
+        block.truncate(2 * host_ps + partial_keep as u64).unwrap();
+        let truncated_privatized = {
+            let inner = block.stage.inner.lock().unwrap();
+            inner.private.contains(&(2 * host_ps))
+                && !inner.backed.contains_key(&(2 * host_ps))
+                && inner.private.contains(&(3 * host_ps))
+                && !inner.backed.contains_key(&(3 * host_ps))
+        };
+        block.sync().unwrap();
+        block
+            .stage
+            .remap(
+                2 * host_ps,
+                2 * host_ps,
+                Private::Keep,
+                &[
+                    Anew::Map { offset: 2 * host_ps, phys: phys2, len: host_ps },
+                    Anew::Map { offset: 3 * host_ps, phys: phys3, len: host_ps },
+                ],
+            )
+            .unwrap();
+        // Grow size back to 4 pages via write at the end of page 3; page 2's truncated tail and
+        // page 3's unwritten prefix must still read zeros!
+        block.write(4 * host_ps - 8, &[0xCCu8; 8]).unwrap();
+        let mut p2_expected = vec![0u8; ps];
+        p2_expected[..partial_keep].fill(0x33);
+        assert_eq!(
+            read_page(&block, 2 * host_ps, ps),
+            p2_expected,
+            "STAGE_REMAP(Private::Keep) restored stale arena bytes over partially truncated page 2"
+        );
+        let mut p3_expected = vec![0u8; ps];
+        p3_expected[ps - 8..].fill(0xCC);
+        assert_eq!(
+            read_page(&block, 3 * host_ps, ps),
+            p3_expected,
+            "STAGE_REMAP(Private::Keep) restored stale arena bytes over truncated page 3"
+        );
+        assert!(truncated_privatized, "truncated pages 2 and 3 must move from backed to private");
+
+        // 6. Case E: cold unmapped tail pages truncated away must NOT be inserted into `private`.
+        let cold_page = 6 * host_ps;
+        block.truncate(7 * host_ps).unwrap();
+        assert!(!block.stage.is_mapped_in_stage(cold_page));
+        block.truncate(4 * host_ps).unwrap();
+        assert!(
+            !block.stage.is_mapped_in_stage(cold_page),
+            "unmapped PROT_NONE page must not enter private on truncate"
+        );
+
+        block.close().unwrap();
+    }
 }
