@@ -696,6 +696,10 @@ mod real {
     pub(super) const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
     const HEALTH_INTERVAL: Duration = Duration::from_secs(2);
     const MAX_CONSOLE_TAIL: usize = 8192;
+    /// Maximum bytes accepted for an export guest's single-line shutdown reply (`"OK\n"` or
+    /// `"ERR:...\n"`). Bounds heap growth in `cladefsd` if a compromised guest streams endless
+    /// non-newline bytes on teardown (board 19202).
+    const MAX_SHUTDOWN_REPLY_BYTES: usize = 1024;
 
     /// Serializes client connection admission with non-forced `Stop*` idle checks (review 575
     /// #3691).
@@ -1085,6 +1089,115 @@ mod real {
             assert!(!liveness.hung(at(t + 4 * interval), || panic!("probed while one is out")));
             assert!(liveness.hung(at(t + 2 * interval + grace), || panic!("probed twice")));
         }
+
+        fn feed_chunks(
+            data: &[u8],
+            chunk_size: usize,
+        ) -> impl FnMut(&mut [u8]) -> std::io::Result<usize> + '_ {
+            let mut offset = 0usize;
+            move |dst: &mut [u8]| {
+                if offset >= data.len() {
+                    return Ok(0);
+                }
+                let take = (data.len() - offset).min(dst.len()).min(chunk_size);
+                dst[..take].copy_from_slice(&data[offset..offset + take]);
+                offset += take;
+                Ok(take)
+            }
+        }
+
+        /// The guest's shutdown reply is untrusted input: valid `"OK\n"` (even split across
+        /// chunks or up to the exact byte cap) succeeds, error lines report the guest error, and
+        /// any endless or oversized stream without `\n` aborts promptly within
+        /// [`MAX_SHUTDOWN_REPLY_BYTES`] without growing `reply` past the cap (board 19202).
+        #[test]
+        fn shutdown_reply_is_bounded_and_validates_ok_line() {
+            // Happy paths: single chunk, byte-by-byte, CRLF, and EOF-terminated `"OK"`.
+            read_shutdown_reply(feed_chunks(b"OK\n", 64)).unwrap();
+            read_shutdown_reply(feed_chunks(b"OK\n", 1)).unwrap();
+            read_shutdown_reply(feed_chunks(b"OK\r\n", 64)).unwrap();
+            read_shutdown_reply(feed_chunks(b"OK", 64)).unwrap();
+
+            // Guest error line and empty EOF fail with the guest-error diagnostic.
+            let err = read_shutdown_reply(feed_chunks(b"ERR:16\n", 64)).unwrap_err();
+            assert!(err.to_string().contains("ERR:16"), "unexpected err: {err:#}");
+            assert!(read_shutdown_reply(feed_chunks(b"", 64)).is_err());
+
+            // Non-UTF-8 reply fails cleanly without panicking.
+            assert!(read_shutdown_reply(feed_chunks(b"\xff\xfe\n", 64)).is_err());
+
+            // Transport I/O error propagates immediately.
+            let err = read_shutdown_reply(|_| {
+                Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "timed out"))
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains("timed out"), "unexpected err: {err:#}");
+
+            // Exact limit ending in `\n`: accepted by the reader (both OK and non-OK).
+            let mut exact_ok = vec![b' '; MAX_SHUTDOWN_REPLY_BYTES - 3];
+            exact_ok.extend_from_slice(b"OK\n");
+            assert_eq!(exact_ok.len(), MAX_SHUTDOWN_REPLY_BYTES);
+            read_shutdown_reply(feed_chunks(&exact_ok, 64)).unwrap();
+            read_shutdown_reply(feed_chunks(&exact_ok, 1)).unwrap();
+
+            let mut exact_err = vec![b'e'; MAX_SHUTDOWN_REPLY_BYTES - 1];
+            exact_err.push(b'\n');
+            assert_eq!(exact_err.len(), MAX_SHUTDOWN_REPLY_BYTES);
+            let err = read_shutdown_reply(feed_chunks(&exact_err, 64)).unwrap_err();
+            assert!(
+                err.to_string().contains("guest clean shutdown/umount failed"),
+                "exact-limit error line should reach reply validation, got: {err:#}"
+            );
+
+            // Exact limit + 1 ending in `\n`: rejected at the size cap before reading past it.
+            let mut over_ok = vec![b' '; MAX_SHUTDOWN_REPLY_BYTES - 2];
+            over_ok.extend_from_slice(b"OK\n");
+            assert_eq!(over_ok.len(), MAX_SHUTDOWN_REPLY_BYTES + 1);
+            let mut read_so_far = 0usize;
+            let err = read_shutdown_reply(|dst| {
+                if read_so_far >= over_ok.len() {
+                    return Ok(0);
+                }
+                let take = (over_ok.len() - read_so_far).min(dst.len());
+                dst[..take].copy_from_slice(&over_ok[read_so_far..read_so_far + take]);
+                read_so_far += take;
+                Ok(take)
+            })
+            .unwrap_err();
+            assert!(
+                read_so_far <= MAX_SHUTDOWN_REPLY_BYTES,
+                "read {read_so_far} bytes past cap {MAX_SHUTDOWN_REPLY_BYTES}"
+            );
+            assert!(
+                err.to_string().contains("exceeded"),
+                "expected size-limit error, got: {err:#}"
+            );
+
+            // Hostile endless stream of non-newline bytes (64-byte, 13-byte, and 1-byte chunks):
+            // must abort within `MAX_SHUTDOWN_REPLY_BYTES` instead of accumulating unboundedly.
+            for chunk_size in [64usize, 13, 1] {
+                let mut total_read = 0usize;
+                let err = read_shutdown_reply(|dst| {
+                    // Safety ceiling so a regression fails the assertion fast instead of OOMing.
+                    if total_read >= 64 * 1024 {
+                        return Ok(0);
+                    }
+                    let take = dst.len().min(chunk_size);
+                    dst[..take].fill(b'A');
+                    total_read += take;
+                    Ok(take)
+                })
+                .unwrap_err();
+                assert!(
+                    total_read <= MAX_SHUTDOWN_REPLY_BYTES,
+                    "chunk_size={chunk_size}: read {total_read} bytes from endless guest stream (cap {MAX_SHUTDOWN_REPLY_BYTES})"
+                );
+                assert!(
+                    err.to_string().contains("exceeded"),
+                    "chunk_size={chunk_size}: expected size-limit error, got: {err:#}"
+                );
+            }
+        }
     }
 
     struct ConsoleReadyState {
@@ -1210,6 +1323,56 @@ mod real {
         }
     }
 
+    /// Reads a single newline-terminated shutdown reply line (up to [`MAX_SHUTDOWN_REPLY_BYTES`]
+    /// bytes) from the untrusted export guest and checks that it equals `"OK"`.
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn read_shutdown_reply(
+        mut read_chunk: impl FnMut(&mut [u8]) -> std::io::Result<usize>,
+    ) -> anyhow::Result<()> {
+        let mut reply = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let Some(remaining) = MAX_SHUTDOWN_REPLY_BYTES.checked_sub(reply.len()) else {
+                anyhow::bail!(
+                    "guest shutdown reply exceeded {MAX_SHUTDOWN_REPLY_BYTES} bytes without newline"
+                );
+            };
+            let read_len = remaining.min(buf.len());
+            let Some(dst) = buf.get_mut(..read_len) else {
+                anyhow::bail!("guest shutdown reply read buffer overflow");
+            };
+            let n = read_chunk(dst)?;
+            if n == 0 {
+                break;
+            }
+            let Some(chunk) = dst.get(..n) else {
+                anyhow::bail!("guest shutdown reply read returned out-of-bounds length {n}");
+            };
+            if let Some(nl) = chunk.iter().position(|&b| b == b'\n') {
+                if let Some(line_part) = chunk.get(..nl) {
+                    reply.extend_from_slice(line_part);
+                }
+                break;
+            }
+            let Some(total) = reply.len().checked_add(chunk.len()) else {
+                anyhow::bail!(
+                    "guest shutdown reply exceeded {MAX_SHUTDOWN_REPLY_BYTES} bytes without newline"
+                );
+            };
+            if total >= MAX_SHUTDOWN_REPLY_BYTES {
+                anyhow::bail!(
+                    "guest shutdown reply exceeded {MAX_SHUTDOWN_REPLY_BYTES} bytes without newline"
+                );
+            }
+            reply.extend_from_slice(chunk);
+        }
+        let text = String::from_utf8_lossy(&reply);
+        if text.trim() != "OK" {
+            anyhow::bail!("guest clean shutdown/umount failed: {:?}", text.trim());
+        }
+        Ok(())
+    }
+
     struct SubprocessVmRuntime {
         vm: Arc<W2cProcessVm>,
         shutdown_port: u32,
@@ -1236,23 +1399,7 @@ mod real {
                         self.shutdown_port,
                         GUEST_CONNECT_TIMEOUT.min(SHUTDOWN_TIMEOUT),
                     )?;
-                    let mut reply = Vec::new();
-                    let mut buf = [0u8; 64];
-                    loop {
-                        let n = stream.read_timeout(&mut buf, Some(deadline))?;
-                        if n == 0 {
-                            break;
-                        }
-                        reply.extend_from_slice(&buf[..n]);
-                        if reply.contains(&b'\n') {
-                            break;
-                        }
-                    }
-                    let text = String::from_utf8_lossy(&reply);
-                    if text.trim() != "OK" {
-                        anyhow::bail!("guest clean shutdown/umount failed: {:?}", text.trim());
-                    }
-                    Ok(())
+                    read_shutdown_reply(|buf| stream.read_timeout(buf, Some(deadline)))
                 })();
                 if let Err(err) = teardown {
                     unmount_err = Some(err);
