@@ -848,7 +848,7 @@ pub fn quarantine_drains_violated(model: PartSlabsModel) -> bool {
 }
 
 pub fn run_all(threads: usize) {
-    use crate::check::{check_intact, check_mutation};
+    use crate::check::{check_intact, check_mutation, check_reaches};
 
     let (unique, _) = check_intact(PartSlabsModel::DEFAULT, threads);
     assert_eq!(unique, 453_468);
@@ -942,6 +942,206 @@ pub fn run_all(threads: usize) {
         },
         "WindowsOnce",
         |_, s| s.windows_once(),
+        threads,
+    );
+
+    // Reachability witnesses for every rule and major lifecycle transition.
+    check_reaches(
+        "part-slabs/ReachesOwnTokensConcurrentEvict",
+        PartSlabsModel::DEFAULT,
+        "ReachesOwnTokensConcurrentEvict",
+        |_, s| {
+            s.evictions == 2
+                && (0..NUM_SLABS).any(|sl| s.owner[sl] == SlabOwner::Quarantined)
+                && (0..NUM_SLABS).any(|sl| {
+                    matches!(
+                        s.owner[sl],
+                        SlabOwner::Token(e)
+                            if matches!(
+                                s.ev[e as usize],
+                                EvState::Unmap { s: es, todo, .. } if es == sl as u8 && todo != 0
+                            )
+                    )
+                })
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesWaitsForStagedPublicSlab",
+        PartSlabsModel::DEFAULT,
+        "ReachesWaitsForStagedPublicSlab",
+        |_, s| {
+            s.owner[2] == SlabOwner::Quarantined
+                && s.staged[2] == 0b11
+                && matches!(s.quar[2], Some([Some(_), Some(_)]))
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesScopedWaitsDrainWhileOtherFrozen",
+        PartSlabsModel::DEFAULT,
+        "ReachesScopedWaitsDrainWhileOtherFrozen",
+        |_, s| {
+            s.vst[0] == VmState::Frozen
+                && s.win[0][0] == WinVal::None
+                && s.win[1][0] == WinVal::Part(1)
+                && s.evictions > 0
+                && s.owner[1] == SlabOwner::Free
+                && s.slot[1] == Slot::Absent
+                && s.held[1].is_none()
+                && s.acked[1] > 0
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesFrozenVmBlocksQuarantine",
+        PartSlabsModel::DEFAULT,
+        "ReachesFrozenVmBlocksQuarantine",
+        |_, s| {
+            (0..NUM_VMS).any(|v| {
+                s.vst[v] == VmState::Frozen
+                    && (0..NUM_SLABS).any(|sl| {
+                        s.owner[sl] == SlabOwner::Quarantined
+                            && s.quar[sl].is_some_and(|w| w[v].is_some_and(|id| s.acked[v] < id))
+                    })
+            })
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesDeadVmReleasesQuarantine",
+        PartSlabsModel::DEFAULT,
+        "ReachesDeadVmReleasesQuarantine",
+        |_, s| {
+            s.evictions > 0
+                && (0..NUM_VMS).any(|v| {
+                    s.vst[v] == VmState::Dead
+                        && s.acked[v] < s.sent[v]
+                        && s.owner[v] == SlabOwner::Free
+                        && s.quar[v].is_none()
+                        && s.held[v].is_none()
+                })
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesThawDrainsQuarantine",
+        PartSlabsModel::DEFAULT,
+        "ReachesThawDrainsQuarantine",
+        |_, s| {
+            s.freezes > 0
+                && s.evictions > 0
+                && s.vst == [VmState::Running; NUM_VMS]
+                && s.win[0][0] == WinVal::Part(0)
+                && s.acked[0] == s.sent[0]
+                && s.acked[0] > 0
+                && s.owner[0] == SlabOwner::Free
+                && s.quar[0].is_none()
+                && s.held[0].is_none()
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesCopyUnderLockWrite",
+        PartSlabsModel::DEFAULT,
+        "ReachesCopyUnderLockWrite",
+        |_, s| {
+            matches!(
+                s.inst[0][0],
+                Inst::Priv { base: Some(0), named: Some(0), w } if w > 0 && s.wrote[0][0] == w
+            )
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesZeroPageWrite",
+        PartSlabsModel::DEFAULT,
+        "ReachesZeroPageWrite",
+        |_, s| {
+            matches!(
+                s.inst[0][0],
+                Inst::Priv { base: None, named: None, w } if w > 0 && s.wrote[0][0] == w
+            )
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesEvictionKeepsPrivate",
+        PartSlabsModel::DEFAULT,
+        "ReachesEvictionKeepsPrivate",
+        |_, s| {
+            s.evictions > 0
+                && s.owner[0] == SlabOwner::Free
+                && s.held[0].is_none()
+                && s.slot[0] == Slot::Absent
+                && s.q[0].is_empty()
+                && s.acked[0] == s.sent[0]
+                && matches!(
+                    s.inst[0][0],
+                    Inst::Priv { base: Some(0), named: Some(0), w } if w > 0 && s.wrote[0][0] == w
+                )
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesUnmapClearsPrivate",
+        PartSlabsModel::DEFAULT,
+        "ReachesUnmapClearsPrivate",
+        |_, s| {
+            s.writes > 0
+                && s.vst == [VmState::Running; NUM_VMS]
+                && s.inst[0][0] == Inst::None
+                && s.inst[1][0] == Inst::None
+                && s.wrote[0][0] == 0
+                && s.wrote[1][0] == 0
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesMapsKeepPrivate",
+        PartSlabsModel::AROUND,
+        "ReachesMapsKeepPrivate",
+        |_, s| {
+            s.evictions > 0
+                && s.slot[0] == Slot::Present(0)
+                && s.q[0].is_empty()
+                && s.acked[0] == s.sent[0]
+                && matches!(
+                    s.inst[0][0],
+                    Inst::Priv { base: Some(0), named: Some(0), w } if w > 0 && s.wrote[0][0] == w
+                )
+                && s.inst[0][1] == Inst::Slab { s: 0, p: 0 }
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesRegisterOnceRemap",
+        PartSlabsModel::DEFAULT,
+        "ReachesRegisterOnceRemap",
+        |_, s| {
+            s.maps == 2
+                && s.evictions == 0
+                && s.sent[0] == 3
+                && s.win[0][0] == WinVal::Part(0)
+                && s.staged[0] == 0b01
+                && s.pte[0][0] == PteVal::None
+                && s.regs[0][0] == 1
+        },
+        threads,
+    );
+    check_reaches(
+        "part-slabs/ReachesSlabReuseAfterRelease",
+        PartSlabsModel::DEFAULT,
+        "ReachesSlabReuseAfterRelease",
+        |_, s| {
+            s.maps == 1
+                && s.sent[1] == 0
+                && s.sent[0] >= 4
+                && s.evictions > 0
+                && s.win[0][0] == WinVal::Part(0)
+                && s.slot[0] == Slot::Present(0)
+                && s.inst[0][0] == Inst::Slab { s: 0, p: 0 }
+        },
         threads,
     );
 

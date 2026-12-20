@@ -307,7 +307,7 @@ impl Model for PlacedPartsModel {
 }
 
 pub fn run_all(threads: usize) {
-    use crate::check::{check_intact, check_mutation};
+    use crate::check::{check_intact, check_mutation, check_reaches};
 
     let (unique, _) = check_intact(PlacedPartsModel::DEFAULT, threads);
     assert_eq!(unique, 5_321);
@@ -340,6 +340,110 @@ pub fn run_all(threads: usize) {
         },
         "NoStaleInstall",
         |_, s| s.no_stale_install(),
+        threads,
+    );
+
+    // Reachability witnesses for every rule and major transition in the intact model.
+    check_reaches(
+        "placed-parts/ReachesSharedFault",
+        PlacedPartsModel::DEFAULT,
+        "ReachesSharedFault",
+        |_, s| {
+            (0..NUM_PARTS).any(|p| {
+                let p_u8 = p as u8;
+                s.pins[p] == 2
+                    && s.slot[p].is_some_and(|sl| {
+                        s.held[sl as usize] == Some(p_u8)
+                            && s.entry == [Some((p_u8, sl)); NUM_OFFSETS]
+                            && s.pte == [Pte::Shared(sl); NUM_OFFSETS]
+                    })
+            })
+        },
+        threads,
+    );
+    check_reaches(
+        "placed-parts/ReachesKeepHomeAndRefill",
+        PlacedPartsModel::DEFAULT,
+        "ReachesKeepHomeAndRefill",
+        |_, s| {
+            s.evictions > 0
+                && (0..NUM_PARTS).all(|p| {
+                    let p_u8 = p as u8;
+                    s.home[p].is_none()
+                        && s.slot[p].is_some_and(|sl| {
+                            s.held[sl as usize] == Some(p_u8)
+                                && (0..NUM_OFFSETS).any(|o| {
+                                    s.entry[o] == Some((p_u8, sl)) && s.pte[o] == Pte::Shared(sl)
+                                })
+                        })
+                })
+        },
+        threads,
+    );
+    check_reaches(
+        "placed-parts/ReachesPrivateSurvivesEvict",
+        PlacedPartsModel::DEFAULT,
+        "ReachesPrivateSurvivesEvict",
+        |_, s| {
+            s.evictions > 0
+                && (0..NUM_PARTS).any(|p| {
+                    let p_u8 = p as u8;
+                    s.pins[p] == 2
+                        && s.slot[p].is_none()
+                        && s.home[p].is_some_and(|sl| {
+                            s.owner[sl as usize] == Some(p_u8)
+                                && s.held[sl as usize].is_none()
+                                && s.entry == [Some((p_u8, sl)); NUM_OFFSETS]
+                                && matches!(
+                                    s.pte[0],
+                                    Pte::Priv { base: Some(bp), copied: false, w }
+                                        if bp == p_u8 && w > 0 && s.wrote[0] == w
+                                )
+                                && s.pte[1] == Pte::None
+                        })
+                })
+        },
+        threads,
+    );
+    check_reaches(
+        "placed-parts/ReachesPrivateOverwriteWhileEvicted",
+        PlacedPartsModel::DEFAULT,
+        "ReachesPrivateOverwriteWhileEvicted",
+        |_, s| {
+            s.evictions > 0
+                && s.writes == 2
+                && (0..NUM_OFFSETS).any(|o| {
+                    matches!(
+                        (s.entry[o], s.pte[o]),
+                        (Some((p, sl)), Pte::Priv { base: Some(bp), copied: false, w: 2 })
+                            if bp == p
+                                && s.wrote[o] == 2
+                                && s.slot[p as usize].is_none()
+                                && s.home[p as usize] == Some(sl)
+                                && s.held[sl as usize].is_none()
+                    )
+                })
+        },
+        threads,
+    );
+    check_reaches(
+        "placed-parts/ReachesUnpinnedPresentPart",
+        PlacedPartsModel::DEFAULT,
+        "ReachesUnpinnedPresentPart",
+        |_, s| s.remaps > 0 && (0..NUM_PARTS).any(|p| s.pins[p] == 0 && s.slot[p].is_some()),
+        threads,
+    );
+    check_reaches(
+        "placed-parts/ReachesAllSlabsReclaimedAfterEvict",
+        PlacedPartsModel::DEFAULT,
+        "ReachesAllSlabsReclaimedAfterEvict",
+        |_, s| {
+            s.evictions > 0
+                && s.remaps > 0
+                && s.owner == [None; NUM_SLABS]
+                && s.slot == [None; NUM_PARTS]
+                && s.home == [None; NUM_PARTS]
+        },
         threads,
     );
 }
