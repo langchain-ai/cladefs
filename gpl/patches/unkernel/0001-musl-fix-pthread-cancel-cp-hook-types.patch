@@ -1,0 +1,51 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+musl (wasm64): fix pthread_cancel.c hook injection and __kw_cp_*_fn signatures.
+
+1. musl 1.2.5's src/thread/pthread_cancel.c calls `__libc_sigaction(SIGCANCEL, &sa, 0);`,
+   not `sigaction(SIGCANCEL, &sa, 0);`, causing build-musl.sh's assert to fail on a fresh
+   musl 1.2.5 tree.
+2. syscall_arch.h and src/thread/wasm64/kw_cp_fast.c declare `__kw_cp_pre_fn` as
+   `long (*)(long)` and `__kw_cp_post_fn` as `long (*)(long, long)`, and `__KW_CP_CALL`
+   inspects their return values. Inject matching signatures and return values so
+   `call_indirect` never traps on signature mismatch if `pthread_cancel()` is linked.
+
+--- a/unikernel/musl/build-musl.sh
++++ b/unikernel/musl/build-musl.sh
+@@ -103,21 +103,29 @@
+ if "__kw_cp_pre_fn" not in pc:
+     needle = "static void init_cancellation()"
+     if needle in pc:
+-        inject = """extern void (*__kw_cp_pre_fn)(void);
+-extern void (*__kw_cp_post_fn)(void);
+-static void __kw_cp_pre_impl(void)
++        inject = """extern long (*__kw_cp_pre_fn)(long nr);
++extern long (*__kw_cp_post_fn)(long nr, long r);
++static long __kw_cp_pre_impl(long nr)
+ {
+ \tpthread_t self = __pthread_self();
+-\tif (self->cancel && !self->canceldisable) __cancel();
++\tint st = self->canceldisable;
++\tif (st == PTHREAD_CANCEL_DISABLE || (st && nr == SYS_close))
++\t\treturn 0;
++\tif (self->cancel)
++\t\treturn __cancel();
++\treturn 0;
+ }
+-static void __kw_cp_post_impl(void)
++static long __kw_cp_post_impl(long nr, long r)
+ {
+ \tpthread_t self = __pthread_self();
+-\tif (self->cancel && !self->canceldisable) __cancel();
++\tif (r == -EINTR && nr != SYS_close && self->cancel &&
++\t    self->canceldisable != PTHREAD_CANCEL_DISABLE)
++\t\treturn __cancel();
++\treturn r;
+ }
+ """ + needle
+         pc = pc.replace(needle, inject, 1)
+-        hook_needle = "\tsigaction(SIGCANCEL, &sa, 0);"
++        hook_needle = "\t__libc_sigaction(SIGCANCEL, &sa, 0);"
+         assert hook_needle in pc, "could not find sigaction(SIGCANCEL) in pthread_cancel.c"
+         pc = pc.replace(
+             hook_needle,

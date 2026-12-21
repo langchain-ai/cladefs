@@ -336,6 +336,14 @@ cp "$out/init/version-timestamp.o" "$kit/version-timestamp.o"
 if [[ -f "$out/.vmlinux.export.o" ]]; then
     cp "$out/.vmlinux.export.o" "$kit/vmlinux.export.o"
 fi
+if grep -q '^CONFIG_KW_UNIKERNEL=y$' "$out/.config"; then
+    for f in arch/wasm/kernel/uk_dyn_syscall.o arch/wasm/kernel/syscall_table.o; do
+        [[ -s "$out/$f" ]] || {{ echo "unkernel kit lacks $f for libuk_dynsys.a" >&2; exit 1; }}
+    done
+    "$real_llvm/llvm-ar" rcs "$kit/libuk_dynsys.a" \\
+        "$out/arch/wasm/kernel/uk_dyn_syscall.o" \\
+        "$out/arch/wasm/kernel/syscall_table.o"
+fi
 "${{make_cmd[@]}}" headers_install INSTALL_HDR_PATH="$work/uapi" >/dev/null
 cp -R "$work/uapi/include" "$kit/include"
 
@@ -635,6 +643,12 @@ _WASM64_GUEST_CFLAGS = [
 
 # The kernel's own final link (fake-llvm's ld.lld wrapper and arch/wasm's LDFLAGS_vmlinux), with
 # the 1 TiB memory cladefs's kernels take (MAX_MEMORY_WASM64, board 17016).
+# `-no-gc-sections` is required because `wasm-ld` does not honor linker-script `KEEP()` on Linux's
+# `.initcall*` / `.con_initcall*` / `.init.setup` sections; `libuk_dynsys.a` is still linked lazily
+# as an archive after `program_local.o`, so `kw_uk_syscall` and `sys_call_table` stay excluded
+# whenever the guest uses only direct `kw_sys_*` syscalls.
+# `--export-table` is intentionally omitted: `gpl/host` never accesses an exported indirect table,
+# letting `wasm2c` prove the table is statically immutable and emit a compact direct table.
 _FUSED_LINK_FLAGS = [
     "-mwasm64",
     "-no-gc-sections",
@@ -645,7 +659,6 @@ _FUSED_LINK_FLAGS = [
     "--max-memory=1099511627776",
     "--import-undefined",
     "--error-limit=0",
-    "--export-table",
     "--export=_start",
     "--export=ret_from_fork",
     "--export=kw_resume",
@@ -699,7 +712,8 @@ for o in {objects}; do
 done
 
 # 2. The program with its runtime as one relocatable object: crt0 (kw_unikernel_entry), musl,
-#    compiler-rt. What it leaves undefined (kw_uk_syscall, ...) the kernel defines. crt0 comes
+#    compiler-rt. What it leaves undefined (kw_sys_*, kw_uk_tls, and lazily kw_uk_syscall if
+#    dynamic syscall() is referenced) the kernel defines. crt0 comes
 #    first: its entry calls main, which a program given as an archive (a Rust one's) defines, and
 #    an archive gives only what is already wanted when the link reaches it.
 #    A weak reference (Rust's std makes them to libc functions it can do without: gettid) to what
@@ -732,12 +746,16 @@ done
     "$work/program.o" "$work/program_local.o" "$work/ctors.S"
 "$clang" "${{cflags[@]}}" -c "$work/ctors.S" -o "$work/ctors.o"
 
-# 4. Fused with the kernel.
+# 4. Fused with the kernel. Place `libuk_dynsys.a` AFTER `program_local.o` so programs that use
+#    only direct `kw_sys_*` entrypoints never pull `kw_uk_syscall` or `sys_call_table`. Require
+#    the archive up front: under `--import-undefined`, omitting it would turn a dynamic
+#    `kw_uk_syscall` reference into an unsatisfied Wasm import instead of failing the link.
+[[ -s "$kit/libuk_dynsys.a" ]] || {{ echo "{out}: unikernel kit lacks libuk_dynsys.a" >&2; exit 1; }}
 export_o=()
 [[ -f "$kit/vmlinux.export.o" ]] && export_o=("$kit/vmlinux.export.o")
 "$wasm_ld" --script="$kit/vmlinux.lds" -Map="$root/{out_map}" {link_flags} \\
     "$kit/vmlinux.o" ${{export_o[@]+"${{export_o[@]}}"}} "$kit/version-timestamp.o" \\
-    "$work/program_local.o" "$work/ctors.o" -o "$root/{out}"
+    "$work/program_local.o" "$work/ctors.o" "$kit/libuk_dynsys.a" -o "$root/{out}"
 
 # 5. Nothing left that the kit's linker script doesn't place: wasm-ld puts such sections behind
 #    _end (.data.bonus, .bss.bonus), in memory the kernel neither reserves nor knows is taken, so
@@ -747,6 +765,14 @@ if awk '$4 ~ /^\\.(data|bss)\\.bonus$/ && $3 != "0" {{ found = 1 }} END {{ exit 
     echo "{out}: sections the kit's linker script doesn't place, which would land behind _end:" >&2
     awk '$4 ~ /^\\.(data|bss)\\.bonus$/ {{ on = $3 != "0"; next }} $1 == "-" {{ on = 0 }} on && $4 ~ /:\\(/ {{ print "  " $4 }}' \\
         "$root/{out_map}" >&2
+    exit 1
+fi
+
+# 6. When forbid_dynsys=1, fail hard if anything pulled `libuk_dynsys.a` (`kw_uk_syscall` /
+#    `sys_call_table`), keeping every guest syscall on direct `kw_sys_*` entrypoints.
+if [[ "{forbid_dynsys}" == "1" ]] && grep -Eq '\\b(kw_uk_syscall|sys_call_table|uk_dyn_syscall)\\b' "$root/{out_map}"; then
+    echo "{out}: unexpectedly pulled libuk_dynsys.a (kw_uk_syscall / sys_call_table):" >&2
+    grep -En '\\b(kw_uk_syscall|sys_call_table|uk_dyn_syscall)\\b' "$root/{out_map}" | head -n 20 >&2
     exit 1
 fi
 """.format(
@@ -760,6 +786,7 @@ fi
         copts = _sh_words(ctx.attr.copts),
         localize = ctx.executable._localize.path,
         link_flags = " ".join(_FUSED_LINK_FLAGS),
+        forbid_dynsys = "1" if ctx.attr.forbid_dynsys else "0",
         out = out.path,
         out_map = out_map.path,
     )
@@ -790,6 +817,10 @@ unkernel_fused_guest = rule(
             doc = "The program's wasm64 objects or archives, built elsewhere (a Rust program's).",
         ),
         "copts": attr.string_list(),
+        "forbid_dynsys": attr.bool(
+            default = False,
+            doc = "Fail the link if anything pulls libuk_dynsys.a (kw_uk_syscall / sys_call_table).",
+        ),
         "kit": attr.label(mandatory = True, doc = "The unikernel kit (an unkernel_dax_kernel's `kit` group)."),
         "sysroot": attr.label(mandatory = True, doc = "The wasm64 musl sysroot (unkernel_musl_sysroot)."),
         "wasm_ld": attr.label(mandatory = True, allow_single_file = True),
@@ -1086,7 +1117,7 @@ cp -R "$root/{wabt}/wasm2c/." "$work/rt/"
 cd "$work"
 flags=({module_cflags} -Irt "-I$root/{wabt}/third_party/simde" -I.)
 # wasm2c's output: what it leaves unused is no warning of ours.
-extra=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses-equality)
+extra=(-Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-parentheses-equality -Wno-c23-extensions)
 compile_all uk*.c
 if [[ "{tsan_check}" == "1" ]]; then
     # Verify the TSan boundary for uninstrumented uk*.c:

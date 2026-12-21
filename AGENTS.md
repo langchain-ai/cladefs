@@ -426,7 +426,8 @@ way semistrict/rekernel builds its unikernels:
    (`unikernel/`); Rust's std for that target is built from the toolchain's own rust-src
    (`//tools/rust_wasm64`, `tools/bazel/rust_wasm64.bzl`);
 2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`,
-   SMP), so a system call is a call to `kw_uk_syscall`;
+   SMP), so a system call is a direct call to `kw_sys_<name>` (with lazy `libuk_dynsys.a` fallback
+   only for runtime-variable `syscall(nr, ...)`);
 3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO, and cladefs's host
    (`gpl/host`) runs it, each CPU a thread with an instance of its own over the one memory.
 
@@ -444,9 +445,10 @@ generate code at run time inside the process meant to hold a compromised guest.
 - **No tool binaries in a guest.** Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS
   went, board 18850). An XFS is made by stamping a template on the host and growing it in the
   guest (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
-- **A guest's threads run on every CPU.** unkernel's unikernel kept a program's threads on their
-  creator's CPU, for rekernel's process per CPU; cladefs's host runs a thread per CPU, and
-  `gpl/patches/0003` spreads new threads over the online CPUs, with a thread pointer per CPU.
+- **A guest's threads run on every CPU.** unkernel's unikernel pins a program's threads to their
+  creator's CPU only when `__uk_cow_start` is defined (for rekernel's process-per-CPU COW fork);
+  cladefs's host runs a thread per CPU over shared memory and leaves `__uk_cow_start` undefined, so
+  `gpl/unkernel` spreads new threads over all online CPUs with a per-CPU `kw_uk_tls` global.
 
 ## libmachine: the library VMM for the Mac beside Firecracker
 

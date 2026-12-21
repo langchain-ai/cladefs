@@ -45,6 +45,15 @@ u32 w2c_unkernel_wasm_snapshot_point(struct w2c_unkernel *uk, u32 res, u64 block
 	return 0;
 }
 
+/* Browser JS sync() notifications: a cladefs host drives durability directly via kwdax/kwblk. */
+void w2c_unkernel_wasm_sync_begin(struct w2c_unkernel *uk) {
+	(void)uk;
+}
+
+void w2c_unkernel_wasm_sync_end(struct w2c_unkernel *uk) {
+	(void)uk;
+}
+
 /* ---- kwblk: host disks, /dev/wda on ---- */
 
 u32 w2c_unkernel_wasm_driver_block_info(struct w2c_unkernel *uk, u32 dev, u64 info_ptr) {

@@ -462,6 +462,7 @@ rust_wasm64_program(
 
 unkernel_fused_guest(
     name = "cladefs-guest-wasm",
+    forbid_dynsys = True,
     kit = ":unikernel-smp-kit-active",
     objects = [":cladefs-guest-obj"],
     sysroot = ":wasm64-sysroot",
