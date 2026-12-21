@@ -34,6 +34,12 @@ pub(super) fn watch_stats(daemon: Weak<Daemon>, bucket: Weak<ObjectBucket>) {
         .upgrade()
         .and_then(|d| d.stats_file.get().cloned().flatten())
         .filter(|p| !p.as_os_str().is_empty());
+    // Under `madsim` without a stats file, skip spawning the 200ms timer loop (host OS process
+    // sampling is a no-op under madsim and periodic bucket-stats logging is unused in fuzz runs).
+    #[cfg(madsim)]
+    if file.is_none() {
+        return;
+    }
     struct WatchState {
         started: bool,
         logged: Stats,

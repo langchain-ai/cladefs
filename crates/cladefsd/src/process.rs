@@ -282,9 +282,17 @@ pub fn line() -> String {
     line_on(Daemon::process())
 }
 
+/// The process's anonymous and shared memory resident, in bytes. Under `madsim`, all simulated
+/// hosts share one process so querying host OS `proc_pid_rusage`/`/proc` is meaningless and
+/// nondeterministic — return `(0, 0)` directly.
+#[cfg(madsim)]
+fn resident() -> (u64, u64) {
+    (0, 0)
+}
+
 /// The process's anonymous and shared memory resident, in bytes, as /proc/self/status says them
 /// (`RssAnon`, `RssShmem`): 0 of what it doesn't say.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(madsim)))]
 fn resident() -> (u64, u64) {
     // Reading procfs process memory stats is outside the simulation.
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
@@ -295,7 +303,7 @@ fn resident() -> (u64, u64) {
 /// (`proc_pid_rusage`'s `ri_phys_footprint`), the memory the kernel charges it, its private pages
 /// resident and compressed; and no shared memory apart, macOS counting none (board 13065). 0, logged,
 /// if it can't be read.
-#[cfg(target_os = "macos")]
+#[cfg(all(target_os = "macos", not(madsim)))]
 fn resident() -> (u64, u64) {
     // SAFETY: A buffer the call fills.
     let mut info: libc::rusage_info_v2 = unsafe { std::mem::zeroed() };
@@ -315,7 +323,7 @@ fn resident() -> (u64, u64) {
 }
 
 /// The KiB `status`, as /proc/PID/status has it, says of `field`: 0 if it doesn't.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(not(target_os = "macos"), not(madsim)))]
 fn kib_of(status: &str, field: &str) -> u64 {
     // Not a number: none counted, as a kernel without the field counts.
     (status.lines())
@@ -325,7 +333,15 @@ fn kib_of(status: &str, field: &str) -> u64 {
         .unwrap_or(0)
 }
 
+/// The process's CPU time, user and system, in nanoseconds (0 under `madsim` to stay deterministic
+/// and avoid host OS `getrusage` syscalls per simulated timer tick).
+#[cfg(madsim)]
+fn cpu_ns() -> u64 {
+    0
+}
+
 /// The process's CPU time, user and system, in nanoseconds.
+#[cfg(not(madsim))]
 fn cpu_ns() -> u64 {
     // SAFETY: getrusage writes the struct it is given, which is the caller's.
     let usage = unsafe {

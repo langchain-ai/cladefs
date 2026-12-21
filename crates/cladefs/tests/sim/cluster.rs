@@ -637,7 +637,7 @@ async fn boot_cluster_host(
     cfg.daemon.token = Some(u64::from(host));
     cfg.daemon.control_socket = Some(PathBuf::from(SocketAddr::new(ip, CONTROL).to_string()));
     cfg.daemon.tenants_dir = Some(root.join("tenants"));
-    cfg.daemon.events_poll_ms = Some(200);
+    cfg.daemon.events_poll_ms = Some(2000);
     cfg.bucket.url = Some("memory:///cells".to_owned());
     cfg.bucket.zstd_level = Some(if config.compress_segments { 1 } else { 0 });
     cfg.bucket.defer_warm = config.defer_warm;

@@ -759,7 +759,12 @@ impl PeerWalReplicator {
                 } else {
                     match &mut g.ctrl {
                         Ctrl::Handoff { need_cold, cas_issued, .. } => {
-                            if self.cold.current() >= *need_cold {
+                            let cold = self.cold.current();
+                            let lag = need_cold.saturating_sub(cold);
+                            bucket_cell::buggify::probe("peer_wal.handoff_wait_check");
+                            bucket_cell::buggify::probe_max("peer_wal.handoff_cold_lag", lag);
+                            bucket_cell::buggify::sometimes("peer_wal.handoff_under_lag", lag > 0);
+                            if cold >= *need_cold {
                                 *cas_issued = true;
                                 WaitStep::Ready
                             } else {
@@ -885,6 +890,10 @@ impl PeerWalReplicator {
         };
         // Rule `failover_waits_cold_ack` / `upload_before_clear`: wait until S3 holds everything
         // ever ACKed on `failed_peer` (aborting early if `detach_and_close` takes over shutdown).
+        let lag = target_cold.saturating_sub(self.cold.current());
+        bucket_cell::buggify::probe("peer_wal.failover_entered");
+        bucket_cell::buggify::probe_max("peer_wal.failover_cold_lag", lag);
+        bucket_cell::buggify::sometimes("peer_wal.failover_under_lag", lag > 0);
         (self.urge_upload)(target_cold);
         if !self.wait_cold_or_closing(target_cold).await {
             return;

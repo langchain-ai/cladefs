@@ -49,6 +49,7 @@ pub fn fuzz_config(name: &str, seeds: Vec<Vec<u8>>, default_smoke_iters: usize) 
         .heap_limit_bytes(512 * 1024 * 1024)
         .input_timeout(Duration::from_secs(60))
         .record_layout(tape::HEADER_LEN, tape::RECORD_LEN)
+        .dictionary(corpus::op_dictionary())
         .seeds(seeds);
     if std::env::var_os("CLADEFS_FUZZ_SECS").is_none()
         && std::env::var_os("CLADEFS_FUZZ_ITERS").is_none()

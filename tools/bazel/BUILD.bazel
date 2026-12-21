@@ -81,6 +81,22 @@ config_setting(
 )
 
 config_setting(
+    name = "fuzz_with_madsim",
+    flag_values = {
+        ":fuzz": "true",
+        ":madsim": "true",
+    },
+)
+
+config_setting(
+    name = "fuzz_without_madsim",
+    flag_values = {
+        ":fuzz": "true",
+        ":madsim": "false",
+    },
+)
+
+config_setting(
     name = "failpoints_enabled",
     flag_values = {":failpoints": "true"},
 )

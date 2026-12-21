@@ -350,7 +350,7 @@ pub fn encode_schedule(schedule: &Schedule) -> Vec<u8> {
     out
 }
 
-fn encode_op(op: Op) -> [u8; RECORD_LEN] {
+pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
     let h = |host: u8| host.saturating_sub(1);
     let tag = op.tag();
     let kind_idx = |k: SimCellKind| match k {

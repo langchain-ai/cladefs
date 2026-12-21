@@ -62,7 +62,19 @@ _FUZZ_CFG_FLAGS = select({
 })
 
 _FUZZ_SANCOV_FLAGS = select({
-    "//tools/bazel:fuzz_enabled": [
+    # Structured MadSim schedules (`--config=madsim`) use 8-bit SanCov edge counters + protocol
+    # `StateTrace` / `MaxFrontier` rather than raw byte-level CmpLog; omitting `trace-compares`
+    # removes ~20% external comparison-hook overhead across Tokio/Tonic/MadSim/cladefs while
+    # preserving 100% of edge coverage.
+    "//tools/bazel:fuzz_with_madsim": [
+        "--cfg=fuzz",
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+    ],
+    # Non-madsim parser/wire fuzz targets (`--config=fuzz`) keep full CmpLog (`trace-compares`).
+    "//tools/bazel:fuzz_without_madsim": [
         "--cfg=fuzz",
         "-Cpasses=sancov-module",
         "-Cllvm-args=-sanitizer-coverage-level=3",

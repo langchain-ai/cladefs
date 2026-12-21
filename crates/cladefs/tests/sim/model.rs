@@ -24,19 +24,48 @@ pub struct BlockSpec {
 impl BlockSpec {
     pub fn bytes(&self) -> Vec<u8> {
         let mut out = vec![0u8; self.len];
-        let mut state = self
+        let seed = self
             .cell
             .wrapping_mul(0x9e37_79b9_7f4a_7c15)
             ^ self.sequence.wrapping_mul(0xbf58_476d_1ce4_e5b9)
             ^ u64::from(self.salt).wrapping_mul(0x94d0_49bb_1331_11eb)
             ^ (self.len as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
-        for chunk in out.chunks_exact_mut(8) {
-            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-            let mut z = state;
+        // 4-way unrolled independent SplitMix64 lanes so large 4 MiB extents fill at memory
+        // bandwidth instead of stalling on serial loop-carried dependency chains.
+        let mut s0 = seed.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut s1 = seed.wrapping_add(0x3c6e_f372_fe94_f82a);
+        let mut s2 = seed.wrapping_add(0xdaa6_6d2c_7de2_743f);
+        let mut s3 = seed.wrapping_add(0x78dd_e6e5_fd2f_f054);
+        const STEP: u64 = 0x9e37_79b9_7f4a_7c15u64.wrapping_mul(4);
+        let mut chunks = out.chunks_exact_mut(32);
+        for chunk in &mut chunks {
+            let mut z0 = s0;
+            let mut z1 = s1;
+            let mut z2 = s2;
+            let mut z3 = s3;
+            s0 = s0.wrapping_add(STEP);
+            s1 = s1.wrapping_add(STEP);
+            s2 = s2.wrapping_add(STEP);
+            s3 = s3.wrapping_add(STEP);
+            z0 = (z0 ^ (z0 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z1 = (z1 ^ (z1 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z2 = (z2 ^ (z2 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z3 = (z3 ^ (z3 >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z0 = (z0 ^ (z0 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z1 = (z1 ^ (z1 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z2 = (z2 ^ (z2 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z3 = (z3 ^ (z3 >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            chunk[0..8].copy_from_slice(&(z0 ^ (z0 >> 31)).to_le_bytes());
+            chunk[8..16].copy_from_slice(&(z1 ^ (z1 >> 31)).to_le_bytes());
+            chunk[16..24].copy_from_slice(&(z2 ^ (z2 >> 31)).to_le_bytes());
+            chunk[24..32].copy_from_slice(&(z3 ^ (z3 >> 31)).to_le_bytes());
+        }
+        for chunk in chunks.into_remainder().chunks_exact_mut(8) {
+            let mut z = s0;
+            s0 = s0.wrapping_add(0x9e37_79b9_7f4a_7c15);
             z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
             z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-            z ^= z >> 31;
-            chunk.copy_from_slice(&z.to_le_bytes());
+            chunk.copy_from_slice(&(z ^ (z >> 31)).to_le_bytes());
         }
         out
     }

@@ -275,32 +275,76 @@ impl<'a> ProtocolObserver<'a> {
         if step.outcome == Outcome::Skipped {
             self.report.ops_skipped = self.report.ops_skipped.saturating_add(1);
             stat.1 = stat.1.saturating_add(1);
-        } else {
-            self.report.ops_effective = self.report.ops_effective.saturating_add(1);
-            stat.0 = stat.0.saturating_add(1);
-            self.report.ops_executed.insert(op.tag());
-            match step.outcome {
-                Outcome::Refused(_) | Outcome::WalHeldRefused => {
-                    self.report.ops_refused = self.report.ops_refused.saturating_add(1);
-                }
-                Outcome::Failed { .. } | Outcome::GaveUp => {
-                    self.report.ops_failed = self.report.ops_failed.saturating_add(1);
-                }
-                Outcome::Done
-                | Outcome::Skipped
-                | Outcome::Committed { .. }
-                | Outcome::Forked { .. } => {}
+            // Signal-pure StateTrace (`libvoidstar`/Falsum discipline): never emit state tuples
+            // or transitions for `Outcome::Skipped` no-ops, which otherwise flood `StateMap` with
+            // rarity-1 noise and dilute genuinely rare protocol milestones.
+            return;
+        }
+        self.report.ops_effective = self.report.ops_effective.saturating_add(1);
+        stat.0 = stat.0.saturating_add(1);
+        self.report.ops_executed.insert(op.tag());
+        match step.outcome {
+            Outcome::Refused(_) | Outcome::WalHeldRefused => {
+                self.report.ops_refused = self.report.ops_refused.saturating_add(1);
             }
+            Outcome::Failed { .. } | Outcome::GaveUp => {
+                self.report.ops_failed = self.report.ops_failed.saturating_add(1);
+            }
+            Outcome::Done
+            | Outcome::Skipped
+            | Outcome::Committed { .. }
+            | Outcome::Forked { .. } => {}
         }
         if let Some(after) = step.after {
             self.report.wal_phases.insert(after.wal_phase);
         }
-        self.trace.observe(("step", step));
-        if let Some(prev) = self.last.replace(step) {
-            self.trace.observe_transition(
-                (prev.op_tag, prev.outcome, prev.faults.bucket, prev.faults.down_hosts > 0),
-                (step.op_tag, step.outcome, step.faults.bucket, step.faults.down_hosts > 0),
-            );
+        // Compact, high-signal protocol observations (Antithesis/Falsum discipline):
+        // Avoid Cartesian `(prev_op, curr_op)` pairs across 52 op tags (which explode to millions
+        // of trivial tuples and bloat the corpus to >50% admission). Instead observe:
+        // 1. `(op_tag, outcome)` — every distinct operation outcome reached;
+        // 2. `(op_tag, fault_flags)` — effective ops executed under active faults;
+        // 3. `after` cell abstract state under fault regime;
+        // 4. `before -> after` transitions ONLY when the cell's abstract state actually changed.
+        let blackholed = step.faults.bucket == BucketFaultLevel::BlackHole;
+        let has_down = step.faults.down_hosts > 0;
+        self.trace.observe(("op_outcome", step.op_tag, step.outcome));
+        if blackholed || has_down || step.faults.net_partitioned || step.faults.disk_faults {
+            self.trace.observe((
+                "op_under_fault",
+                step.op_tag,
+                blackholed,
+                has_down,
+                step.faults.net_partitioned,
+                step.faults.disk_faults,
+            ));
+        }
+        if let Some(after) = step.after {
+            self.trace.observe(("cell_state", after, blackholed, has_down));
+            if let Some(before) = step.before
+                && before != after
+            {
+                self.trace.observe_transition(
+                    (before.wal_phase, before.bits & 0x3f),
+                    (after.wal_phase, after.bits & 0x3f, blackholed, has_down),
+                );
+            }
+        }
+        let _ = self.last.replace(step);
+    }
+
+    /// Forwards production `bucket_cell::buggify` probes, `probe_max` watermarks, and `sometimes!`
+    /// evaluations collected since the previous step into `fuzz_engine::StateTrace` at the current
+    /// step index.
+    pub fn drain_production_guidance(&mut self) {
+        let (counts, max_values, sometimes) = bucket_cell::buggify::drain_guidance();
+        for (name, count) in counts {
+            self.trace.observe_probe(("prod_probe", name), count);
+        }
+        for (name, val) in max_values {
+            self.trace.observe_max(("prod_max", name), val);
+        }
+        for (id, _reached, passed) in sometimes {
+            self.trace.observe_sometimes(id, passed);
         }
     }
 }

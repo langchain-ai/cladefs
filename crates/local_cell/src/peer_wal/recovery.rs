@@ -163,6 +163,10 @@ pub fn stage_recovered_records<D: Dir>(
         }
         verified_logs.push((seg_num, assembled));
     }
+    bucket_cell::buggify::probe("peer_wal.recovery_staged");
+    bucket_cell::buggify::probe_max("peer_wal.recovery_segments", verified_logs.len() as u64);
+    bucket_cell::buggify::probe_max("peer_wal.recovery_own_extents", own_extents.len() as u64);
+    bucket_cell::buggify::sometimes("peer_wal.recovery_with_own_extents", !own_extents.is_empty());
 
     // Verify contiguity with object storage (`cold_acked`): refuse a gap between S3 and the peer.
     if let Some(first_epoch) = first_commit_epoch {

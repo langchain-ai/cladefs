@@ -140,6 +140,21 @@ impl Dictionary {
         }
         Some(self.tokens[rng.below(self.tokens.len())].as_slice())
     }
+
+    pub fn has_exact_len(&self, exact_len: usize) -> bool {
+        self.tokens.iter().any(|t| t.len() == exact_len)
+    }
+
+    /// Picks a dictionary token whose exact byte length equals `exact_len` (so fixed-width
+    /// schedule-record templates are never drowned out by 2/4/8-byte CmpLog constants).
+    pub fn choose_exact_len<'a>(&'a self, exact_len: usize, rng: &mut Rng) -> Option<&'a [u8]> {
+        let count = self.tokens.iter().filter(|t| t.len() == exact_len).count();
+        if count == 0 {
+            return None;
+        }
+        let target = rng.below(count);
+        self.tokens.iter().filter(|t| t.len() == exact_len).nth(target).map(Vec::as_slice)
+    }
 }
 
 /// Generates direct input-to-state (I2S) replacement candidates from a CmpLog trace.
@@ -207,6 +222,325 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return None;
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Explicit record-mutation operators tracked with MOpt-style adaptive win-rate weighting
+/// (adapted from Falsum's `MutOp` scheduler).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RecordMutOp {
+    /// Append or insert a canonical record from the dictionary after the locked prefix.
+    AppendDict,
+    /// Append or insert a fresh random record after the locked prefix.
+    AppendRandom,
+    /// Mutate one field byte inside a suffix record (or `buggify_salt` in header bytes `8..10`).
+    MutateSuffixField,
+    /// Swap two records (preserving locked prefix when locked).
+    SwapRecords,
+    /// Keep the parent's prefix and splice in the suffix of another corpus entry.
+    SpliceSuffix,
+    /// Duplicate an existing record into the suffix.
+    DuplicateRecord,
+    /// Delete a record in the suffix (or anywhere when unlocked).
+    DeleteRecord,
+    /// Mutate header bytes (topology, fault mode, seed).
+    MutateHeader,
+    /// Rare unaligned raw byte havoc fallback.
+    ByteHavoc,
+}
+
+impl RecordMutOp {
+    pub const ALL: &'static [Self] = &[
+        Self::AppendDict,
+        Self::AppendRandom,
+        Self::MutateSuffixField,
+        Self::SwapRecords,
+        Self::SpliceSuffix,
+        Self::DuplicateRecord,
+        Self::DeleteRecord,
+        Self::MutateHeader,
+        Self::ByteHavoc,
+    ];
+
+    const fn index(self) -> usize {
+        match self {
+            Self::AppendDict => 0,
+            Self::AppendRandom => 1,
+            Self::MutateSuffixField => 2,
+            Self::SwapRecords => 3,
+            Self::SpliceSuffix => 4,
+            Self::DuplicateRecord => 5,
+            Self::DeleteRecord => 6,
+            Self::MutateHeader => 7,
+            Self::ByteHavoc => 8,
+        }
+    }
+}
+
+/// MOpt-style sliding-window adaptive weights over [`RecordMutOp`].
+#[derive(Clone, Debug)]
+pub struct RecordOpStats {
+    attempts: [f64; 9],
+    wins: [f64; 9],
+    total_attempts: u64,
+}
+
+impl Default for RecordOpStats {
+    fn default() -> Self {
+        Self { attempts: [0.0; 9], wins: [0.0; 9], total_attempts: 0 }
+    }
+}
+
+impl RecordOpStats {
+    /// Picks a mutation operator weighted by smoothed recent win rate, keeping a floor on every
+    /// enabled operator and boosting prefix-extending ops when `prefix_locked` is true.
+    pub fn pick(&self, prefix_locked: bool, has_dict: bool, rng: &mut Rng) -> RecordMutOp {
+        let mut weights = [0.0f64; 9];
+        let mut total = 0.0f64;
+        for &op in RecordMutOp::ALL {
+            if op == RecordMutOp::AppendDict && !has_dict {
+                continue;
+            }
+            if prefix_locked && matches!(op, RecordMutOp::MutateHeader | RecordMutOp::ByteHavoc) {
+                continue;
+            }
+            let idx = op.index();
+            let rate = (self.wins[idx] + 1.0) / (self.attempts[idx] + 4.0);
+            let floor = match op {
+                RecordMutOp::AppendDict if prefix_locked => 0.35,
+                RecordMutOp::AppendDict => 0.20,
+                RecordMutOp::AppendRandom | RecordMutOp::MutateSuffixField => 0.12,
+                RecordMutOp::ByteHavoc => 0.03,
+                _ => 0.05,
+            };
+            let w = rate.max(floor);
+            weights[idx] = w;
+            total += w;
+        }
+        let mut at = (rng.next_u64() as f64 / u64::MAX as f64) * total;
+        let mut chosen = RecordMutOp::AppendRandom;
+        for &op in RecordMutOp::ALL {
+            let w = weights[op.index()];
+            if w <= 0.0 {
+                continue;
+            }
+            chosen = op;
+            if at < w {
+                break;
+            }
+            at -= w;
+        }
+        chosen
+    }
+
+    pub fn record(&mut self, op: RecordMutOp, won: bool) {
+        let idx = op.index();
+        self.attempts[idx] += 1.0;
+        if won {
+            self.wins[idx] += 1.0;
+        }
+        self.total_attempts += 1;
+        // Periodic exponential decay every 256 trials so weights adapt across search phases.
+        if self.total_attempts.is_multiple_of(256) {
+            for a in &mut self.attempts {
+                *a *= 0.5;
+            }
+            for w in &mut self.wins {
+                *w *= 0.5;
+            }
+        }
+    }
+}
+
+fn mutate_byte_in_place(byte: &mut u8, rng: &mut Rng) {
+    match rng.below(4) {
+        0 => *byte ^= 1u8 << rng.below(8),
+        1 => *byte = INTERESTING_8[rng.below(INTERESTING_8.len())],
+        2 => *byte = byte.wrapping_add(1 + rng.below(15) as u8),
+        _ => *byte = rng.byte(),
+    }
+}
+
+/// Applies one guided [`RecordMutOp`] to `buf`, preserving `header_bytes + lock_prefix * record_bytes`
+/// intact when `lock_prefix > 0` (Antithesis/Falsum prefix-preserving tail branching).
+#[allow(clippy::too_many_arguments)]
+pub fn mutate_records_guided(
+    buf: &mut Vec<u8>,
+    other: Option<&[u8]>,
+    dict: &Dictionary,
+    header_bytes: usize,
+    record_bytes: usize,
+    max_len: usize,
+    lock_prefix: usize,
+    op: RecordMutOp,
+    rng: &mut Rng,
+) {
+    if record_bytes == 0 || max_len < header_bytes {
+        mutate(buf, other, dict, max_len, rng);
+        return;
+    }
+    if op == RecordMutOp::ByteHavoc {
+        mutate(buf, other, dict, max_len, rng);
+        return;
+    }
+    if buf.len() < header_bytes {
+        buf.resize(header_bytes, 0);
+        for byte in buf.iter_mut() {
+            *byte = rng.byte();
+        }
+    }
+    let tail = buf.len() - header_bytes;
+    let rem = tail % record_bytes;
+    if rem != 0 {
+        buf.truncate(buf.len() - rem);
+    }
+    let max_records = (max_len - header_bytes) / record_bytes;
+    let count = (buf.len() - header_bytes) / record_bytes;
+    let locked = lock_prefix.min(count);
+
+    // When locked at a prefix, 1..=2 stacked suffix mutations explore deeper multi-step tails
+    // without scrambling the prefix that reached the frontier.
+    let rounds = if locked > 0 && matches!(op, RecordMutOp::AppendDict | RecordMutOp::AppendRandom)
+    {
+        1 + rng.below(2)
+    } else {
+        1
+    };
+
+    for _ in 0..rounds {
+        let count = (buf.len() - header_bytes) / record_bytes;
+        let locked = lock_prefix.min(count);
+        let suffix_len = count - locked;
+        match op {
+            RecordMutOp::AppendDict => {
+                let mut rec = Vec::with_capacity(record_bytes);
+                if let Some(tok) = dict.choose_exact_len(record_bytes, rng) {
+                    rec.extend_from_slice(tok);
+                    // Occasionally vary one non-tag argument byte so dictionary templates cover
+                    // distinct hosts/cells/salts while preserving the op variant.
+                    if record_bytes > 1 && rng.below(4) == 0 {
+                        let field = 1 + rng.below(record_bytes - 1);
+                        mutate_byte_in_place(&mut rec[field], rng);
+                    }
+                } else {
+                    for _ in 0..record_bytes {
+                        rec.push(rng.byte());
+                    }
+                }
+                // Keep schedules concise and fast: insert/append up to 18 records, otherwise
+                // overwrite an existing suffix record so execution speed stays high.
+                let soft_cap = max_records.min(18);
+                if count < soft_cap || suffix_len == 0 && count < max_records {
+                    let insert_at = locked + rng.below(suffix_len + 1);
+                    let pos = header_bytes + insert_at * record_bytes;
+                    buf.splice(pos..pos, rec);
+                } else if suffix_len > 0 {
+                    let replace_at = locked + rng.below(suffix_len);
+                    let pos = header_bytes + replace_at * record_bytes;
+                    buf[pos..pos + record_bytes].copy_from_slice(&rec);
+                }
+            }
+            RecordMutOp::AppendRandom => {
+                let mut rec = Vec::with_capacity(record_bytes);
+                for _ in 0..record_bytes {
+                    rec.push(rng.byte());
+                }
+                let soft_cap = max_records.min(18);
+                if count < soft_cap || suffix_len == 0 && count < max_records {
+                    let insert_at = locked + rng.below(suffix_len + 1);
+                    let pos = header_bytes + insert_at * record_bytes;
+                    buf.splice(pos..pos, rec);
+                } else if suffix_len > 0 {
+                    let replace_at = locked + rng.below(suffix_len);
+                    let pos = header_bytes + replace_at * record_bytes;
+                    buf[pos..pos + record_bytes].copy_from_slice(&rec);
+                }
+            }
+            RecordMutOp::MutateSuffixField => {
+                // 25% of the time when header >= 6, perturb only the buggify_salt bytes (4..6)
+                // to explore alternate BUGGIFY interleavings from the exact same prefix!
+                if header_bytes >= 6 && rng.below(4) == 0 {
+                    let idx = 4 + rng.below(2);
+                    mutate_byte_in_place(&mut buf[idx], rng);
+                } else if suffix_len > 0 {
+                    let rec = locked + rng.below(suffix_len);
+                    let field = rng.below(record_bytes);
+                    let idx = header_bytes + rec * record_bytes + field;
+                    mutate_byte_in_place(&mut buf[idx], rng);
+                } else if count < max_records {
+                    // Nothing in suffix yet: append one dictionary/random record instead of no-op.
+                    let mut rec = Vec::with_capacity(record_bytes);
+                    if let Some(tok) = dict.choose_exact_len(record_bytes, rng) {
+                        rec.extend_from_slice(tok);
+                    } else {
+                        for _ in 0..record_bytes {
+                            rec.push(rng.byte());
+                        }
+                    }
+                    buf.extend_from_slice(&rec);
+                }
+            }
+            RecordMutOp::SwapRecords => {
+                let lo = if suffix_len >= 2 { locked } else { 0 };
+                let span = count - lo;
+                if span >= 2 {
+                    let a = lo + rng.below(span);
+                    let mut b = lo + rng.below(span - 1);
+                    if b >= a {
+                        b += 1;
+                    }
+                    let start_a = header_bytes + a * record_bytes;
+                    let start_b = header_bytes + b * record_bytes;
+                    for offset in 0..record_bytes {
+                        buf.swap(start_a + offset, start_b + offset);
+                    }
+                }
+            }
+            RecordMutOp::SpliceSuffix => {
+                if let Some(other) = other
+                    && other.len() >= header_bytes + record_bytes
+                {
+                    let other_count = (other.len() - header_bytes) / record_bytes;
+                    let split_a = locked + rng.below(suffix_len + 1);
+                    let split_b = rng.below(other_count);
+                    buf.truncate(header_bytes + split_a * record_bytes);
+                    let take_recs =
+                        (other_count - split_b).min(max_records.saturating_sub(split_a));
+                    let start_b = header_bytes + split_b * record_bytes;
+                    buf.extend_from_slice(&other[start_b..start_b + take_recs * record_bytes]);
+                }
+            }
+            RecordMutOp::DuplicateRecord if count > 0 && count < max_records => {
+                let src_idx = rng.below(count);
+                let src = header_bytes + src_idx * record_bytes;
+                let rec = buf[src..src + record_bytes].to_vec();
+                let dst_idx = locked + rng.below(suffix_len + 1);
+                let dst = header_bytes + dst_idx * record_bytes;
+                buf.splice(dst..dst, rec);
+            }
+            RecordMutOp::DeleteRecord => {
+                if suffix_len > 0 && count > 1 {
+                    let rec = locked + rng.below(suffix_len);
+                    let start = header_bytes + rec * record_bytes;
+                    buf.drain(start..start + record_bytes);
+                } else if locked == 0 && count > 1 {
+                    let rec = rng.below(count);
+                    let start = header_bytes + rec * record_bytes;
+                    buf.drain(start..start + record_bytes);
+                }
+            }
+            RecordMutOp::MutateHeader if header_bytes > 0 => {
+                let flips = 1 + rng.below(2);
+                for _ in 0..flips {
+                    let idx = rng.below(header_bytes);
+                    mutate_byte_in_place(&mut buf[idx], rng);
+                }
+            }
+            _ => {}
+        }
+    }
+    if buf.len() > max_len {
+        buf.truncate(max_len);
+    }
 }
 
 /// Structure-preserving mutation for byte tapes organized as a fixed-size header followed by

@@ -59,6 +59,64 @@ fn default_completes_commit() -> bool {
     true
 }
 
+/// Fast `bincode`-identical byte-slice serde helper (`serialize_bytes` / `deserialize_byte_buf`)
+/// so `bincode` copies byte buffers in one `memcpy` instead of calling `serialize_u8` + `limit`
+/// checks per byte (which was 4M iterations per 4 MiB own extent).
+mod bincode_bytes {
+    use serde::{Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_bytes(bytes)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        struct Visitor;
+        impl serde::de::Visitor<'_> for Visitor {
+            type Value = Vec<u8>;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("byte buffer")
+            }
+            fn visit_bytes<E: serde::de::Error>(self, v: &[u8]) -> Result<Vec<u8>, E> {
+                Ok(v.to_vec())
+            }
+            fn visit_byte_buf<E: serde::de::Error>(self, v: Vec<u8>) -> Result<Vec<u8>, E> {
+                Ok(v)
+            }
+        }
+        d.deserialize_byte_buf(Visitor)
+    }
+}
+
+/// Fast `bincode`-identical serde helper for `Vec<(u64, Vec<u8>)>` using [`bincode_bytes`] for
+/// each extent's payload while keeping the exact wire format (`u64` len + `(u64, u64 len, bytes)`).
+mod bincode_own_extents {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeSeq};
+
+    #[derive(Serialize)]
+    struct EntryRef<'a>(u64, #[serde(with = "super::bincode_bytes")] &'a [u8]);
+
+    #[derive(Deserialize)]
+    struct EntryOwned(u64, #[serde(with = "super::bincode_bytes")] Vec<u8>);
+
+    pub(super) fn serialize<S: Serializer>(
+        entries: &[(u64, Vec<u8>)],
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        let mut seq = s.serialize_seq(Some(entries.len()))?;
+        for (seq_num, bytes) in entries {
+            seq.serialize_element(&EntryRef(*seq_num, bytes))?;
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Vec<(u64, Vec<u8>)>, D::Error> {
+        let items = Vec::<EntryOwned>::deserialize(d)?;
+        Ok(items.into_iter().map(|EntryOwned(seq, bytes)| (seq, bytes)).collect())
+    }
+}
+
 /// One replicated flush payload shipped from writer `W` to backup peer `B1`.
 ///
 /// All data bytes are already encrypted and MAC-authenticated under the cell's DEK; the backup
@@ -71,11 +129,14 @@ pub struct ReplicaRecord {
     pub segment: u64,
     /// Optional 4 KiB segment log header (`wal::LOG_RECORDS`), populated on the first record of a
     /// segment so a recovering taker can reconstruct `logs/<cell>/<seg>` from scratch.
+    #[serde(with = "bincode_bytes")]
     pub log_header: Vec<u8>,
     /// Exact encrypted, salted, MAC-authenticated `wal::framed(&LogRecord { runs: Runs::Held(..) })`
     /// bytes.
+    #[serde(with = "bincode_bytes")]
     pub framed_record: Vec<u8>,
     /// Any own-extent `(sequence, framed_bytes)` written by commits in this flush.
+    #[serde(with = "bincode_own_extents")]
     pub own_extents: Vec<(u64, Vec<u8>)>,
     /// Whether this record completes `commit_seq` (`true` for normal commits and the final fragment
     /// of a commit spanning segments; `false` for non-final `continued` fragments so
@@ -1319,5 +1380,32 @@ mod tests {
             assert!(!store.is_disconnected(cell, 1));
             assert!(store.orphaned_since(Duration::ZERO).is_empty());
         });
+    }
+
+    #[test]
+    fn replica_record_bincode_bytes_matches_legacy_vec_wire_format() {
+        #[derive(Serialize)]
+        struct LegacyReplicaRecord {
+            commit_seq: u64,
+            segment: u64,
+            log_header: Vec<u8>,
+            framed_record: Vec<u8>,
+            own_extents: Vec<(u64, Vec<u8>)>,
+            completes_commit: bool,
+        }
+        let rec = sample_record(42, 3);
+        let legacy = LegacyReplicaRecord {
+            commit_seq: rec.commit_seq,
+            segment: rec.segment,
+            log_header: rec.log_header.clone(),
+            framed_record: rec.framed_record.clone(),
+            own_extents: rec.own_extents.clone(),
+            completes_commit: rec.completes_commit,
+        };
+        let fast_bytes = bincode::serialize(&rec).unwrap();
+        let legacy_bytes = bincode::serialize(&legacy).unwrap();
+        assert_eq!(fast_bytes, legacy_bytes);
+        let decoded: ReplicaRecord = bincode::deserialize(&legacy_bytes).unwrap();
+        assert_eq!(decoded, rec);
     }
 }

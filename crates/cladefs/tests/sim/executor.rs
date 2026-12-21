@@ -49,6 +49,7 @@ const BASE_CELL_CAP: u64 = 16 << 20;
 const LARGE_CELL_CAP: u64 = 64 << 20;
 const MAX_CELLS: usize = 6;
 const MAX_READERS: usize = 4;
+const MAX_LARGE_EXTENTS_PER_SCHEDULE: usize = 6;
 
 /// Ensures thread-local `host_fs` and `node_local` maps are cleaned even if an iteration panics.
 struct ThreadStateCleanup;
@@ -100,6 +101,7 @@ pub fn run_schedule_with_rules(
         bucket_cell::buggify::disable();
     }
     let _ = bucket_cell::buggify::violations();
+    let _ = bucket_cell::buggify::drain_guidance();
 
     let mut cfg = madsim::Config::default();
     cfg.net.packet_loss_rate = 0.0;
@@ -130,6 +132,7 @@ struct ExecCtx {
     nvme_latency_on: bool,
     granted_tenants: BTreeSet<(u8, u64)>,
     collector_holder: u64,
+    large_extents_written: usize,
 }
 
 impl ExecCtx {
@@ -436,6 +439,50 @@ impl ExecCtx {
             &op,
             StepObservation { op_tag: op.tag(), outcome, before, after, faults },
         );
+        self.observer().drain_production_guidance();
+
+        // Continuous Antithesis/Falsum numeric guidance watermarks & `sometimes!` goals so the
+        // frontier climbs toward high-risk compound states even from a 1-op cold start.
+        if outcome != Outcome::Skipped
+            && let Some(idx) = target_cell
+            && let Some(cell) = self.model.cells.get(idx)
+        {
+            let wal_dirty = (cell.wal_durable.len() + cell.wal_freed.len()) as u64;
+            let large_wal = cell
+                .wal_durable
+                .values()
+                .filter(|s| s.len >= super::ops::WriteSize::LargeExtent.byte_len())
+                .count() as u64;
+            let local_dirty = (cell.ordered_pending.len() + cell.ordered_freed.len()) as u64;
+            let unsure = cell.unsure.len() as u64;
+            let blackholed = self.bucket_fault_level == BucketFaultLevel::BlackHole;
+
+            self.observer_trace.observe_max("sim.wal_dirty_extents", wal_dirty);
+            if blackholed {
+                self.observer_trace.observe_max("sim.wal_dirty_under_blackhole", wal_dirty);
+                self.observer_trace.observe_max("sim.local_dirty_under_blackhole", local_dirty);
+                self.observer_trace.observe_max("sim.large_wal_under_blackhole", large_wal);
+            }
+            self.observer_trace.observe_max("sim.large_wal_extents", large_wal);
+            self.observer_trace.observe_max("sim.unsure_extents", unsure);
+            if cell.is_wal() {
+                self.observer_trace.observe_sometimes(
+                    "sim.wal_large_extent_under_blackhole",
+                    blackholed && large_wal > 0,
+                );
+                self.observer_trace.observe_sometimes(
+                    "sim.wal_writer_lost_with_dirty",
+                    cell.wal.phase == WalPhase::WriterLostLocal && wal_dirty > 0,
+                );
+                self.observer_trace.observe_sometimes(
+                    "sim.wal_backup_draining_with_dirty",
+                    cell.wal.phase == WalPhase::BackupDraining && wal_dirty > 0,
+                );
+            }
+            if !cell.ordered_freed.is_empty() && blackholed {
+                self.observer_trace.observe_sometimes("sim.free_under_blackhole", true);
+            }
+        }
     }
 
     async fn exec_op(&mut self, op: Op, target_cell: Option<usize>) -> Outcome {
@@ -638,7 +685,20 @@ impl ExecCtx {
                         }
                         Outcome::refused(&st)
                     }
-                    Err(None) => Outcome::GaveUp,
+                    Err(None) => {
+                        // RPC timed out while still in flight on `dst`: once faults heal it may
+                        // still complete, fencing `old_owner` (and force-dropping WAL if requested).
+                        let c = &mut self.model.cells[idx];
+                        if old_owner != dst {
+                            c.demote_ordered_to_unsure();
+                        }
+                        if force_drop_wal {
+                            c.demote_wal_to_unsure();
+                            c.wal.declared_lost = true;
+                            c.wal.phase = WalPhase::DeclaredLost;
+                        }
+                        Outcome::GaveUp
+                    }
                 }
             }
 
@@ -1309,7 +1369,16 @@ impl ExecCtx {
                 let is_eph = self.model.cells[idx].is_ephemeral();
                 // Ephemeral cells don't upload to bucket — always use Commit::Ordered.
                 let eff_commit = if is_eph { SimCommit::Ordered } else { commit };
-                let count = burst_len.clamp(1, 4);
+                // Bound 4 MiB LargeExtent volume per schedule so repeated mutations cannot fill
+                // the in-memory ObjectStore + MemDir past the 512 MiB per-input fuzz heap cap.
+                let is_large = size == super::ops::WriteSize::LargeExtent;
+                if is_large && self.large_extents_written >= MAX_LARGE_EXTENTS_PER_SCHEDULE {
+                    return Outcome::Skipped;
+                }
+                let count = if is_large { 1 } else { burst_len.clamp(1, 4) };
+                if is_large {
+                    self.large_extents_written = self.large_extents_written.saturating_add(1);
+                }
                 let byte_len = size.byte_len();
                 let node = Cluster::node_handle(self.cluster.host_node(owner));
                 let run_res = node
@@ -1553,16 +1622,21 @@ impl ExecCtx {
                 )
                 .await;
                 if fault_free && self.model.cells[idx].head_durable {
+                    // Observing an `unsure` extent on the live owner proves it is currently
+                    // present/absent on that host, NOT that it has already been uploaded to the
+                    // cold bucket. Settle into `ordered_pending`/`ordered_freed` so subsequent
+                    // reads on this host still check it, while a disk-losing crash before upload
+                    // properly demotes it back to `unsure`.
                     let c = &mut self.model.cells[idx];
                     for (ext, spec) in settled_present {
                         c.unsure.remove(&ext);
-                        c.freed.remove(&ext);
-                        c.durable.insert(ext, spec);
+                        c.ordered_freed.remove(&ext);
+                        c.ordered_pending.insert(ext, spec);
                     }
                     for ext in settled_absent {
                         c.unsure.remove(&ext);
-                        c.durable.remove(&ext);
-                        c.freed.insert(ext);
+                        c.ordered_pending.remove(&ext);
+                        c.ordered_freed.insert(ext);
                     }
                 }
                 if had_open {
@@ -2182,6 +2256,38 @@ impl ExecCtx {
                     Ok(Ok(_)) => {
                         self.model.cells[idx].deleted = true;
                         self.model.cells[idx].shredded = true;
+                        // Cryptographic erasure destroys `cell_id`'s KEK, halting any pinned
+                        // version readers of `cell_id` (and rendering extents with `ext.cell ==
+                        // cell_id` unreadable with `EACCES` in forks too).
+                        let mut kept_readers = Vec::with_capacity(self.live_readers.len());
+                        for lr in self.live_readers.drain(..) {
+                            let affected = lr.meta.cell_id == cell_id
+                                || lr.meta.expected_durable.keys().any(|e| e.cell == cell_id)
+                                || lr.meta.expected_unsure.keys().any(|e| e.cell == cell_id);
+                            if affected {
+                                let node = Cluster::node_handle(self.cluster.host_node(lr.meta.host));
+                                let g = lr.guest;
+                                let _ = node.spawn(async move { g.close() }).await;
+                            } else {
+                                kept_readers.push(lr);
+                            }
+                        }
+                        self.live_readers = kept_readers;
+                        self.model.readers.retain(|r| {
+                            r.cell_id != cell_id
+                                && !r.expected_durable.keys().any(|e| e.cell == cell_id)
+                                && !r.expected_unsure.keys().any(|e| e.cell == cell_id)
+                        });
+                        for c in &mut self.model.cells {
+                            c.durable.retain(|e, _| e.cell != cell_id);
+                            c.wal_durable.retain(|e, _| e.cell != cell_id);
+                            c.ordered_pending.retain(|e, _| e.cell != cell_id);
+                            c.unsure.retain(|e, _| e.cell != cell_id);
+                            for v in &mut c.versions {
+                                v.durable.retain(|e, _| e.cell != cell_id);
+                                v.unsure.retain(|e, _| e.cell != cell_id);
+                            }
+                        }
                         self.observer().milestone("cell_shredded");
                         Outcome::Done
                     }
@@ -2206,13 +2312,30 @@ impl ExecCtx {
                 .await
                 {
                     Ok(Ok(_)) => {
-                        // Halted open cells of `tid` on `h` need reopen before next guest I/O.
+                        // Halted open cells and pinned readers of `tid` on `h` cannot serve
+                        // further requests on their existing handles until reopened.
+                        let mut to_close = Vec::new();
                         for c in &mut self.model.cells {
                             if !c.deleted && c.owner == h && c.tenant == tid {
                                 c.guest_open = false;
-                                self.open_guests.remove(&c.cell);
+                                to_close.push(c.cell);
                             }
                         }
+                        for cid in to_close {
+                            self.close_open_guest_for_cell(cid).await;
+                        }
+                        let mut kept_readers = Vec::with_capacity(self.live_readers.len());
+                        for lr in self.live_readers.drain(..) {
+                            if lr.meta.host == h && lr.meta.tenant == tid {
+                                let node = Cluster::node_handle(self.cluster.host_node(h));
+                                let g = lr.guest;
+                                let _ = node.spawn(async move { g.close() }).await;
+                            } else {
+                                kept_readers.push(lr);
+                            }
+                        }
+                        self.live_readers = kept_readers;
+                        self.model.readers.retain(|r| !(r.host == h && r.tenant == tid));
                         Outcome::Done
                     }
                     Ok(Err(st)) => Outcome::refused(&st),
@@ -2436,7 +2559,10 @@ impl ExecCtx {
                         Outcome::Done
                     }
                     Ok(Err(st)) => Outcome::refused(&st),
-                    Err(_) => Outcome::GaveUp,
+                    Err(_) => {
+                        self.model.cells[idx].demote_ordered_to_unsure();
+                        Outcome::GaveUp
+                    }
                 }
             }
 
@@ -2680,13 +2806,15 @@ impl ExecCtx {
         .await
         {
             Ok(Ok(_)) => {
+                // Live handover transfers the local WAL peer-to-peer to `dst`'s local disk without
+                // necessarily uploading to the cold bucket, so keep `ordered_pending` local rather
+                // than falsely promoting it to cold `durable`.
                 let c = &mut self.model.cells[idx];
                 c.stale_tokens.push(source_token);
                 c.owner = dst;
                 c.token = target_token;
                 c.needs_reopen = false;
                 c.moves = c.moves.saturating_add(1);
-                c.promote_all_to_cold();
                 self.observer().milestone("handover_committed");
                 Outcome::Done
             }
@@ -3048,6 +3176,7 @@ async fn execute_schedule(schedule: Schedule, mut trace: StateTrace) -> (Coverag
                 nvme_latency_on: nvme_latency,
                 granted_tenants: BTreeSet::new(),
                 collector_holder: 1,
+                large_extents_written: 0,
             };
 
             // Wait for initial hosts' control APIs to come online before issuing steps.
@@ -3055,11 +3184,25 @@ async fn execute_schedule(schedule: Schedule, mut trace: StateTrace) -> (Coverag
                 let _ = ctx.connect_on_manager(h).await;
             }
 
-            for op in ops {
+            for (step_idx, op) in ops.into_iter().enumerate() {
+                ctx.observer_trace.set_step(step_idx);
                 ctx.step(op).await;
             }
+            ctx.observer_trace.set_step(ctx.schedule.ops.len());
 
-            ctx.heal_and_verify().await
+            let res = ctx.heal_and_verify().await;
+            let (cluster, report, mut trace) = res;
+            let (counts, max_values, sometimes) = bucket_cell::buggify::drain_guidance();
+            for (name, count) in counts {
+                trace.observe_probe(("prod_probe", name), count);
+            }
+            for (name, val) in max_values {
+                trace.observe_max(("prod_max", name), val);
+            }
+            for (id, _reached, passed) in sometimes {
+                trace.observe_sometimes(id, passed);
+            }
+            (cluster, report, trace)
         })
         .await
         .expect("manager schedule execution task panicked");

@@ -657,3 +657,119 @@ pub fn core_and_config_seeds() -> Vec<Vec<u8>> {
 
     out
 }
+
+/// Canonical 6-byte encoded `Op` templates fed into `FuzzConfig::dictionary` so guided
+/// `RecordMutOp::AppendDict` mutations inject structurally valid high-signal distributed
+/// operations (e.g. `LargeExtent` commits, `GuestFreeCommit`, `BucketFault::BlackHole`,
+/// `DrainHost`, `CrashHost { lose_disk: true }`, `TakeCell`, `ForkCell`, `MigrateEphemeral`)
+/// instead of burning iterations on random unmapped bytes.
+pub fn op_dictionary() -> Vec<Vec<u8>> {
+    let ops = [
+        // Cell creation across modes
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Wal,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: false,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        Op::CreateCell {
+            host: 1,
+            tenant: 0,
+            kind: SimCellKind::Disk,
+            fsync: SimFsync::Ordered,
+            ephemeral: true,
+            large_cap: false,
+            short_upload_interval: false,
+        },
+        // Guest I/O across sizes & durability barriers (including LargeExtent & GuestFreeCommit)
+        Op::GuestOpen { cell_idx: 0 },
+        Op::GuestClose { cell_idx: 0 },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Uploaded,
+            size: WriteSize::Block4K,
+            burst_len: 1,
+            salt: 1,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Ordered,
+            size: WriteSize::Block4K,
+            burst_len: 2,
+            salt: 2,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Ordered,
+            size: WriteSize::MultiPart96K,
+            burst_len: 1,
+            salt: 3,
+        },
+        Op::GuestWriteCommit {
+            cell_idx: 0,
+            commit: SimCommit::Ordered,
+            size: WriteSize::LargeExtent,
+            burst_len: 1,
+            salt: 4,
+        },
+        Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Ordered },
+        Op::GuestFreeCommit { cell_idx: 0, commit: SimCommit::Uploaded },
+        Op::GuestReadVerify { cell_idx: 0 },
+        Op::SyncCell { cell_idx: 0 },
+        // Bucket, network, and host faults + Peer WAL drains/recovery (`pick_host` maps 1..=N
+        // directly to host1..=hostN, so explicit 1, 2, 3 target writer, backup, and 3rd peer).
+        Op::BucketFault { level: BucketFaultLevel::BlackHole },
+        Op::BucketFault { level: BucketFaultLevel::Heavy },
+        Op::BucketFault { level: BucketFaultLevel::Healthy },
+        Op::CrashHost { host: 1, lose_disk: true, restart_now: false },
+        Op::CrashHost { host: 1, lose_disk: false, restart_now: false },
+        Op::CrashHost { host: 2, lose_disk: true, restart_now: false },
+        Op::CrashHost { host: 2, lose_disk: false, restart_now: false },
+        Op::CrashHost { host: 3, lose_disk: true, restart_now: false },
+        Op::RestartHost { host: 1 },
+        Op::RestartHost { host: 2 },
+        Op::DrainHost { host: 2, restart_after: false },
+        Op::DrainHost { host: 3, restart_after: false },
+        Op::DeclareWalLost { cell_idx: 0 },
+        Op::TakeCell { cell_idx: 0, target_host: 1, force_drop_wal: false },
+        Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },
+        Op::TakeCell { cell_idx: 0, target_host: 3, force_drop_wal: false },
+        Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
+        Op::RivalTake { cell_idx: 0, rival_host: 2 },
+        Op::RatchetBucket,
+        Op::AdvanceTime { millis: 500 },
+        Op::AdvanceTime { millis: 1500 },
+        // Versions, forks, GC, ephemeral, handover
+        Op::MakeVersion { cell_idx: 0, keep_last: 2 },
+        Op::ForkCell {
+            cell_idx: 0,
+            ver_idx: 0,
+            target_host: 2,
+            target_tenant: 0,
+            persistent: true,
+            fsync: SimFsync::Wal,
+            warm: false,
+        },
+        Op::CollectPass { cell_idx: 0, one_cell: false, kill_midway: false },
+        Op::MigrateEphemeral { cell_idx: 0, target_host: 2 },
+        Op::HandOverEphemeral { cell_idx: 0 },
+        Op::PrepareEphemeralPromotion { cell_idx: 0 },
+        Op::PromoteEphemeral { cell_idx: 0 },
+        Op::HandoverCell { cell_idx: 0, target_host: 2, action: HandoverAction::PreCopyAndCommit },
+        Op::NetworkFault { kind: NetFaultKind::CutHost { host: 1 } },
+        Op::NetworkFault { kind: NetFaultKind::Heal },
+    ];
+    ops.into_iter().map(|op| tape::encode_op(op).to_vec()).collect()
+}

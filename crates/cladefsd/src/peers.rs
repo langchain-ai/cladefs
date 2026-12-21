@@ -826,12 +826,40 @@ pub(crate) struct Credentials {
 impl Credentials {
     /// The credentials in `dir`, as [`Credentials`] says.
     pub(crate) fn from_dir(dir: &std::path::Path) -> Result<Self, String> {
-        let read = |name: &str| {
-            let path = dir.join(name);
-            // The host's configuration, read once, outside the simulation as its environment is.
-            std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
-        };
-        Self::of(&read("ca.crt")?, &read("peer.crt")?, &read("peer.key")?)
+        #[cfg(madsim)]
+        {
+            // Immutable host-filesystem cache outside the simulation: `Credentials::of` under
+            // madsim discards the PEM bytes, so cache already-validated dirs to avoid repeating
+            // 3 host OS file opens on every simulated host boot while still failing on missing dirs.
+            static VALIDATED_DIRS: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+            > = std::sync::OnceLock::new();
+            let cache = VALIDATED_DIRS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            if let Ok(guard) = cache.lock()
+                && guard.contains(dir)
+            {
+                return Ok(Self {});
+            }
+            let read = |name: &str| {
+                let path = dir.join(name);
+                // The host's configuration, read once, outside the simulation as its environment is.
+                std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
+            };
+            let creds = Self::of(&read("ca.crt")?, &read("peer.crt")?, &read("peer.key")?)?;
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(dir.to_path_buf());
+            }
+            return Ok(creds);
+        }
+        #[cfg(not(madsim))]
+        {
+            let read = |name: &str| {
+                let path = dir.join(name);
+                // The host's configuration, read once, outside the simulation as its environment is.
+                std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
+            };
+            Self::of(&read("ca.crt")?, &read("peer.crt")?, &read("peer.key")?)
+        }
     }
 
     /// The credentials of the CA's certificate `ca`, the host's certificate `cert` and its key
