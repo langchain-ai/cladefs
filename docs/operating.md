@@ -1393,7 +1393,7 @@ emit a single JSON object; otherwise `name value` lines.
 | Tenants, peers & KMS | `grant T [UID [GID]]`, `revoke T`, `set-peers [--bucket URL] [ADDR...]`, `kms reload`, `shred-cell [--bucket URL] T/C`, `forget-tenant-keys T`, `shred-tenant [--bucket URL] T` |
 | Ephemeral cells | `migrate-ephemeral T/C PEER`, `hand-over-ephemeral T/C`, `wait-ephemeral-hand-over [--migration ID] T/C`, `abort-ephemeral-migration T/C`, `prepare-promote-ephemeral [--token N] T/C`, `promote-ephemeral [--token N] T/C`, `abort-promote-ephemeral T/C`, `ephemeral-hosts`, `decommission-host [--none-ok] INCARNATION` |
 | Mounts & exports | `serve-9p [--ro] [--listen ADDR] T/C [VER]`, `stop-9p [--force] T/C [VER]`, `list-9p [--json]`, `mount-9p ...`, `serve-nfs [--ro] [--listen ADDR] T/C [VER]`, `stop-nfs [--force] T/C [VER]`, `list-nfs [--json]`, `mount-nfs ...` |
-| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]` |
+| Bucket admin (no daemon required) | `format-bucket URL [DETAILS]`, `buckets URL`, `formats URL`, `ratchet URL [--storage N]`, `sweep-storage URL [--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json]` |
 
 ## Explaining collection
 
@@ -1474,8 +1474,26 @@ Every persistent on-disk and bucket format family is **frozen** under `formats/<
   opening a bucket for cells (readers and writers alike), every build also checks `metadata.json`'s
   `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` and refuses hard
   (`UnreadableStorageVersions`) if any listed version is outside its readable range.
-  `cladefsctl formats`, `cladefsctl buckets`, and `cladefsctl ratchet` keep working so operators
-  can inspect why a bucket was refused.
+  `cladefsctl formats`, `cladefsctl buckets`, `cladefsctl ratchet`, and `cladefsctl sweep-storage`
+  keep working so operators can inspect why a bucket was refused or upgrade its stored objects.
+- **Rewriting old storage versions (`cladefsctl sweep-storage`):** when a bucket's `storage_versions`
+  lists older versions below `OLDEST_STORAGE` (or you want every stored object brought up to
+  `CURRENT_STORAGE`), ensure all live `cladefsd` daemons serving the bucket are already running a
+  build that supports `CURRENT_STORAGE`, then run the resumable, CAS-fenced sweeper:
+  ```sh
+  cladefsctl sweep-storage s3://ROOT --dry-run    # list objects that would be rewritten, grouped by storage version
+  cladefsctl sweep-storage s3://ROOT              # ratchet to current, rewrite older objects in place, wait 60s to settle, verify & shrink storage_versions
+  cladefsctl sweep-storage s3://ROOT --no-shrink  # ratchet & rewrite without shrinking storage_versions yet
+  ```
+  It runs safely alongside live `cladefsd` daemons, rewrites every object stored below
+  `CURRENT_STORAGE` (including legacy pre-v39 layouts) via conditional puts, waits `--settle-secs`
+  (default `60`, ~3× the daemon gates poll interval; pass `--settle-secs 0` for offline buckets)
+  before running its post-sweep verification pass, and shrinks `metadata.json`'s `storage_versions`
+  only once a post-settle verification pass confirms zero older-version objects remain. If any live
+  daemon on a bucket at `CURRENT_STORAGE - 1` may be partitioned or paused longer than
+  `--settle-secs`, run with `--no-shrink` first and shrink once all daemons have observed
+  `CURRENT_STORAGE` (or restarted). Provide KMS environment variables if the bucket contains legacy
+  checkpoints or framed data objects that need rewriting.
 - **New versions wait for the ratchet, with a two-version write floor (`CURRENT_STORAGE - 1..=CURRENT_STORAGE`):**
   each bucket stores a monotonic ratchet in its `metadata.json` (`storage` version `6..=11`, the
   frozen retired `fxfs` 66, and `storage_versions`: every storage version the bucket may hold

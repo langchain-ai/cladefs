@@ -858,7 +858,7 @@ impl Recovered {
         cell: CellId,
         keys: &bucket_cell::keys::Ring,
         sectors: bool,
-        bucket_storage: Option<u32>,
+        bucket_ratchet: Option<&formats::Ratchet>,
     ) -> Result<(), Error> {
         if self.closing.is_empty() {
             return Ok(());
@@ -903,7 +903,7 @@ impl Recovered {
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
-            let storage = crate::layout::storage_for(|| dir.host(), bucket_storage);
+            let storage = crate::layout::storage_for(|| dir.host(), bucket_ratchet);
             let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
                 &footer,
                 bucket_cell::layout::format_for_storage(storage)?,

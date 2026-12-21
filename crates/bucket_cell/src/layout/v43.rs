@@ -62,7 +62,7 @@ impl From<Record> for super::Record {
 }
 
 impl Record {
-    pub(super) fn for_storage(r: &super::Record, format: u32) -> Self {
+    pub(crate) fn for_storage(r: &super::Record, format: u32) -> Self {
         Self {
             format,
             owner: r.owner,

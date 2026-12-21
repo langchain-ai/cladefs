@@ -602,6 +602,10 @@ mod handoff {
         fn ratchet(&self) -> &formats::Ratchet {
             self.inner.ratchet()
         }
+
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
     }
 
     async fn setup_with_writer(relist: bool, transfer: Transfer) -> (Writer<Direct>, Pages) {
@@ -1117,6 +1121,10 @@ mod handoff {
         fn ratchet(&self) -> &formats::Ratchet {
             self.inner.ratchet()
         }
+
+        fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+            self.inner.ratchet_shared()
+        }
     }
 
     #[test]
@@ -1468,6 +1476,9 @@ mod handoff {
             }
             fn ratchet(&self) -> &formats::Ratchet {
                 self.inner.ratchet()
+            }
+            fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+                self.inner.ratchet_shared()
             }
         }
 

@@ -250,6 +250,10 @@ impl bucket_cell::Bucket for Cut {
     fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
         self.bucket.ratchet()
     }
+
+    fn ratchet_shared(&self) -> std::sync::Arc<bucket_cell::gates::Ratchet> {
+        self.bucket.ratchet_shared()
+    }
 }
 
 /// Passes of the collector over `cut`, one every `interval` (or sooner when woken after an upload

@@ -13,9 +13,7 @@ use super::coverage_guards::BucketBackend;
 use bucket_cell::object_bucket::{GCS_REWRITE_EVERY, ObjectBucket};
 use cladefs::cladefsd::Daemon;
 use cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient;
-use cladefs_core::config::{
-    ByteSize, Config, DiskEntryConfig, PlacementSpec, RatchetPolicy,
-};
+use cladefs_core::config::{ByteSize, Config, DiskEntryConfig, PlacementSpec, RatchetPolicy};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -42,8 +40,7 @@ pub const ODDS: bucket_cell::faults::Odds = bucket_cell::faults::Odds {
     out_for: Duration::from_millis(500),
 };
 /// Default host disk fault odds.
-pub const DISK_FAULTS: host_fs::faults::Odds =
-    host_fs::faults::Odds { fail: 0.002, reads: 0.002 };
+pub const DISK_FAULTS: host_fs::faults::Odds = host_fs::faults::Odds { fail: 0.002, reads: 0.002 };
 /// How long a host's control API may take to come up across disk-faulted boot retries + BUGGIFY.
 pub const STARTED_WITHIN: Duration = Duration::from_secs(60);
 /// Maximum time a fuzz schedule waits for a control API / guest connection.
@@ -290,7 +287,8 @@ impl Cluster {
             }
             BucketBackend::GcsRegional | BucketBackend::GcsZonal => {
                 let layout = config.bucket.gcs_layout().unwrap();
-                let server = Arc::new(bucket_cell::gcs_server::GcsServer::new(&[("cells", layout)]));
+                let server =
+                    Arc::new(bucket_cell::gcs_server::GcsServer::new(&[("cells", layout)]));
                 let address: SocketAddr = GCS_ADDRESS.parse().unwrap();
                 server.at(address);
                 let serving = server.clone();
@@ -302,7 +300,8 @@ impl Cluster {
                     .build();
                 let gate =
                     Arc::new(bucket_cell::faults::Gate::new(madsim::rand::random(), initial_odds));
-                let sched = madsim::task::spawn(gate.clone().schedule(SCHEDULED_EVERY)).abort_handle();
+                let sched =
+                    madsim::task::spawn(gate.clone().schedule(SCHEDULED_EVERY)).abort_handle();
                 background.push(sched);
                 server.gate("cells", gate.clone());
                 let b = Arc::new(server.reached("cells", ""));
@@ -385,9 +384,10 @@ impl Cluster {
             let col_handle = Self::node_handle(collector);
             let task = col_handle.spawn(async move {
                 for holder in 1..=u64::MAX {
-                    let pause = Duration::from_millis(
-                        madsim::rand::Rng::gen_range(&mut madsim::rand::thread_rng(), 150..800),
-                    );
+                    let pause = Duration::from_millis(madsim::rand::Rng::gen_range(
+                        &mut madsim::rand::thread_rng(),
+                        150..800,
+                    ));
                     madsim::time::sleep(pause).await;
                     let mut gc = bucket_cell::collector::Collector::new();
                     let _ = gc.collect(&*bg_bucket, holder).await;
@@ -443,7 +443,10 @@ impl Cluster {
     }
 
     /// Connects to host `host`'s control API (waiting until serving up to `FUZZ_CONNECT_TIMEOUT`).
-    pub async fn connect(&self, host: u8) -> Result<CladefsdClient<tonic::transport::Channel>, String> {
+    pub async fn connect(
+        &self,
+        host: u8,
+    ) -> Result<CladefsdClient<tonic::transport::Channel>, String> {
         let poll = Duration::from_millis(25);
         let attempts = (FUZZ_CONNECT_TIMEOUT.as_millis() / poll.as_millis()).max(1);
         let mut last = None;
@@ -457,14 +460,21 @@ impl Cluster {
         Err(format!("host {host}'s control API never answered: {last:?}"))
     }
 
-    /// Connects an in-memory guest directly to host `host`'s serving daemon.
+    /// Connects an in-memory guest directly to host `host`'s serving daemon (running on `host`'s
+    /// MadSim node so `host_fs` / `node_local` state belongs to that host).
     pub async fn connect_guest(&self, host: u8) -> Result<cladefs::cladefsd::guest::Guest, String> {
         let poll = Duration::from_millis(25);
         let attempts = (FUZZ_CONNECT_TIMEOUT.as_millis() / poll.as_millis()).max(1);
+        let node = Self::node_handle(self.host_node(host));
         for _ in 0..attempts {
             if let Some(daemon) = self.state.daemon(host).filter(|d| d.serving()) {
-                return cladefs::cladefsd::guest::Guest::connect(&daemon)
-                    .map_err(|err| format!("guest connect host {host}: {err}"));
+                return node
+                    .spawn(async move {
+                        cladefs::cladefsd::guest::Guest::connect(&daemon)
+                            .map_err(|err| format!("guest connect host {host}: {err}"))
+                    })
+                    .await
+                    .map_err(|join| format!("guest connect host {host} join: {join}"))?;
             }
             madsim::time::sleep(poll).await;
         }
@@ -531,9 +541,8 @@ impl Cluster {
         let state = self.state.clone();
         self.manager_handle()
             .spawn(async move {
-                let Some(from) = bucket_cell::gates::get(&*b)
-                    .await
-                    .map_err(|e| format!("gates::get: {e}"))?
+                let Some(from) =
+                    bucket_cell::gates::get(&*b).await.map_err(|e| format!("gates::get: {e}"))?
                 else {
                     return Err("bucket has no gates yet".to_owned());
                 };
@@ -562,6 +571,53 @@ impl Cluster {
             })
             .await
             .map_err(|join| format!("ratchet_live join: {join}"))?
+    }
+
+    /// Runs `bucket_cell::upgrade::sweep_bucket` live on `manager` against this cluster's bucket
+    /// while daemons actively serve cells (board 19258).
+    pub async fn sweep_storage_live(
+        &self,
+        dry_run: bool,
+        shrink: bool,
+        settle_wait: Duration,
+    ) -> Result<bucket_cell::upgrade::Report, String> {
+        let b = self.bucket.clone();
+        let state = self.state.clone();
+        self.manager_handle()
+            .spawn(async move {
+                let to = formats::Gates::current();
+                if !dry_run {
+                    if let Ok(Some(from)) = bucket_cell::gates::get(&*b).await
+                        && from.storage < to.storage
+                    {
+                        state.ratchets.lock().unwrap().push(Ratcheted { from, to, landed: false });
+                    }
+                }
+                let mk = extent_keys::kms::master::MasterKeys::parse(
+                    &master_key(),
+                    extent_keys::kms::master::MASTER_KEY_VAR,
+                )
+                .map_err(|e| format!("master keys: {e}"))?;
+                let kms = bucket_cell::keys::CachingKms::new(Arc::new(
+                    bucket_cell::bucket_kms::BucketKms::new(b.clone(), mk),
+                ));
+                let options =
+                    bucket_cell::upgrade::Options { dry_run, concurrency: 4, settle_wait, shrink };
+                let report =
+                    bucket_cell::upgrade::sweep_bucket(&*b, (!dry_run).then_some(&kms), options)
+                        .await
+                        .map_err(|e| format!("sweep_bucket: {e}"))?;
+                if !dry_run {
+                    for r in state.ratchets.lock().unwrap().iter_mut() {
+                        if r.to == to {
+                            r.landed = true;
+                        }
+                    }
+                }
+                Ok(report)
+            })
+            .await
+            .map_err(|join| format!("sweep_storage_live join: {join}"))?
     }
 
     /// Heals all bucket, network, and disk faults and restarts every stopped host.
@@ -628,9 +684,7 @@ async fn boot_cluster_host(
     if state.is_fenced(madsim::plugin::node()) {
         std::future::pending::<()>().await;
     }
-    host_fs::may_block(|| {
-        while host_fs::create_dir_all_durably(root).is_err() {}
-    });
+    host_fs::may_block(|| while host_fs::create_dir_all_durably(root).is_err() {});
 
     let mut cfg = Config::default();
     cfg.daemon.vm_socket = Some(root.join("vms.sock"));
@@ -1169,11 +1223,7 @@ pub fn hosts_keeping(
 }
 
 pub fn manager_node() -> madsim::runtime::NodeHandle {
-    madsim::runtime::Handle::current()
-        .create_node()
-        .name("vm manager")
-        .ip(host_ip(100))
-        .build()
+    madsim::runtime::Handle::current().create_node().name("vm manager").ip(host_ip(100)).build()
 }
 
 pub async fn connect(host: u8) -> CladefsdClient<tonic::transport::Channel> {

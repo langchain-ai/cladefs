@@ -149,6 +149,35 @@ pub(crate) fn decode_under_with_key(
     keys: &dyn extent_frame::Keys,
     paths: layout::Paths,
 ) -> Result<(State, extent_frame::KeyId), Error> {
+    decode_under_full(bytes, keys, paths).map(|(state, auth_key, _)| (state, auth_key))
+}
+
+/// Like [`decode_under`], also returning the bucket layout format version stored in the checkpoint
+/// table footer.
+#[cfg(feature = "full")]
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub(crate) fn decode_under_with_format(
+    bytes: &[u8],
+    keys: &dyn extent_frame::Keys,
+    paths: layout::Paths,
+) -> Result<(State, u32), Error> {
+    decode_under_full(bytes, keys, paths).map(|(state, _, format)| (state, format))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_under_full(
+    bytes: &[u8],
+    keys: &dyn extent_frame::Keys,
+    paths: layout::Paths,
+) -> Result<(State, extent_frame::KeyId, u32), Error> {
+    let raw_footer = extent_frame::footer(bytes, keys)?;
+    let format = u32::from_le_bytes(
+        raw_footer
+            .get(..4)
+            .ok_or_else(|| Error::Corrupt("checkpoint footer missing format".to_owned()))?
+            .try_into()
+            .expect("4-byte prefix"),
+    );
     let (table::Decoded { footer, entries, appendix }, auth_key) =
         table::decode_with_key(bytes, keys, layout::DATA_FOOTER_FORMAT)?;
     let mut state: State = decode_state(&footer.rest)?;
@@ -184,7 +213,7 @@ pub(crate) fn decode_under_with_key(
             (key, len)
         })
         .collect();
-    Ok((state, auth_key))
+    Ok((state, auth_key, format))
 }
 
 /// A checkpoint's table, as its footer says: where in its data each block of its entries is, and
@@ -432,6 +461,10 @@ mod tests {
 
         fn ratchet(&self) -> &formats::Ratchet {
             self.bucket.ratchet()
+        }
+
+        fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
+            self.bucket.ratchet_shared()
         }
     }
 

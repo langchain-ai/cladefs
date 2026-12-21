@@ -216,18 +216,12 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
         37 => Op::InspectHost { host: host_of(a) },
         38 => Op::ShredCell { cell_idx: a },
         39 => Op::ForgetTenantKeys { host: host_of(a), tenant: (b % 2) + 1 },
-        40 => Op::CollectPass {
-            cell_idx: a,
-            one_cell: (b & 1) != 0,
-            kill_midway: (c & 1) != 0,
-        },
+        40 => Op::CollectPass { cell_idx: a, one_cell: (b & 1) != 0, kill_midway: (c & 1) != 0 },
         41 => Op::RatchetBucket,
         42 => Op::CheckReopenEquivalence { host: host_of(a) },
-        43 => Op::CrashHost {
-            host: host_of(a),
-            lose_disk: (b & 1) != 0,
-            restart_now: (c & 1) != 0,
-        },
+        43 => {
+            Op::CrashHost { host: host_of(a), lose_disk: (b & 1) != 0, restart_now: (c & 1) != 0 }
+        }
         44 => Op::RestartHost { host: host_of(a) },
         45 => Op::PauseHost { host: host_of(a), millis: 50 + u16::from(b) * 10 },
         46 => Op::StaleManagerAsk {
@@ -258,7 +252,8 @@ fn decode_op(r: &[u8], host_count: u8) -> Op {
             nvme_latency: (b & 1) != 0,
             crash_cut: (c & 1) != 0,
         },
-        _ => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
+        51 => Op::AdvanceTime { millis: 50 + u16::from(a) * 25 },
+        _ => Op::SweepStorage { dry_run: (a & 1) != 0, shrink: (b & 1) == 0 },
     }
 }
 
@@ -436,14 +431,9 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
             [tag, cell_idx, ver_idx, h(target_host), target_tenant, flags]
         }
         Op::VerifyCloseVersionReader { reader_idx } => [tag, reader_idx, 0, 0, 0, 0],
-        Op::GuestWriteCommit { cell_idx, commit, size, burst_len, salt } => [
-            tag,
-            cell_idx,
-            commit_idx(commit),
-            size_idx(size),
-            burst_len.saturating_sub(1),
-            salt,
-        ],
+        Op::GuestWriteCommit { cell_idx, commit, size, burst_len, salt } => {
+            [tag, cell_idx, commit_idx(commit), size_idx(size), burst_len.saturating_sub(1), salt]
+        }
         Op::GuestFreeCommit { cell_idx, commit } => [tag, cell_idx, commit_idx(commit), 0, 0, 0],
         Op::MigrateEphemeral { cell_idx, target_host } => [tag, cell_idx, h(target_host), 0, 0, 0],
         Op::AbortEphemeralMigration { cell_idx, try_handover_first } => {
@@ -529,6 +519,9 @@ pub fn encode_op(op: Op) -> [u8; RECORD_LEN] {
         }
         Op::AdvanceTime { millis } => {
             [tag, (millis.saturating_sub(50) / 25).min(255) as u8, 0, 0, 0, 0]
+        }
+        Op::SweepStorage { dry_run, shrink } => {
+            [tag, u8::from(dry_run), u8::from(!shrink), 0, 0, 0]
         }
     }
 }

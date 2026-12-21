@@ -216,7 +216,8 @@ fn usage() -> anyhow::Error {
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
-     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | cladefsctl --version; \
+     cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | \
+     cladefsctl sweep-storage URL [--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -510,6 +511,16 @@ pub(super) enum Command {
         url: String,
         storage: Option<u32>,
         removed_fxfs: Option<u32>,
+    },
+    /// cladefs: rewrite every bucket object below `CURRENT_STORAGE` and shrink `storage_versions`
+    /// (board 19258).
+    SweepStorage {
+        url: String,
+        dry_run: bool,
+        concurrency: usize,
+        settle_secs: u64,
+        shrink: bool,
+        json: bool,
     },
 }
 
@@ -856,9 +867,62 @@ impl Command {
                 let (storage, removed_fxfs) = parse_ratchet(rest)?;
                 Self::Ratchet { url: url.to_owned(), storage, removed_fxfs }
             }
+            ["sweep-storage", url, ref rest @ ..] => parse_sweep_storage(url, rest)?,
             _ => bail!(usage()),
         })
     }
+}
+
+/// Parse `[--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json]` for
+/// `sweep-storage URL`.
+fn parse_sweep_storage(url: &str, args: &[&str]) -> anyhow::Result<Command> {
+    let mut dry_run = false;
+    let mut concurrency = bucket_cell::upgrade::DEFAULT_CONCURRENCY;
+    let mut settle_secs = bucket_cell::upgrade::DEFAULT_SETTLE_WAIT.as_secs();
+    let mut shrink = true;
+    let mut json = false;
+    let mut rest = args;
+    while !rest.is_empty() {
+        rest = match *rest {
+            ["--dry-run", ref tail @ ..] => {
+                dry_run = true;
+                tail
+            }
+            ["--no-shrink", ref tail @ ..] => {
+                shrink = false;
+                tail
+            }
+            ["--json", ref tail @ ..] => {
+                json = true;
+                tail
+            }
+            ["--concurrency", val, ref tail @ ..] => {
+                let parsed: usize = val.parse().with_context(|| {
+                    format!("--concurrency must be a positive integer: {val:?}")
+                })?;
+                if parsed == 0 {
+                    bail!("--concurrency must be >= 1");
+                }
+                concurrency = parsed;
+                tail
+            }
+            ["--settle-secs", val, ref tail @ ..] => {
+                settle_secs = val.parse().with_context(|| {
+                    format!("--settle-secs must be a non-negative integer: {val:?}")
+                })?;
+                tail
+            }
+            _ => bail!(usage()),
+        };
+    }
+    Ok(Command::SweepStorage {
+        url: url.to_owned(),
+        dry_run,
+        concurrency,
+        settle_secs,
+        shrink,
+        json,
+    })
 }
 
 /// cladefs: the details `args` say of a bucket, `--region`, `--endpoint`, `--kms` and

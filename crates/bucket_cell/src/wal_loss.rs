@@ -17,8 +17,37 @@ const MAX_REASON: usize = 512;
 const MAX_BYTES: usize = 64 << 10;
 const LEGACY_MAC_LEN: usize = 32;
 
+pub(crate) const PREFIX: &str = "lost-wal-volumes/";
+
 fn path(id: [u8; 16]) -> String {
-    format!("lost-wal-volumes/{}", layout::format_wal_uuid(id))
+    format!("{PREFIX}{}", layout::format_wal_uuid(id))
+}
+
+/// Parses the WAL UUIDv7 from a `lost-wal-volumes/<uuid>` key.
+pub(crate) fn uuid_of(key: &str) -> Option<[u8; 16]> {
+    let raw = key.strip_prefix(PREFIX)?;
+    layout::parse_wal_uuid(raw)
+}
+
+/// Decodes a `lost-wal-volumes/<uuid>` declaration, returning its on-disk format version and, if
+/// older than `FORMAT.current`, the re-encoded current-format JSON bytes preserving `at`, `reason`,
+/// and any unknown fields.
+pub(crate) fn inspect_and_reencode(
+    id: [u8; 16],
+    bytes: &[u8],
+) -> Result<(u32, Option<Vec<u8>>), Error> {
+    let decl = decode(id, bytes)?;
+    let format = decl.format;
+    if format >= FORMAT.current {
+        return Ok((format, None));
+    }
+    let upgraded = Declaration { format: FORMAT.current, ..decl };
+    let mut out = serde_json::to_vec_pretty(&upgraded)
+        .map_err(|e| Error::Corrupt(format!("encoding WAL loss declaration: {e}")))?;
+    out.push(b'\n');
+    // Round-trip self-check before returning.
+    decode(id, &out)?;
+    Ok((format, Some(out)))
 }
 
 /// A volume-loss declaration stored at `lost-wal-volumes/<uuid>` in the root bucket.

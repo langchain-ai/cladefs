@@ -348,3 +348,310 @@ async fn boot_refuses_unreadable_storage_versions_even_under_latest() {
         assert!(!serving, "host {host} booted on unreadable storage_versions");
     }
 }
+
+/// Board 19258 (AC #1 + AC #2 under real `cladefsd` daemons): runs `sweep_bucket` live against a
+/// 2-host MadSim cluster booted at `OLDEST_WRITABLE_STORAGE` while host 1 actively serves guest
+/// writes and reads AND the bucket also holds a legacy pre-39 (`layout 37`) cell with
+/// `storage_versions = [1, 3, OLDEST_WRITABLE_STORAGE]`. Verifies:
+/// - zero false fencing and zero lost commits on host 1's live writer across the ratchet + sweep;
+/// - `storage_versions` shrinks to `[CURRENT_STORAGE]` after the virtual-time settle window lets
+///   live daemons' 20 s `GatesPoller` observe `CURRENT_STORAGE`;
+/// - host 2 takes over the live cell with every commit intact, and opens + forks the swept
+///   layout-37 cell with its data byte-for-byte unchanged.
+#[madsim::test]
+async fn sweep_storage_upgrades_live_daemons_and_pre39_cells_without_fencing_or_loss() {
+    use bucket_cell::bucket::{self, Bucket as _, PutMode};
+    use bucket_cell::bucket_kms::BucketKms;
+    use bucket_cell::cell::Kind as CellKind;
+    use bucket_cell::keys::{CachingKms, FIRST, Kek};
+    use bucket_cell::layout::{self, CellId, Head};
+    use bucket_cell::metadata::Metadata;
+    use bucket_cell::record::Made;
+    use bucket_cell::upgrade::legacy::encode_legacy;
+    use cladefs::cladefsd::control::proto::MakeVersionRequest;
+    use cladefs_core::config::RatchetPolicy;
+    use extent_device::ExtentId;
+    use extent_frame::segment::{Contents, Footer, NewVersion};
+    use extent_keys::Secret;
+    use extent_keys::kms::master::{MASTER_KEY_VAR, MasterKeys};
+    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_WRITABLE_STORAGE};
+    use sim::coverage_guards::{SimCellKind, SimFsync};
+    use sim::rpc::{CreateSpec, ForkSpec, TakeSpec, create_cell_req, fork_cell_req, take_cell_req};
+
+    let mut cfg = sim::config::ClusterConfig::standard_3host();
+    cfg.host_count = 2;
+    cfg.initial_storage = Some(OLDEST_WRITABLE_STORAGE);
+    cfg.ratchet_policy = RatchetPolicy::Manual;
+    let cluster = Cluster::boot(cfg).await;
+
+    // 1. Create a live Disk cell on host 1 at storage v11 (layout 43) and write initial commits.
+    let live_cell_id: u64 = cluster
+        .manager_handle()
+        .spawn(async {
+            let mut cli = connect(1).await;
+            let resp = cli
+                .create_cell(create_cell_req(CreateSpec {
+                    tenant: 0,
+                    capacity: 16 * 1024 * 1024,
+                    kind: SimCellKind::Disk,
+                    fsync: SimFsync::Ordered,
+                    token: Some(1),
+                    ephemeral: false,
+                    upload_interval_ms: None,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            resp.cell
+        })
+        .await
+        .unwrap();
+
+    let expected_live: Arc<Mutex<Vec<(ExtentId, Vec<u8>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let exp_init = expected_live.clone();
+    let g1 = cluster.connect_guest(1).await.unwrap();
+    let g1 = Cluster::node_handle(cluster.host_node(1))
+        .spawn(async move {
+            g1.open_cell(cladefs::CellId { tenant: 0, id: live_cell_id }).await.unwrap();
+            for i in 0u8..3 {
+                let seq = g1.next_sequence().await.unwrap();
+                let ext = ExtentId::new(live_cell_id, seq);
+                let data = vec![0x10u8.wrapping_add(i); 4096];
+                g1.write(ext, 0, &data).await.unwrap();
+                g1.commit(cladefs::Commit::Uploaded).await.unwrap();
+                exp_init.lock().unwrap().push((ext, data));
+            }
+            g1
+        })
+        .await
+        .unwrap();
+
+    // Cut a version on the live cell so a checkpoint + version also exist at storage v11.
+    cluster
+        .manager_handle()
+        .spawn(async move {
+            let mut cli = connect(1).await;
+            cli.make_version(MakeVersionRequest { tenant: 0, cell: live_cell_id, keep_last: 2 })
+                .await
+                .unwrap();
+            cli.sync_cell(SyncCellRequest { tenant: 0, cell: live_cell_id }).await.unwrap();
+        })
+        .await
+        .unwrap();
+
+    // 2. Seed a legacy layout-37 cell (flat segment + version + layout-37 Head) directly in the
+    //    bucket and record legacy `storage_versions = [1, 3, OLDEST_WRITABLE_STORAGE]`.
+    let legacy_cell = CellId { tenant: 0, id: 0x0001_0000_0000_0042 };
+    let legacy_ext = ExtentId::new(legacy_cell.id, 1);
+    let legacy_payload = vec![0x7au8; 4096];
+    let legacy_version = 0x55aa_u64;
+    {
+        let b = cluster.bucket.clone();
+        let payload = legacy_payload.clone();
+        cluster
+            .manager_handle()
+            .spawn(async move {
+                let mk = MasterKeys::parse(&master_key(), MASTER_KEY_VAR).unwrap();
+                let kms = CachingKms::new(Arc::new(BucketKms::new(b.clone(), mk)));
+                let (kek_sec, wrapped_kek) = kms.new_kek(legacy_cell).await.unwrap();
+                let kek = Kek { generation: FIRST, wrapped: wrapped_kek };
+                let dek_sec = Secret::random();
+                let dek =
+                    bucket_cell::keys::wrap_dek((&kek_sec, FIRST), legacy_cell, FIRST, &dek_sec);
+                let kid = extent_frame::KeyId { cell: legacy_cell.id, generation: FIRST };
+                let seg_footer = Footer {
+                    cell: legacy_cell,
+                    segment: 0,
+                    epoch: 1,
+                    contents: Contents {
+                        commits: vec![1],
+                        extents: vec![(legacy_ext, 0, payload.len() as u64)],
+                        next_sequence: 2,
+                        capacity: Some(16 * 1024 * 1024),
+                        versions: vec![NewVersion { id: legacy_version, keep_last: None }],
+                        ..Contents::default()
+                    },
+                };
+                bucket::create(
+                    &*b,
+                    &layout::flat::segment(legacy_cell, 0, 1),
+                    layout::Segment { data: payload, footer: seg_footer }
+                        .encode_as((&dek_sec, kid), 37),
+                )
+                .await
+                .unwrap();
+                let head37 = Head {
+                    format: 37,
+                    owner: 0,
+                    made: Made::Root,
+                    kind: Some(CellKind::Disk),
+                    keks: vec![kek],
+                    deks: vec![dek],
+                    epoch: 1,
+                    holder: 1,
+                    token: 1,
+                    end: 1,
+                    swaps: 1,
+                    runs: vec![(0, 1)],
+                    versions: vec![layout::Version {
+                        id: legacy_version,
+                        at: 0,
+                        epoch: 1,
+                        shared: false,
+                    }],
+                    ..Head::default()
+                };
+                bucket::create(&*b, &layout::head(legacy_cell), encode_legacy::head_v37(&head37))
+                    .await
+                    .unwrap();
+                let meta = Metadata::new(
+                    formats::Gates {
+                        storage: OLDEST_WRITABLE_STORAGE,
+                        removed_fxfs: CURRENT_REMOVED_FXFS,
+                    },
+                    BTreeSet::from([formats::gates::OLDEST_STORAGE, 8, OLDEST_WRITABLE_STORAGE]),
+                );
+                b.put(layout::METADATA, meta.encode().into(), PutMode::Overwrite).await.unwrap();
+            })
+            .await
+            .unwrap();
+    }
+
+    // 3. Concurrently drive continuous live guest commits on host 1 WHILE `sweep_bucket` runs
+    //    (including its 25 s virtual-time settle wait so host 1's 20 s `GatesPoller` observes
+    //    `CURRENT_STORAGE` mid-flight!).
+    let exp_bg = expected_live.clone();
+    let live_writer = Cluster::node_handle(cluster.host_node(1)).spawn(async move {
+        for step in 0u8..8 {
+            let seq = g1.next_sequence().await.unwrap();
+            let ext = ExtentId::new(live_cell_id, seq);
+            let data = vec![0x80u8.wrapping_add(step); 4096];
+            g1.write(ext, 0, &data).await.unwrap();
+            let barrier =
+                if step % 2 == 0 { cladefs::Commit::Uploaded } else { cladefs::Commit::Ordered };
+            g1.commit(barrier).await.unwrap();
+            exp_bg.lock().unwrap().push((ext, data));
+            madsim::time::sleep(Duration::from_secs(4)).await;
+        }
+        // Final uploaded commit + read verification of all blocks on host 1 (must NOT be fenced!).
+        let seq = g1.next_sequence().await.unwrap();
+        let ext = ExtentId::new(live_cell_id, seq);
+        let data = vec![0xeeu8; 4096];
+        g1.write(ext, 0, &data).await.unwrap();
+        g1.commit(cladefs::Commit::Uploaded).await.unwrap();
+        exp_bg.lock().unwrap().push((ext, data));
+        let snapshot = exp_bg.lock().unwrap().clone();
+        for (ext, want) in snapshot {
+            let got = g1.read(ext, 0, want.len() as u64).await.unwrap();
+            assert_eq!(got, want, "host 1 live read mismatch for {ext:?}");
+        }
+        g1.close();
+    });
+
+    // Dry run first, then live sweep with 25 s virtual settle window.
+    let dry = cluster.sweep_storage_live(true, true, Duration::ZERO).await.unwrap();
+    assert!(dry.failed.is_empty(), "dry failed: {:?}", dry.failed);
+    assert!(dry.by_storage_version.contains_key(&3), "expected layout-37 storage 3 in dry run");
+    assert!(
+        dry.by_storage_version.contains_key(&OLDEST_WRITABLE_STORAGE),
+        "expected storage {OLDEST_WRITABLE_STORAGE} live objects in dry run"
+    );
+
+    let report = cluster.sweep_storage_live(false, true, Duration::from_secs(25)).await.unwrap();
+    live_writer.await.unwrap();
+
+    assert!(report.failed.is_empty(), "live sweep failed: {:?}", report.failed);
+    assert!(report.unknown_keys.is_empty(), "unknown keys: {:?}", report.unknown_keys);
+    assert_eq!(report.storage_to, CURRENT_STORAGE);
+    assert_eq!(report.storage_versions_after, BTreeSet::from([CURRENT_STORAGE]));
+    assert!(report.storage_versions_shrunk);
+
+    // 4. Take over the live cell on host 2 and verify every pre-sweep, mid-sweep, and post-sweep
+    //    commit reads back unchanged.
+    cluster
+        .manager_handle()
+        .spawn(async move {
+            let mut cli = connect(2).await;
+            cli.create_cell(take_cell_req(TakeSpec {
+                tenant: 0,
+                cell: live_cell_id,
+                capacity: 16 * 1024 * 1024,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                token: 2,
+                force_drop_wal: false,
+            }))
+            .await
+            .unwrap();
+        })
+        .await
+        .unwrap();
+    let exp_takeover = expected_live.lock().unwrap().clone();
+    let g2_take = cluster.connect_guest(2).await.unwrap();
+    Cluster::node_handle(cluster.host_node(2))
+        .spawn(async move {
+            g2_take.open_cell(cladefs::CellId { tenant: 0, id: live_cell_id }).await.unwrap();
+            for (ext, want) in exp_takeover {
+                let got = g2_take.read(ext, 0, want.len() as u64).await.unwrap();
+                assert_eq!(got, want, "host 2 takeover read mismatch for {ext:?}");
+            }
+            g2_take.close();
+        })
+        .await
+        .unwrap();
+
+    // 5. Open AND fork the swept layout-37 cell through real `cladefsd` on host 2, and verify its
+    //    data reads unchanged on both the swept cell and its fork child.
+    let forked_child_id: u64 = cluster
+        .manager_handle()
+        .spawn(async move {
+            let mut cli = connect(2).await;
+            cli.create_cell(take_cell_req(TakeSpec {
+                tenant: 0,
+                cell: legacy_cell.id,
+                capacity: 16 * 1024 * 1024,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                token: 2,
+                force_drop_wal: false,
+            }))
+            .await
+            .unwrap();
+            let forked = cli
+                .fork_cell(fork_cell_req(ForkSpec {
+                    tenant: 0,
+                    cell: legacy_cell.id,
+                    version: legacy_version,
+                    target_tenant: None,
+                    persistent: true,
+                    warm: false,
+                    token: Some(1),
+                    capacity: Some(16 * 1024 * 1024),
+                    fsync: SimFsync::Ordered,
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            forked.cell
+        })
+        .await
+        .unwrap();
+
+    let want_legacy = legacy_payload.clone();
+    let g2_legacy = cluster.connect_guest(2).await.unwrap();
+    let g2_fork = cluster.connect_guest(2).await.unwrap();
+    Cluster::node_handle(cluster.host_node(2))
+        .spawn(async move {
+            g2_legacy.open_cell(cladefs::CellId { tenant: 0, id: legacy_cell.id }).await.unwrap();
+            let got = g2_legacy.read(legacy_ext, 0, want_legacy.len() as u64).await.unwrap();
+            assert_eq!(got, want_legacy, "swept layout-37 cell data mismatch");
+
+            g2_fork.open_cell(cladefs::CellId { tenant: 0, id: forked_child_id }).await.unwrap();
+            let got_fork = g2_fork.read(legacy_ext, 0, want_legacy.len() as u64).await.unwrap();
+            assert_eq!(got_fork, want_legacy, "forked child of swept layout-37 cell mismatch");
+            g2_legacy.close();
+            g2_fork.close();
+        })
+        .await
+        .unwrap();
+}

@@ -466,3 +466,169 @@ fn refuses_buckets_below_storage_6_and_pre_ratchet() {
         .expect_err("ratchet --storage 5 must be refused");
     assert!(err.contains("cannot ratchet storage backward"), "{err}");
 }
+
+/// Board 19258: `cladefsctl sweep-storage` inspects (dry-run, per storage version) and rewrites a
+/// storage-9 bucket holding `storage_versions: [1, 2, 3, 4, 9]` and cells at layouts 37 and 41 so
+/// `storage_versions` shrinks to `[CURRENT_STORAGE]` and normal opens/formats succeed afterwards.
+#[test]
+fn sweep_storage_cli_upgrades_legacy_bucket_and_unlocks_open() {
+    use bucket_cell::bucket::{self, Bucket as _, PutMode};
+    use bucket_cell::bucket_kms::BucketKms;
+    use bucket_cell::cell::Kind as CellKind;
+    use bucket_cell::keys::{CachingKms, FIRST, Kek};
+    use bucket_cell::layout::{self, EpochState, Head, Record};
+    use bucket_cell::metadata::Metadata;
+    use bucket_cell::record::Made;
+    use bucket_cell::upgrade::legacy::encode_legacy;
+    use extent_device::ExtentId;
+    use extent_frame::segment::{Contents, Footer};
+    use extent_keys::Secret;
+    use extent_keys::kms::master::{MASTER_KEY_VAR, MasterKeys};
+    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket-langsmith");
+    std::fs::create_dir_all(&bucket_dir).unwrap();
+    let url = format!("file://{}/", bucket_dir.display());
+    let master_hex = "22".repeat(32);
+
+    // Seed a storage-9 bucket with storage_versions [1, 2, 3, 4, 9], a layout-37 cell, and a
+    // layout-41 cell (mirroring the LangSmith dev bucket).
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let b = Arc::new(bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap());
+        let mk = MasterKeys::parse(&master_hex, MASTER_KEY_VAR).unwrap();
+        let kms = CachingKms::new(Arc::new(BucketKms::new(b.clone(), mk)));
+        bucket_cell::identity::format(&*b, &bucket_cell::identity::Details::default())
+            .await
+            .unwrap();
+
+        // Layout-37 cell with an encrypted flat segment.
+        let c37 = layout::test_cell(10);
+        let (kek37_sec, wrapped37) = kms.new_kek(c37).await.unwrap();
+        let kek37 = Kek { generation: FIRST, wrapped: wrapped37 };
+        let dek37_sec = Secret::random();
+        let dek37 = bucket_cell::keys::wrap_dek((&kek37_sec, FIRST), c37, FIRST, &dek37_sec);
+        let kid37 = extent_frame::KeyId { cell: c37.id, generation: FIRST };
+        let ext37 = ExtentId::new(c37.id, 1);
+        let seg37_footer = Footer {
+            cell: c37,
+            segment: 0,
+            epoch: 1,
+            contents: Contents {
+                commits: vec![1],
+                extents: vec![(ext37, 0, 5)],
+                next_sequence: 2,
+                ..Contents::default()
+            },
+        };
+        bucket::create(
+            &*b,
+            &layout::flat::segment(c37, 0, 1),
+            layout::Segment { data: b"hello".to_vec(), footer: seg37_footer }
+                .encode_as((&dek37_sec, kid37), 37),
+        )
+        .await
+        .unwrap();
+        let head37 = Head {
+            format: 37,
+            owner: 10,
+            made: Made::Own,
+            kind: Some(CellKind::Disk),
+            keks: vec![kek37],
+            deks: vec![dek37],
+            epoch: 1,
+            holder: 1,
+            token: 1,
+            end: 1,
+            swaps: 1,
+            runs: vec![(0, 1)],
+            ..Head::default()
+        };
+        bucket::create(&*b, &layout::head(c37), encode_legacy::head_v37(&head37)).await.unwrap();
+
+        // Layout-41 cell with an EpochState.
+        let c41 = layout::test_cell(20);
+        let rec41 = Record {
+            format: 41,
+            owner: 20,
+            made: Made::Own,
+            kind: Some(CellKind::Disk),
+            epoch: 1,
+            holder: 2,
+            token: 2,
+            swaps: 1,
+            opened: Some(1),
+            paths_from: 1,
+            level: Some(layout::Fsync::Ordered),
+            ..Record::default()
+        };
+        bucket::create(&*b, &layout::head(c41), encode_legacy::record_v41(&rec41)).await.unwrap();
+        let st41 = EpochState { format: 41, epoch: 1, n: 0, ..EpochState::default() };
+        bucket::create(&*b, &layout::state(c41, 1, 0), encode_legacy::state_v41(&st41))
+            .await
+            .unwrap();
+
+        // Downgrade metadata.json to storage 9 with unreadable storage_versions [1, 2, 3, 4, 9].
+        let meta = Metadata::new(
+            formats::Gates { storage: 9, removed_fxfs: CURRENT_REMOVED_FXFS },
+            BTreeSet::from([1, 2, 3, 4, 9]),
+        );
+        b.put(layout::METADATA, meta.encode().into(), PutMode::Overwrite).await.unwrap();
+    });
+
+    // Normal bucket open refuses the bucket before sweep due to unreadable storage_versions.
+    let err = rt
+        .block_on(async {
+            let host = cladefs_core::Host::new();
+            cladefs_core::host_cell::bucket_loaded_on(&host, &url).await
+        })
+        .err()
+        .expect("bucket with storage_versions [1,2,3,4,9] must be refused before sweep");
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("cladefsctl sweep-storage"),
+        "refusal should point to cladefsctl sweep-storage: {err_msg}"
+    );
+
+    // Dry run via CLI (without KMS) lists objects per storage version and changes nothing.
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master_hex)] };
+    let dry_out =
+        ctl.run(&[Path::new("sweep-storage"), Path::new(&url), Path::new("--dry-run")]).unwrap();
+    assert!(dry_out.contains("dry_run 1"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=3 format=37 kind=head"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=3 format=37 kind=segment"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=8 format=41 kind=head"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=8 format=41 kind=state"), "{dry_out}");
+
+    // Live sweep via CLI with `--json` (`--settle-secs 0` for offline test bucket).
+    let json_out = ctl
+        .run(&[
+            Path::new("sweep-storage"),
+            Path::new(&url),
+            Path::new("--settle-secs"),
+            Path::new("0"),
+            Path::new("--json"),
+        ])
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["dry_run"], false);
+    assert_eq!(parsed["storage_to"], CURRENT_STORAGE);
+    assert_eq!(parsed["storage_versions_after"], serde_json::json!([CURRENT_STORAGE]));
+    assert_eq!(parsed["storage_versions_shrunk"], true);
+    assert_eq!(parsed["failed"], serde_json::json!([]));
+
+    // `cladefsctl formats` now shows storage CURRENT_STORAGE and storage_versions CURRENT_STORAGE.
+    let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
+    assert!(shown.contains(&format!("storage {CURRENT_STORAGE}")), "{shown}");
+    assert!(shown.contains(&format!("storage_versions {CURRENT_STORAGE}\n")), "{shown}");
+
+    // Normal bucket open now succeeds!
+    rt.block_on(async {
+        let host = cladefs_core::Host::new();
+        let opened = cladefs_core::host_cell::bucket_loaded_on(&host, &url).await.unwrap();
+        assert_eq!(bucket_cell::Bucket::ratchet(&*opened).storage(), CURRENT_STORAGE);
+    });
+}

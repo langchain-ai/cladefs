@@ -205,8 +205,6 @@ pub async fn write(
 #[cfg(feature = "full")]
 pub struct Recording {
     key: String,
-    /// The bucket layout version it is written in, read from the bucket at its first write.
-    format: Option<u32>,
     /// What it wrote last, if anything: what its next write replaces.
     written: Option<bucket::Version>,
 }
@@ -216,7 +214,7 @@ impl Recording {
     /// A new recording of `of` in `bucket`, at a key of its own, written nothing yet.
     pub fn new(bucket: &impl Bucket, of: Of) -> Self {
         let key = layout::evidence(of.origin.parent, of.origin.at, of.tenant, bucket.random_u64());
-        Self { key, format: None, written: None }
+        Self { key, written: None }
     }
 
     /// Its key.
@@ -233,13 +231,7 @@ impl Recording {
         units: &[Unit],
         encrypting: impl layout::KeyArg,
     ) -> Result<(), Error> {
-        let format = match self.format {
-            Some(format) => format,
-            None => {
-                let storage = bucket.ratchet().storage();
-                *self.format.insert(layout::format_for_storage(storage)?)
-            }
-        };
+        let format = layout::format_for_storage(bucket.ratchet().storage())?;
         let units = &units[..units.len().min(MOST_UNITS)];
         let bytes = encode_as(&self.key, units, encrypting.as_key(), format);
         let mode = match &self.written {

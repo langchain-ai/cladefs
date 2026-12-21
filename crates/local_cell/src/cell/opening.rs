@@ -7,9 +7,10 @@
 use super::*;
 
 impl<D: Dir> Recovering<D> {
-    /// Sets the active storage gate version of this cell's owning bucket (board 15225).
-    pub fn with_bucket_storage(&mut self, storage: u32) {
-        self.bucket_storage = Some(storage);
+    /// Binds this cell to its owning bucket's live storage ratchet (board 15225) so open cells
+    /// observe monotonic ratchet advances without closing and reopening.
+    pub fn with_bucket_ratchet(&mut self, ratchet: Arc<formats::Ratchet>) {
+        self.bucket_ratchet = Some(ratchet);
     }
 
     /// Underlying cell directory (for staging peer-recovered WAL segments before [`Self::reload_wal`]).
@@ -174,7 +175,7 @@ impl<D: Dir> Recovering<D> {
     /// another segment opens, past them. A version's cell holds its state alone, and no log.
     pub fn open(self, options: Options, opening: Opening) -> Result<LocalCell<D>, Error> {
         ensure!(!self.file.ephemeral, "an ephemeral cell opens as one (open_ephemeral)");
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, .. } = file;
         let Opening { state, layer, taken: found, cache, keys, held } = opening;
         ensure!(state.cell == cell, "cell {cell} opened as {}", state.cell);
@@ -187,7 +188,7 @@ impl<D: Dir> Recovering<D> {
         // rebasing, or trusting `local-punch` (C2), then frame any remaining raw logs under `keys`
         // (TASK-411.9).
         recovered.verify_read_only(&*dir, cell, &keys)?;
-        recovered.close(&*dir, cell, &keys, false, bucket_storage)?;
+        recovered.close(&*dir, cell, &keys, false, bucket_ratchet.as_deref())?;
         // cladefs: what the bucket acknowledged goes into the host's cache by a rename when they
         // share a filesystem, or seeded from in-RAM upload buffers when the cache was explicitly
         // configured on separate NVMe mounts (`allows_cross_device`, board 17308). Accidental
@@ -302,8 +303,9 @@ impl<D: Dir> Recovering<D> {
         let opened = (epoch, recovered.next, chain);
         let files = (options.open_files, keys.clone());
         let mut segments = Segments::open(&*dir, (cell.id, tracked), opened, files, false)?;
-        let local_punch_enabled = bucket_storage
-            .is_some_and(|s| s >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL)
+        let local_punch_enabled = bucket_ratchet
+            .as_deref()
+            .is_some_and(|r| r.storage() >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL)
             && crate::layout::format_for_dir(&*dir)? >= 21;
         if local_punch_enabled && wal.segments().len() >= crate::upload::IN_FLIGHT {
             segments.set_sector_in_place(true);
@@ -356,7 +358,7 @@ impl<D: Dir> Recovering<D> {
             keys,
             ephemeral: None,
             checkpoint_bytes: 0,
-            bucket_storage,
+            bucket_ratchet,
             paths,
             local_punch_enabled,
             local_punch,
@@ -767,6 +769,6 @@ impl<D: Dir> LocalCell<D> {
         let ephemeral =
             if file.ephemeral { Some(ephemeral::settle(&*dir, file.cell)?) } else { None };
         let wal = crate::wal::recover(&*dir, file.cell, ephemeral)?;
-        Ok(Recovering { dir, taken, claim, file, wal, bucket_storage: None })
+        Ok(Recovering { dir, taken, claim, file, wal, bucket_ratchet: None })
     }
 }

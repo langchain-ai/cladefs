@@ -214,12 +214,12 @@ mod wasm_api {
 
     struct JsBucket {
         bridge: R2Bridge,
-        ratchet: bucket_cell::gates::Ratchet,
+        ratchet: Arc<bucket_cell::gates::Ratchet>,
     }
 
     impl JsBucket {
         fn new(bridge: R2Bridge) -> Self {
-            Self { bridge, ratchet: bucket_cell::gates::Ratchet::current() }
+            Self { bridge, ratchet: Arc::new(bucket_cell::gates::Ratchet::current()) }
         }
     }
 
@@ -413,6 +413,10 @@ mod wasm_api {
 
         fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
             &self.ratchet
+        }
+
+        fn ratchet_shared(&self) -> Arc<bucket_cell::gates::Ratchet> {
+            Arc::clone(&self.ratchet)
         }
     }
 

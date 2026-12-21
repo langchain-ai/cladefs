@@ -2004,7 +2004,7 @@ pub async fn create_ephemeral_unmade_on(
     let bucket =
         bucket_loaded_on(host, &url).await.with_context(|| format!("opening the bucket {url}"))?;
     let cell = new_cell(&bucket, tenant).await?;
-    let storage = bucket_cell::Bucket::ratchet(&*bucket).storage();
+    let ratchet = bucket_cell::Bucket::ratchet_shared(&*bucket);
     let _ephemeral_guard = crate::halt::begin_ephemeral_on(host, cell);
     let runtime = crate::bucket::runtime_on(host)?;
     let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
@@ -2047,7 +2047,7 @@ pub async fn create_ephemeral_unmade_on(
             format!("creating standalone ephemeral cell {cell}: its cell directory")
         })?;
         let mut recovering = LocalCell::recover_unmade(host_dir_on(host, path)?)?;
-        recovering.with_bucket_storage(storage);
+        recovering.with_bucket_ratchet(ratchet);
         let opening = local_cell::EphemeralOpening {
             parent: None,
             keys: ring,

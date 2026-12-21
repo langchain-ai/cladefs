@@ -378,6 +378,18 @@ impl Ring {
         })
     }
 
+    /// Copies every active unwrapped DEK held by this ring (own and inherited) into `out` for
+    /// in-place format upgrade restamping.
+    pub(crate) fn export_deks(&self, out: &mut HashMap<KeyId, Arc<Secret>>) {
+        let state = self.state.read().unwrap();
+        if state.revocation != Revocation::Active {
+            return;
+        }
+        for (&id, dek) in &state.deks {
+            out.entry(id).or_insert_with(|| Arc::clone(dek));
+        }
+    }
+
     /// A writer's ring for tests that hold no KMS: of `cell`'s DEK of `generation`, `dek`, which
     /// it encrypts under, and of the others `deks` give, by which they are.
     #[cfg(any(test, feature = "testing"))]

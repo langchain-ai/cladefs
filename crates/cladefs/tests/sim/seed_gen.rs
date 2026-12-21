@@ -41,11 +41,7 @@ impl Rng {
     }
 
     fn range(&mut self, lo: usize, hi: usize) -> usize {
-        if hi <= lo {
-            lo
-        } else {
-            lo + (self.next_u64() as usize % (hi - lo))
-        }
+        if hi <= lo { lo } else { lo + (self.next_u64() as usize % (hi - lo)) }
     }
 }
 
@@ -169,11 +165,8 @@ impl SeedProfile {
                 cfg.compress_segments = rng.chance(3, 4);
                 cfg.defer_warm = rng.chance(1, 3);
                 cfg.inline_cleanup = rng.chance(2, 3);
-                cfg.ratchet_policy = if rng.chance(1, 4) {
-                    RatchetPolicy::Latest
-                } else {
-                    RatchetPolicy::Manual
-                };
+                cfg.ratchet_policy =
+                    if rng.chance(1, 4) { RatchetPolicy::Latest } else { RatchetPolicy::Manual };
                 // 20% of swarm seeds start on storage v11 (rolling-upgrade floor) and ratchet live.
                 cfg.initial_storage = if rng.chance(1, 5) {
                     Some(formats::gates::OLDEST_WRITABLE_STORAGE)
@@ -393,11 +386,7 @@ impl SeedProfile {
                 1..=4 => Op::GuestWriteCommit {
                     cell_idx: a,
                     commit: if b % 4 == 0 { SimCommit::Uploaded } else { SimCommit::Ordered },
-                    size: if b % 3 == 0 {
-                        WriteSize::MultiPart96K
-                    } else {
-                        WriteSize::Block4K
-                    },
+                    size: if b % 3 == 0 { WriteSize::MultiPart96K } else { WriteSize::Block4K },
                     burst_len: (b % 3) + 1,
                     salt: r,
                 },
@@ -541,7 +530,7 @@ impl SeedProfile {
                 _ => Op::SyncCell { cell_idx: a },
             },
             // Comprehensive Swarm & all other profiles draw across the full Op surface!
-            _ => match r % 32 {
+            _ => match r % 33 {
                 0 => Op::CreateCell {
                     host: a,
                     tenant: b % 3,
@@ -577,11 +566,7 @@ impl SeedProfile {
                 13 => Op::DropVersion { cell_idx: a, ver_idx: b },
                 14 => Op::ShareVersion { cell_idx: a, ver_idx: b, shared: (b & 1) == 0 },
                 15 => Op::DrainHost { host: a, restart_after: true },
-                16 => Op::CrashHost {
-                    host: a,
-                    lose_disk: (b & 1) == 0,
-                    restart_now: (b & 2) == 0,
-                },
+                16 => Op::CrashHost { host: a, lose_disk: (b & 1) == 0, restart_now: (b & 2) == 0 },
                 17 => Op::RestartHost { host: a },
                 18 => Op::HandoverCell {
                     cell_idx: a,
@@ -640,6 +625,7 @@ impl SeedProfile {
                 },
                 29 => Op::RivalTake { cell_idx: a, rival_host: b },
                 30 => Op::CheckReopenEquivalence { host: a },
+                31 => Op::SweepStorage { dry_run: (b & 1) != 0, shrink: (b & 2) == 0 },
                 _ => Op::InspectHost { host: a },
             },
         }

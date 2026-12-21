@@ -245,7 +245,7 @@ mod alloc {
 
 #[cfg(feature = "full")]
 pub use alloc::Allocator;
-#[cfg(all(test, feature = "full"))]
+#[cfg(feature = "full")]
 pub(crate) use alloc::BlockTaker;
 
 #[cfg(all(test, feature = "full"))]

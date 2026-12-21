@@ -295,6 +295,61 @@ pub fn peer_wal_seeds() -> Vec<Vec<u8>> {
         out.push(tape::encode_schedule(&base_schedule(105, cfg, ops)));
     }
 
+    // 6. Storage v11 rolling-upgrade floor -> live `SweepStorage` (dry-run + live shrink) while
+    //    real `cladefsd` daemons hold active cells, versions, forks, and version readers!
+    {
+        let mut cfg = ClusterConfig::standard_3host();
+        cfg.initial_storage = Some(formats::gates::OLDEST_WRITABLE_STORAGE);
+        cfg.ratchet_policy = RatchetPolicy::Manual;
+        let ops = vec![
+            Op::CreateCell {
+                host: 1,
+                tenant: 0,
+                kind: SimCellKind::Disk,
+                fsync: SimFsync::Ordered,
+                ephemeral: false,
+                large_cap: false,
+                short_upload_interval: true,
+            },
+            Op::GuestOpen { cell_idx: 0 },
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 51,
+            },
+            Op::MakeVersion { cell_idx: 0, keep_last: 2 },
+            Op::ForkCell {
+                cell_idx: 0,
+                ver_idx: 0,
+                target_host: 2,
+                target_tenant: 0,
+                persistent: true,
+                fsync: SimFsync::Ordered,
+                warm: false,
+            },
+            Op::OpenVersionReader { cell_idx: 0, ver_idx: 0, on_host: 3 },
+            // Dry-run sweep inspects storage-11 objects without mutating anything.
+            Op::SweepStorage { dry_run: true, shrink: true },
+            // Live sweep ratchets, rewrites, settles across daemon gates polls, and shrinks!
+            Op::SweepStorage { dry_run: false, shrink: true },
+            // Live writer on host 1 must keep committing without fencing, and Peer WAL now works!
+            Op::GuestWriteCommit {
+                cell_idx: 0,
+                commit: SimCommit::Uploaded,
+                size: WriteSize::Block4K,
+                burst_len: 2,
+                salt: 52,
+            },
+            Op::GuestReadVerify { cell_idx: 0 },
+            Op::VerifyCloseVersionReader { reader_idx: 0 },
+            Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: false },
+            Op::GuestReadVerify { cell_idx: 0 },
+        ];
+        out.push(tape::encode_schedule(&base_schedule(106, cfg, ops)));
+    }
+
     out
 }
 
@@ -400,11 +455,7 @@ pub fn ephemeral_and_handover_seeds() -> Vec<Vec<u8>> {
                 target_host: 1,
                 action: HandoverAction::PreCopyAndCancel,
             },
-            Op::HandoverCell {
-                cell_idx: 0,
-                target_host: 1,
-                action: HandoverAction::StartAndAbort,
-            },
+            Op::HandoverCell { cell_idx: 0, target_host: 1, action: HandoverAction::StartAndAbort },
             Op::HandoverCell {
                 cell_idx: 0,
                 target_host: 1,
@@ -749,6 +800,9 @@ pub fn op_dictionary() -> Vec<Vec<u8>> {
         Op::TakeCell { cell_idx: 0, target_host: 2, force_drop_wal: true },
         Op::RivalTake { cell_idx: 0, rival_host: 2 },
         Op::RatchetBucket,
+        Op::SweepStorage { dry_run: true, shrink: true },
+        Op::SweepStorage { dry_run: false, shrink: true },
+        Op::SweepStorage { dry_run: false, shrink: false },
         Op::AdvanceTime { millis: 500 },
         Op::AdvanceTime { millis: 1500 },
         // Versions, forks, GC, ephemeral, handover

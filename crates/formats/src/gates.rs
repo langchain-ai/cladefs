@@ -116,8 +116,8 @@ pub enum GateError {
     BelowWriteFloor { gated: u32, floor: u32 },
     #[error(
         "bucket holds objects of storage version(s) {unreadable}, outside what this build reads \
-         ({readable}); run a build that reads them (a version leaves storage_versions only once a \
-         scan has rewritten its objects, which no build does yet)"
+         ({readable}); run `cladefsctl sweep-storage` on a build that reads them to rewrite old \
+         objects and shrink storage_versions"
     )]
     UnreadableStorageVersions { unreadable: String, readable: String },
     #[error(

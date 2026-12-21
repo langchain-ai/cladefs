@@ -77,6 +77,7 @@
 //! cladefsctl formats URL
 //! cladefsctl declare-wal-lost ROOT UUID [REASON]
 //! cladefsctl ratchet URL [--storage N] [--fxfs N]
+//! cladefsctl sweep-storage URL [--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json]
 //!
 //! cladefsctl --version
 //! ```

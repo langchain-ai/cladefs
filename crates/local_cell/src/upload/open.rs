@@ -597,9 +597,8 @@ pub async fn open_ephemeral_cancellable<D: Dir>(
         None => (None, None),
     };
     cancel.check()?;
-    let storage = bucket.ratchet().storage();
     let mut recovering = recovering;
-    recovering.with_bucket_storage(storage);
+    recovering.with_bucket_ratchet(bucket.ratchet_shared());
     let holding = runtime.keys.ring.hold(ring.clone());
     let opening = crate::EphemeralOpening { parent: parent_state, keys: ring, cache, held };
     let open_cell =

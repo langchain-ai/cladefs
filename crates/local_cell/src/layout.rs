@@ -64,12 +64,13 @@ pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError
     Ok(FORMAT.current)
 }
 
-/// A routed bucket's gate takes precedence. Look up the host only if needed.
+/// A routed bucket's live ratchet takes precedence. Look up the host only if needed.
 pub(crate) fn storage_for<'a>(
     host: impl FnOnce() -> Option<&'a std::sync::Arc<crate::Host>>,
-    bucket_storage: Option<u32>,
+    bucket_ratchet: Option<&formats::Ratchet>,
 ) -> u32 {
-    bucket_storage
+    bucket_ratchet
+        .map(formats::Ratchet::storage)
         .or_else(|| host().map(|h| h.bucket().ratchet().storage()))
         .unwrap_or(formats::gates::CURRENT_STORAGE)
 }

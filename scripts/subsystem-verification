@@ -52,6 +52,10 @@ hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/metadata.rs what_m
   metadata.rs
 hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/wal_loss.rs only_an_intact_declaration_for_this_volume_authorizes_loss
   wal_loss.rs
+e2e //crates/bucket_cell:bucket_cell_test bucket_cell/src/upgrade.rs sweeps_mixed_storage_1_to_current_bucket_and_verifies_current_only_readability
+  upgrade.rs
+hostile //crates/bucket_cell:bucket_cell_test bucket_cell/src/upgrade/legacy.rs every_historical_pre_39_golden_case_decodes
+  upgrade/legacy.rs
 
 crate cladefs production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell

@@ -275,6 +275,10 @@ pub enum Op {
         kill_midway: bool,
     },
     RatchetBucket,
+    SweepStorage {
+        dry_run: bool,
+        shrink: bool,
+    },
     CheckReopenEquivalence {
         host: u8,
     },
@@ -320,7 +324,7 @@ pub enum Op {
 
 impl Op {
     /// Total number of distinct `Op` variants (used for opcode decoding & coverage tracking).
-    pub const VARIANT_COUNT: usize = 52;
+    pub const VARIANT_COUNT: usize = 53;
 
     /// Stable discriminant tag (`0..VARIANT_COUNT`) for `StateTrace` and corpus coverage tracking.
     pub const fn tag(&self) -> u8 {
@@ -377,6 +381,7 @@ impl Op {
             Self::BucketFault { .. } => 49,
             Self::DiskFault { .. } => 50,
             Self::AdvanceTime { .. } => 51,
+            Self::SweepStorage { .. } => 52,
         }
     }
 
@@ -435,6 +440,7 @@ impl Op {
             Self::BucketFault { .. } => "BucketFault",
             Self::DiskFault { .. } => "DiskFault",
             Self::AdvanceTime { .. } => "AdvanceTime",
+            Self::SweepStorage { .. } => "SweepStorage",
         }
     }
 }

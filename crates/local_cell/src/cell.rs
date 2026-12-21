@@ -249,9 +249,10 @@ pub struct LocalCell<D: Dir> {
     cuts: Mutex<BTreeMap<u64, NewVersion>>,
     /// cladefs: the URL of the bucket its cell is kept in, if its description names one.
     bucket: Option<String>,
-    /// Active storage ratchet version of this cell's owning bucket (board 15225), overriding
-    /// `dir.host().bucket().ratchet().storage()` for routed member buckets.
-    bucket_storage: Option<u32>,
+    /// Live storage-version ratchet of this cell's owning bucket (board 15225), overriding
+    /// `dir.host().bucket().ratchet()` for routed member buckets and observing runtime ratchet
+    /// advances without closing or reopening the cell.
+    bucket_ratchet: Option<Arc<formats::Ratchet>>,
     /// Its directory, taken for this process ([`Dir::take`]), and claimed for its opening
     /// ([`Dir::claim`]): closing it lets go of both, but of the taking what holds it still
     /// ([`LocalCell::hold_dir`]).
@@ -886,9 +887,9 @@ pub struct Recovering<D: Dir> {
     claim: Claim<D>,
     file: CellFile,
     wal: Recovered,
-    /// Owning bucket's active storage gate version, when known from `Bucket::storage_for`
+    /// Owning bucket's live storage ratchet, when known from `Bucket::ratchet_shared`
     /// (board 15225).
-    bucket_storage: Option<u32>,
+    bucket_ratchet: Option<Arc<formats::Ratchet>>,
 }
 
 /// Metadata observed by strictly read-only inspection of a closed bucket-backed cell
@@ -945,7 +946,7 @@ struct Assembled<D: Dir> {
     keys: Arc<Ring>,
     ephemeral: Option<ephemeral::Ephemeral>,
     checkpoint_bytes: u64,
-    bucket_storage: Option<u32>,
+    bucket_ratchet: Option<Arc<formats::Ratchet>>,
     /// cladefs: its cell's paths ([`LocalCell::paths`]).
     paths: bucket_cell::layout::Paths,
     local_punch_enabled: bool,
@@ -987,7 +988,7 @@ impl<D: Dir> LocalCell<D> {
             keys,
             ephemeral,
             checkpoint_bytes,
-            bucket_storage,
+            bucket_ratchet,
             paths,
             local_punch_enabled,
             local_punch,
@@ -1029,7 +1030,7 @@ impl<D: Dir> LocalCell<D> {
             block_size,
             cell,
             bucket,
-            bucket_storage,
+            bucket_ratchet,
             kind,
             version,
             cuts: Mutex::new(cuts),
@@ -1155,9 +1156,9 @@ pub struct Relocating {
 
 fn bucket_layout_format(
     host: Option<&Arc<crate::Host>>,
-    storage: Option<u32>,
+    ratchet: Option<&formats::Ratchet>,
 ) -> Result<u32, formats::gates::GateError> {
-    let storage = crate::layout::storage_for(|| host, storage);
+    let storage = crate::layout::storage_for(|| host, ratchet);
     bucket_cell::layout::format_for_storage(storage)
 }
 
@@ -1167,9 +1168,9 @@ fn bucket_layout_format(
 fn own_footer(
     extent: ExtentId,
     host: Option<&Arc<crate::Host>>,
-    storage: Option<u32>,
+    ratchet: Option<&formats::Ratchet>,
 ) -> Result<Vec<u8>, formats::gates::GateError> {
-    Ok(bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, storage)?))
+    Ok(bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, ratchet)?))
 }
 
 /// Removes local files that are already landed in the bucket without adopting them into the host's
@@ -1304,8 +1305,8 @@ impl<D: Dir> LocalCell<D> {
 
     /// cladefs: active storage format ratchet version governing this cell's bucket (doc-28).
     pub fn storage_version(&self) -> u32 {
-        if let Some(storage) = self.bucket_storage {
-            return storage;
+        if let Some(ratchet) = &self.bucket_ratchet {
+            return ratchet.storage();
         }
         let opened = self.opened.with(Mutex::lock);
         match opened.as_ref() {

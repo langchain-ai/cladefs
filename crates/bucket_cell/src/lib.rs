@@ -115,6 +115,8 @@ pub mod reader_pin;
 pub mod refs;
 pub mod states;
 #[cfg(feature = "full")]
+pub mod upgrade;
+#[cfg(feature = "full")]
 pub mod wal_loss;
 #[cfg(target_arch = "wasm32")]
 use getrandom as _;

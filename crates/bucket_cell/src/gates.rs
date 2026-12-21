@@ -546,6 +546,217 @@ impl Poller {
     }
 }
 
+/// Upgrade-sweeper view of a bucket's gates and recorded `storage_versions`, accepting legacy
+/// storage versions `1..=CURRENT_STORAGE` (and pre-ratchet / empty buckets) while still refusing
+/// buckets from builds newer than `CURRENT_STORAGE`.
+#[cfg(feature = "full")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UpgradeGates {
+    pub storage: u32,
+    pub storage_versions: BTreeSet<u32>,
+    /// True when the bucket has no `metadata.json` yet (`formats` v1, cut-short v2, or pre-ratchet).
+    pub formats_needs_move: bool,
+    /// True when the bucket is completely empty (no objects or prefixes).
+    pub empty: bool,
+}
+
+#[cfg(feature = "full")]
+fn validate_upgrade_gates(gates: Gates) -> Result<(), Error> {
+    use formats::gates::{
+        CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_REMOVED_FXFS, check_storage_versions_in,
+    };
+    if gates.storage == 0 || gates.storage > CURRENT_STORAGE {
+        return Err(Error::Gates(formats::gates::incompatible_storage(gates.storage)));
+    }
+    if !(OLDEST_REMOVED_FXFS..=CURRENT_REMOVED_FXFS).contains(&gates.removed_fxfs) {
+        let supported = if OLDEST_REMOVED_FXFS == CURRENT_REMOVED_FXFS {
+            format!("version {CURRENT_REMOVED_FXFS} alone")
+        } else {
+            format!("versions {OLDEST_REMOVED_FXFS} to {CURRENT_REMOVED_FXFS}")
+        };
+        return Err(Error::Gates(formats::GateError::IncompatibleGate {
+            knob: "fxfs",
+            gated: gates.removed_fxfs,
+            supported,
+        }));
+    }
+    check_storage_versions_in([gates.storage], 1..=CURRENT_STORAGE)?;
+    Ok(())
+}
+
+#[cfg(feature = "full")]
+fn validate_upgrade_versions(versions: &BTreeSet<u32>) -> Result<(), Error> {
+    formats::gates::check_storage_versions_in(
+        versions.iter().copied(),
+        1..=formats::gates::CURRENT_STORAGE,
+    )?;
+    Ok(())
+}
+
+#[cfg(feature = "full")]
+async fn stored_for_upgrade(bucket: &impl Bucket) -> Result<Option<Stored>, Error> {
+    let metadata = |object: bucket::Object| {
+        let decoded = Metadata::decode(&object.bytes)?;
+        validate_upgrade_gates(decoded.gates())?;
+        validate_upgrade_versions(&decoded.storage_versions)?;
+        Ok(Some(Stored::Metadata(decoded, object.meta.version)))
+    };
+    if let Some(object) = bucket::get(bucket, layout::METADATA).await? {
+        return metadata(object);
+    }
+    let Some(object) = bucket::get(bucket, layout::FORMATS).await? else {
+        return Ok(None);
+    };
+    let (gates, header) = Gates::decode_versioned(&object.bytes)?;
+    let moved = header >= MOVED;
+    if moved && let Some(object) = bucket::get(bucket, layout::METADATA).await? {
+        return metadata(object);
+    }
+    validate_upgrade_gates(gates)?;
+    Ok(Some(Stored::Formats { gates, moved, version: object.meta.version }))
+}
+
+#[cfg(feature = "full")]
+async fn found_for_upgrade(bucket: &impl Bucket) -> Result<Found, Error> {
+    if let Some(stored) = stored_for_upgrade(bucket).await? {
+        return Ok(Found::Stored(stored));
+    }
+    if !has_objects(bucket).await? {
+        return Ok(Found::Empty);
+    }
+    Ok(stored_for_upgrade(bucket).await?.map_or(Found::PreRatchet, Found::Stored))
+}
+
+/// Inspects `bucket`'s gates for the upgrade sweeper without modifying the bucket. Accepts legacy
+/// buckets from storage `1..=CURRENT_STORAGE` (and pre-ratchet / empty buckets) while refusing
+/// buckets from builds newer than `CURRENT_STORAGE`.
+#[cfg(feature = "full")]
+pub(crate) async fn inspect_for_upgrade(bucket: &impl Bucket) -> Result<UpgradeGates, Error> {
+    match found_for_upgrade(bucket).await? {
+        Found::Stored(Stored::Metadata(metadata, _)) => Ok(UpgradeGates {
+            storage: metadata.storage,
+            storage_versions: metadata.storage_versions,
+            formats_needs_move: false,
+            empty: false,
+        }),
+        Found::Stored(Stored::Formats { gates, .. }) => Ok(UpgradeGates {
+            storage: gates.storage,
+            storage_versions: (1..=gates.storage).collect(),
+            formats_needs_move: true,
+            empty: false,
+        }),
+        Found::PreRatchet => Ok(UpgradeGates {
+            storage: 1,
+            storage_versions: BTreeSet::from([1]),
+            formats_needs_move: true,
+            empty: false,
+        }),
+        Found::Empty => Ok(UpgradeGates {
+            storage: formats::gates::CURRENT_STORAGE,
+            storage_versions: BTreeSet::from([formats::gates::CURRENT_STORAGE]),
+            formats_needs_move: false,
+            empty: true,
+        }),
+    }
+}
+
+/// Monotonically ratchets `bucket` to [`Gates::current()`] for the upgrade sweeper, supporting
+/// pre-ratchet buckets, `formats` v1/v2 buckets at any storage `1..=CURRENT_STORAGE`, and
+/// `metadata.json` buckets with any `storage_versions` subset of `1..=CURRENT_STORAGE`. Preserves
+/// all existing `storage_versions` (adding `CURRENT_STORAGE`) and unknown JSON fields.
+#[cfg(feature = "full")]
+pub(crate) async fn ratchet_for_upgrade(bucket: &impl Bucket) -> Result<Ratcheted, Error> {
+    let to = Gates::current();
+    loop {
+        match found_for_upgrade(bucket).await? {
+            Found::Stored(Stored::Metadata(metadata, version)) => {
+                let from = metadata.gates();
+                if from == to {
+                    return Ok(Ratcheted { from, to, wrote: false });
+                }
+                let moved = metadata.moved_to(to).encode();
+                match bucket::update(bucket, layout::METADATA, moved, &version).await? {
+                    Updated::Updated(_) => return Ok(Ratcheted { from, to, wrote: true }),
+                    Updated::Changed => continue,
+                }
+            }
+            Found::Stored(Stored::Formats { gates: from, moved, version }) => {
+                if !moved {
+                    let moving = from.encode();
+                    match bucket::update(bucket, layout::FORMATS, moving, &version).await? {
+                        Updated::Updated(_) => {}
+                        Updated::Changed => continue,
+                    }
+                }
+                let held: BTreeSet<u32> = (1..=from.storage).collect();
+                let metadata = Metadata::new(from, held).moved_to(to).encode();
+                match bucket::create(bucket, layout::METADATA, metadata).await? {
+                    Created::Created(_) => return Ok(Ratcheted { from, to, wrote: true }),
+                    Created::Exists(_) => continue,
+                }
+            }
+            Found::PreRatchet => {
+                let from = Gates { storage: 1, removed_fxfs: formats::gates::CURRENT_REMOVED_FXFS };
+                match bucket::create(bucket, layout::FORMATS, from.encode()).await? {
+                    Created::Created(_) => {}
+                    Created::Exists(_) => continue,
+                }
+                let metadata = Metadata::new(from, BTreeSet::from([1])).moved_to(to).encode();
+                match bucket::create(bucket, layout::METADATA, metadata).await? {
+                    Created::Created(_) => return Ok(Ratcheted { from, to, wrote: true }),
+                    Created::Exists(_) => continue,
+                }
+            }
+            Found::Empty => {
+                match bucket::create(bucket, layout::FORMATS, to.encode()).await? {
+                    Created::Created(_) => {}
+                    Created::Exists(_) => continue,
+                }
+                let metadata = Metadata::new(to, BTreeSet::from([to.storage])).encode();
+                match bucket::create(bucket, layout::METADATA, metadata).await? {
+                    Created::Created(_) => return Ok(Ratcheted { from: to, to, wrote: true }),
+                    Created::Exists(_) => continue,
+                }
+            }
+        }
+    }
+}
+
+/// Shrinks `metadata.json`'s `storage_versions` via CAS, keeping only versions in `keep` plus
+/// `metadata.storage` (never adding versions, never dropping `metadata.storage`, and preserving
+/// `Metadata::unknown`). Refuses buckets ratcheted past `CURRENT_STORAGE`.
+/// Returns `(storage_versions_after, changed)`.
+#[cfg(feature = "full")]
+pub(crate) async fn shrink_storage_versions(
+    bucket: &impl Bucket,
+    keep: &BTreeSet<u32>,
+) -> Result<(BTreeSet<u32>, bool), Error> {
+    loop {
+        let Some(object) = bucket::get(bucket, layout::METADATA).await? else {
+            return Err(Error::Lost(layout::METADATA.to_owned()));
+        };
+        let metadata = Metadata::decode(&object.bytes)?;
+        validate_upgrade_gates(metadata.gates())?;
+        validate_upgrade_versions(&metadata.storage_versions)?;
+        let mut next_versions: BTreeSet<u32> = metadata
+            .storage_versions
+            .iter()
+            .copied()
+            .filter(|v| *v == metadata.storage || keep.contains(v))
+            .collect();
+        next_versions.insert(metadata.storage);
+        if next_versions == metadata.storage_versions {
+            return Ok((metadata.storage_versions, false));
+        }
+        let encoded = metadata.with_storage_versions(next_versions.clone()).encode();
+        Metadata::decode(&encoded)?;
+        match bucket::update(bucket, layout::METADATA, encoded, &object.meta.version).await? {
+            Updated::Updated(_) => return Ok((next_versions, true)),
+            Updated::Changed => continue,
+        }
+    }
+}
+
 #[cfg(all(test, feature = "full"))]
 mod tests {
     use super::*;

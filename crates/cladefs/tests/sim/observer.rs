@@ -155,7 +155,7 @@ impl CoverageReport {
         let _ = writeln!(
             out,
             "sim-diag[{harness}]: ops={total} effective={eff} ({eff_pct:.1}%) skipped={skip} ({skip_pct:.1}%) \
-             refused={refused} failed={failed} unique_ops={uops}/52 milestones={ms} \
+             refused={refused} failed={failed} unique_ops={uops}/{total_ops} milestones={ms} \
              buggify_sites={sites_fired}/{sites_asked} fired_total={total_fired}",
             total = self.ops_total,
             eff = self.ops_effective,
@@ -163,6 +163,7 @@ impl CoverageReport {
             refused = self.ops_refused,
             failed = self.ops_failed,
             uops = self.ops_executed.len(),
+            total_ops = super::ops::Op::VARIANT_COUNT,
             ms = self.milestones.len(),
         );
         // Top 6 highest-skip ops (min 50 attempts) so blind/no-op ops stand out immediately.
@@ -193,11 +194,8 @@ impl CoverageReport {
             let _ = writeln!(out);
         }
         // Peer WAL BUGGIFY sites specifically, plus any asked-but-never-fired sites.
-        let peer_wal_sites: Vec<_> = self
-            .buggify_sites
-            .iter()
-            .filter(|((file, _), _)| file.contains("peer_wal"))
-            .collect();
+        let peer_wal_sites: Vec<_> =
+            self.buggify_sites.iter().filter(|((file, _), _)| file.contains("peer_wal")).collect();
         if !peer_wal_sites.is_empty() {
             let _ = write!(out, "  peer-wal-buggify:");
             for ((file, line), (asked, fired)) in peer_wal_sites {

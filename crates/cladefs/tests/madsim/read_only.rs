@@ -468,6 +468,10 @@ impl bucket_cell::Bucket for AheadBucket {
     fn ratchet(&self) -> &formats::Ratchet {
         self.inner.ratchet()
     }
+
+    fn ratchet_shared(&self) -> std::sync::Arc<formats::Ratchet> {
+        self.inner.ratchet_shared()
+    }
 }
 
 /// Board 18895: multi-host madsim verification for `OpenCell::create_at_version_with_on` (the

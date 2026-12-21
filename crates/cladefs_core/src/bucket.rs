@@ -340,6 +340,52 @@ pub fn ratchet_bucket(
     Ok((gates, ratcheted.wrote))
 }
 
+/// cladefs: sweeps every object in the bucket at `url`, rewriting objects below `CURRENT_STORAGE`
+/// to the current format and shrinking `metadata.json`'s `storage_versions` once none remain
+/// (`cladefsctl sweep-storage`, board 19258).
+#[cfg(not(madsim))]
+pub fn sweep_storage(
+    url: &str,
+    options: bucket_cell::upgrade::Options,
+) -> Result<bucket_cell::upgrade::Report, crate::Error> {
+    sweep_storage_on(crate::Host::process(), url, options)
+}
+
+/// Like [`sweep_storage`], resolving KMS credentials and bucket options from `host`.
+#[cfg(not(madsim))]
+pub fn sweep_storage_on(
+    host: &crate::Host,
+    url: &str,
+    options: bucket_cell::upgrade::Options,
+) -> Result<bucket_cell::upgrade::Report, crate::Error> {
+    let bucket = crate::host_cell::bucket_admin_on(host, url).map_err(crate::Error::new)?;
+    let kms = if options.dry_run {
+        None
+    } else {
+        let vars = host
+            .kms_vars()
+            .map_err(|why| crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL)))?;
+        let has_kms = vars.get(extent_keys::kms::KMS_VAR).is_some()
+            || vars.get(extent_keys::kms::master::MASTER_KEY_VAR).is_some()
+            || vars.get(extent_keys::kms::master::MASTER_KEY_FILE_VAR).is_some();
+        if has_kms {
+            let host_kms = bucket_cell::bucket_kms::from_vars(&vars, || Ok(bucket.clone()))
+                .map_err(|why| {
+                    crate::Error::new(anyhow::anyhow!("{why}").context(Errno::EINVAL))
+                })?;
+            Some(keys::CachingKms::new(host_kms.shared()))
+        } else {
+            None
+        }
+    };
+    let report = on_buckets(bucket_cell::upgrade::sweep_bucket(&*bucket, kms.as_ref(), options))?;
+    if !options.dry_run {
+        crate::host_cell::advance_cached_ratchet_on(host, url, formats::Gates::current())
+            .map_err(crate::Error::new)?;
+    }
+    Ok(report)
+}
+
 /// The errno of `failure`, as doc-4 and doc-7 have them: a cell this writer lost, to another
 /// writer or deleted, or one nothing writes, is one the open cell takes no more commits for
 /// (`EROFS`); one a later placement holds, which a placement cut off takes back no more, or one

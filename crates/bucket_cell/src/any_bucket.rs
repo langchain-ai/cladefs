@@ -52,6 +52,7 @@ trait Erased: Send + Sync + 'static {
     fn stopping(&self) -> BoxFuture<'_, ()>;
     fn random_u64(&self) -> u64;
     fn ratchet(&self) -> &formats::Ratchet;
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet>;
 }
 
 impl<B: Bucket> Erased for B {
@@ -137,6 +138,10 @@ impl<B: Bucket> Erased for B {
 
     fn ratchet(&self) -> &formats::Ratchet {
         Bucket::ratchet(self)
+    }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        Bucket::ratchet_shared(self)
     }
 }
 
@@ -236,5 +241,9 @@ impl Bucket for AnyBucket {
 
     fn ratchet(&self) -> &formats::Ratchet {
         self.0.ratchet()
+    }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        self.0.ratchet_shared()
     }
 }

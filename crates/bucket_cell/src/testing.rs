@@ -453,6 +453,10 @@ impl Bucket for SimBucket {
     fn ratchet(&self) -> &formats::Ratchet {
         &self.ratchet
     }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        Arc::clone(&self.ratchet)
+    }
 }
 
 /// The same bucket, its requests taking effect at once and never failing: the simulation's view,
@@ -523,6 +527,10 @@ impl Bucket for Direct {
 
     fn ratchet(&self) -> &formats::Ratchet {
         self.0.ratchet()
+    }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        self.0.ratchet_shared()
     }
 }
 

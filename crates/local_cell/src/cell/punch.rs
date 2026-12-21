@@ -334,9 +334,10 @@ impl<D: Dir> LocalCell<D> {
         if !self.local_punch_enabled {
             return Ok(0);
         }
-        let Some(storage) = self.bucket_storage else {
+        let Some(ratchet) = &self.bucket_ratchet else {
             return Ok(0);
         };
+        let storage = ratchet.storage();
         if storage < bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
             return Ok(0);
         }

@@ -84,6 +84,26 @@ impl Held {
     pub(crate) fn version(&self) -> &Version {
         &self.version
     }
+
+    /// Replaces the underlying taking-record fields and ETag from `refreshed` (obtained via
+    /// [`read_record`]) while preserving this writer's in-memory counted epoch progress (`end`,
+    /// `runs`, `checkpoint`, `versions`, `fast_wal`, `dropped`, `state`) and local opening
+    /// metadata. Only valid when `refreshed` holds the exact same `(epoch, holder)` taking (e.g.
+    /// after an orthogonal `sweep-storage` or key-rotation swap).
+    #[cfg(feature = "full")]
+    pub(crate) fn refresh_record(&mut self, refreshed: Held) {
+        self.version = refreshed.version;
+        self.head = Head {
+            end: self.head.end,
+            runs: std::mem::take(&mut self.head.runs),
+            checkpoint: self.head.checkpoint,
+            versions: std::mem::take(&mut self.head.versions),
+            fast_wal: self.head.fast_wal.take(),
+            dropped: std::mem::take(&mut self.head.dropped),
+            state: self.head.state,
+            ..refreshed.head
+        };
+    }
 }
 
 /// `cell`'s head as a read, or a write, found it: its object's version, if there is one, which a

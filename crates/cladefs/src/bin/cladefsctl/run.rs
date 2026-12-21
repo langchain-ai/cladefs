@@ -9,7 +9,7 @@ use super::parse::{Command, HeadroomArg, Protocol};
 use super::render::{
     Stat, buckets_lines, counters_json, disk_json, ephemeral_hosts_lines, forgotten_lines,
     formats_lines, print_exports, print_value, print_versions, reloaded_lines, stat_json,
-    stats_json,
+    stats_json, sweep_storage_lines,
 };
 use anyhow::{Context as _, bail};
 use std::path::Path;
@@ -604,7 +604,8 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. } => unreachable!("served above"),
+            | Self::Ratchet { .. }
+            | Self::SweepStorage { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -618,6 +619,7 @@ impl Command {
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
                 | Self::Ratchet { .. }
+                | Self::SweepStorage { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -675,6 +677,30 @@ impl Command {
                     .with_context(|| format!("ratcheting {url}'s format gates"))?;
                 print!("{}", formats_lines(gates));
                 println!("changed {}", u8::from(changed));
+            }
+            Self::SweepStorage { url, dry_run, concurrency, settle_secs, shrink, json } => {
+                let options = bucket_cell::upgrade::Options {
+                    dry_run,
+                    concurrency,
+                    settle_wait: std::time::Duration::from_secs(settle_secs),
+                    shrink,
+                };
+                let report =
+                    cladefs::bucket::sweep_storage_on(cladefs::Host::process(), &url, options)
+                        .map_err(printable)
+                        .with_context(|| format!("sweeping storage versions in {url}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", sweep_storage_lines(&report));
+                }
+                if !dry_run && (!report.failed.is_empty() || !report.unknown_keys.is_empty()) {
+                    bail!(
+                        "sweep-storage completed with {} failed object(s) and {} unknown key(s)",
+                        report.failed.len(),
+                        report.unknown_keys.len()
+                    );
+                }
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -787,7 +813,8 @@ impl Command {
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
-            | Self::Ratchet { .. } => unreachable!("handled above"),
+            | Self::Ratchet { .. }
+            | Self::SweepStorage { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

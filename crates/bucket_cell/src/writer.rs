@@ -634,16 +634,32 @@ impl<B: Bucket> Writer<B> {
         layout::Framing { format: self.bucket_format(), paths: self.paths }
     }
 
+    fn sync_ratchet(&self) -> (u32, u32) {
+        let live = self.bucket.ratchet().storage();
+        let cached = self.storage.load(std::sync::atomic::Ordering::Acquire);
+        if live > cached {
+            // `Writer::holding` checked `cached >= OLDEST_WRITABLE_STORAGE` and `Ratchet::advance`
+            // rejects values above `CURRENT_STORAGE`, so any `live > cached` lies strictly inside
+            // this build's writable storage range.
+            let format = layout::format_for_storage(live)
+                .expect("live ratchet advance above writable cached storage is always writable");
+            self.format.store(format, std::sync::atomic::Ordering::Release);
+            self.storage.store(live, std::sync::atomic::Ordering::Release);
+            return (live, format);
+        }
+        (cached, self.format.load(std::sync::atomic::Ordering::Acquire))
+    }
+
     /// The active storage format ratchet version for this writer's cell's owning bucket
     /// (board 15200).
     pub fn storage(&self) -> u32 {
-        self.storage.load(std::sync::atomic::Ordering::Acquire)
+        self.sync_ratchet().0
     }
 
     /// The bucket layout format version gated by this writer's cell's owning bucket ratchet
     /// (doc-28, board 15048, board 15200).
     pub fn bucket_format(&self) -> u32 {
-        self.format.load(std::sync::atomic::Ordering::Acquire)
+        self.sync_ratchet().1
     }
 
     /// Highest segment replayed past the starting checkpoint during takeover that freed extents
@@ -751,6 +767,75 @@ impl<B: Bucket> Writer<B> {
         Ok(())
     }
 
+    /// Refreshes `held` after a `head::swap` ETag mismatch if the remote `<C>head` is STILL this
+    /// writer's exact taking (e.g. an orthogonal same-epoch rewrite like `sweep-storage` or key
+    /// rotation bumped `format`/`swaps` without changing ownership, WAL, promotion, or transfer
+    /// state). Preserves this writer's in-memory counted epoch progress (`end`, `runs`,
+    /// `checkpoint`, `versions`, `fast_wal`, `dropped`, `state`) and local opening metadata.
+    /// Returns `Ok(true)` if `held` was refreshed and the caller may retry `head::swap`, or
+    /// `Ok(false)` if this writer was genuinely fenced or an ownership field changed.
+    async fn refresh_if_same_taking(&self, held: &mut head::Held) -> Result<bool, Error> {
+        let read = head::read_record(&*self.bucket, self.cell).await?;
+        let Some(refreshed) = read.into_held()? else {
+            return Ok(false);
+        };
+        let same_taking = refreshed.head.epoch == self.epoch
+            && refreshed.head.holder == self.holder
+            && refreshed.head.owner == held.head.owner
+            && !refreshed.head.deleted()
+            && !refreshed.head.shredded
+            && refreshed.head.token == held.head.token
+            && refreshed.head.kind == held.head.kind
+            && refreshed.head.level == held.head.level
+            && refreshed.head.ephemeral_owner == held.head.ephemeral_owner
+            && refreshed.head.wal == held.head.wal
+            && refreshed.head.wal_peer == held.head.wal_peer
+            && refreshed.head.promoting == held.head.promoting
+            && refreshed.head.transfer == held.head.transfer
+            && refreshed.version() != held.version();
+        if !same_taking {
+            return Ok(false);
+        }
+        held.refresh_record(refreshed);
+        Ok(true)
+    }
+
+    /// Executes a same-taking `head::swap`, tolerating bounded orthogonal ETag advances (such as
+    /// `sweep-storage` or key rotation) that leave this writer's taking untouched.
+    async fn swap_held(
+        &self,
+        held: &mut head::Held,
+        mutate: impl Fn(&mut layout::Head),
+    ) -> Result<(), Error> {
+        const ORTHOGONAL_RETRIES: usize = 4;
+        for attempt in 0..=ORTHOGONAL_RETRIES {
+            let mut next = held.head.clone();
+            mutate(&mut next);
+            match head::swap(&*self.bucket, self.cell, held, next).await {
+                Ok(swapped) => {
+                    let opens_later = held.opens_later;
+                    let take_leftovers = std::mem::take(&mut held.take_leftovers);
+                    let ordered_recovery_origin = held.ordered_recovery_origin;
+                    let prior_level = held.prior_level;
+                    *held = swapped;
+                    held.opens_later = opens_later;
+                    held.take_leftovers = take_leftovers;
+                    held.ordered_recovery_origin = ordered_recovery_origin;
+                    held.prior_level = prior_level;
+                    return Ok(());
+                }
+                Err(Error::Fenced) if attempt < ORTHOGONAL_RETRIES => {
+                    if self.refresh_if_same_taking(held).await? {
+                        continue;
+                    }
+                    return Err(Error::Fenced);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(Error::Fenced)
+    }
+
     /// The `Record::wal_peer` currently recorded on `<C>head` for this writer's taking.
     pub fn wal_peer(&self) -> Option<layout::WalPeer> {
         self.inner().wal_peer.clone()
@@ -783,11 +868,7 @@ impl<B: Bucket> Writer<B> {
         }
         if let Some(peer) = &wal_peer {
             peer.check(self.epoch).map_err(Error::Corrupt)?;
-            let mut storage = self.storage();
-            if storage < layout::STORAGE_PEER_WAL {
-                storage = self.bucket.ratchet().storage();
-                self.storage.store(storage, std::sync::atomic::Ordering::Release);
-            }
+            let storage = self.storage();
             if storage < layout::STORAGE_PEER_WAL {
                 return Err(Error::FormatGated {
                     family: "storage",
@@ -818,8 +899,6 @@ impl<B: Bucket> Writer<B> {
             self.inner().wal_peer = wal_peer;
             return Ok(false);
         }
-        let mut next = held.head.clone();
-        next.wal_peer = wal_peer.clone();
         struct UncertainGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             armed: bool,
@@ -832,11 +911,14 @@ impl<B: Bucket> Writer<B> {
             }
         }
         let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
+        let swapped = self
+            .swap_held(&mut held, |head| {
+                head.wal_peer = wal_peer.clone();
+            })
+            .await;
         guard.armed = false;
         match swapped {
-            Ok(swapped) => {
-                *held = swapped;
+            Ok(()) => {
                 let mut inner = self.inner();
                 inner.wal_peer = wal_peer;
                 inner.wal_uncertain = false;
@@ -885,8 +967,6 @@ impl<B: Bucket> Writer<B> {
             self.inner().wal = wal;
             return Ok(false);
         }
-        let mut next = held.head.clone();
-        next.wal = wal;
         struct UncertainGuard<'a, B: Bucket> {
             writer: &'a Writer<B>,
             armed: bool,
@@ -899,11 +979,14 @@ impl<B: Bucket> Writer<B> {
             }
         }
         let mut guard = UncertainGuard { writer: self, armed: true };
-        let swapped = head::swap(&*self.bucket, self.cell, &held, next).await;
+        let swapped = self
+            .swap_held(&mut held, |head| {
+                head.wal = wal;
+            })
+            .await;
         guard.armed = false;
         match swapped {
-            Ok(swapped) => {
-                *held = swapped;
+            Ok(()) => {
                 let mut inner = self.inner();
                 inner.wal = wal;
                 inner.wal_uncertain = false;
@@ -1014,12 +1097,76 @@ impl<B: Bucket> Writer<B> {
         span.set_count(trace::BYTES, bytes);
         let own_keys: Vec<String> = own.iter().map(|(key, _)| key.clone()).collect();
         let creates = futures::stream::iter(own).map(|(key, body)| async move {
-            let check = |bytes: &[u8]| {
-                extent_frame::check(bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))
+            let keys = self.keys.of(self.cell.id);
+            let (mut bytes, _grant) = self.read_body_for_upload(&key, &body, true).await?;
+            extent_frame::check(&bytes).map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
+            let (extent_id, mut cur_format) = {
+                let raw_footer = extent_frame::footer(&bytes, &keys)
+                    .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
+                let extent_id = layout::decode_own_extent_footer(raw_footer)?;
+                let fmt = leading_footer_format(raw_footer).ok_or_else(|| {
+                    Error::Corrupt(format!("{key}: own extent footer missing format"))
+                })?;
+                (extent_id, fmt)
             };
-            match self.create(&key, &body, check).await? {
+            let live_format = self.bucket_format();
+            if cur_format < live_format {
+                bytes = extent_frame::restamp(
+                    &bytes,
+                    &layout::own_extent_footer_as(extent_id, live_format),
+                    &keys,
+                )
+                .map_err(|err| Error::Corrupt(format!("{key}: restamp failed: {err}")))?;
+                cur_format = live_format;
+            }
+            let bytes = bytes::Bytes::from(bytes);
+            match self
+                .put_object_refreshing(&key, bytes.clone(), |cur| {
+                    let live = self.bucket_format();
+                    if live <= cur_format {
+                        return None;
+                    }
+                    let restamped = extent_frame::restamp(
+                        cur,
+                        &layout::own_extent_footer_as(extent_id, live),
+                        &keys,
+                    )
+                    .expect("already-authenticated own extent restamps under cell keys");
+                    cur_format = live;
+                    Some(bytes::Bytes::from(restamped))
+                })
+                .await?
+            {
                 Created::Created(_) => Ok(()),
-                Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another extent"))),
+                Created::Exists(existing) => {
+                    if let Ok(Some((_, existing_footer))) =
+                        same_framed_content(&bytes, &existing.bytes, &keys)
+                        && let Ok(found_extent) = layout::decode_own_extent_footer(existing_footer)
+                        && found_extent == extent_id
+                        && let Some(existing_format) = leading_footer_format(existing_footer)
+                    {
+                        let target = self.bucket_format();
+                        if existing_format < target {
+                            let upgraded = extent_frame::restamp(
+                                &existing.bytes,
+                                &layout::own_extent_footer_as(extent_id, target),
+                                &keys,
+                            )
+                            .expect("already-authenticated existing extent restamps");
+                            // Upgrade our own earlier-format landed extent in place;
+                            // `Updated::Changed` means `sweep-storage` already upgraded it.
+                            let _ = bucket::update(
+                                &*self.bucket,
+                                &key,
+                                upgraded,
+                                &existing.meta.version,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                    Err(Error::Corrupt(format!("{key} holds another extent")))
+                }
             }
         });
         // cladefs: in a simulation, one at a time, as a host short of connections would (doc-24).
@@ -1029,22 +1176,87 @@ impl<B: Bucket> Writer<B> {
             return Err(self.stop(error));
         }
         let key = self.paths.segment(self.cell, segment, self.epoch);
-        let taken = |bytes: &[u8]| {
-            let keys = self.keys.of(self.cell.id);
-            match layout::Segment::footer_under(bytes, &keys)? == footer {
-                true => Ok(()),
-                false => Err(Error::Corrupt(format!("{key} ends with another footer than taken"))),
-            }
-        };
+        let keys = self.keys.of(self.cell.id);
         failpoint!("writer::upload");
-        let created = if pregranted {
-            self.create_pregranted(&key, &framed, taken).await
-        } else {
-            self.create(&key, &framed, taken).await
-        };
-        match created {
+        let uploaded = async {
+            let (mut bytes, _grant) = self.read_body_for_upload(&key, &framed, !pregranted).await?;
+            let mut cur_format = {
+                let raw_footer = extent_frame::footer(&bytes, &keys)
+                    .map_err(|err| Error::Corrupt(format!("{key}: {err}")))?;
+                let decoded_footer = layout::decode_segment_footer(raw_footer)?;
+                if decoded_footer != footer {
+                    return Err(Error::Corrupt(format!(
+                        "{key} ends with another footer than taken"
+                    )));
+                }
+                leading_footer_format(raw_footer).ok_or_else(|| {
+                    Error::Corrupt(format!("{key}: segment footer missing format"))
+                })?
+            };
+            let live_format = self.bucket_format();
+            if cur_format < live_format {
+                bytes = extent_frame::restamp(
+                    &bytes,
+                    &layout::encode_segment_footer_as(&footer, live_format),
+                    &keys,
+                )
+                .map_err(|err| Error::Corrupt(format!("{key}: restamp failed: {err}")))?;
+                cur_format = live_format;
+            }
+            let bytes = bytes::Bytes::from(bytes);
+            match self
+                .put_object_refreshing(&key, bytes.clone(), |cur| {
+                    let live = self.bucket_format();
+                    if live <= cur_format {
+                        return None;
+                    }
+                    let restamped = extent_frame::restamp(
+                        cur,
+                        &layout::encode_segment_footer_as(&footer, live),
+                        &keys,
+                    )
+                    .expect("already-authenticated own segment restamps under cell keys");
+                    cur_format = live;
+                    Some(bytes::Bytes::from(restamped))
+                })
+                .await?
+            {
+                Created::Created(_) => Ok(()),
+                Created::Exists(existing) => {
+                    if let Ok(Some((_, existing_footer))) =
+                        same_framed_content(&bytes, &existing.bytes, &keys)
+                        && let Ok(found_footer) = layout::decode_segment_footer(existing_footer)
+                        && found_footer == footer
+                        && let Some(existing_format) = leading_footer_format(existing_footer)
+                    {
+                        let target = self.bucket_format();
+                        if existing_format < target {
+                            let upgraded = extent_frame::restamp(
+                                &existing.bytes,
+                                &layout::encode_segment_footer_as(&footer, target),
+                                &keys,
+                            )
+                            .expect("already-authenticated existing segment restamps");
+                            // Upgrade our own earlier-format landed segment in place;
+                            // `Updated::Changed` means `sweep-storage` already upgraded it.
+                            let _ = bucket::update(
+                                &*self.bucket,
+                                &key,
+                                upgraded,
+                                &existing.meta.version,
+                            )
+                            .await?;
+                        }
+                        return Ok(());
+                    }
+                    Err(Error::Corrupt(format!("{key} holds another segment")))
+                }
+            }
+        }
+        .await;
+        match uploaded {
             Err(error) => Err(self.stop(error)),
-            Ok(Created::Created(_)) => {
+            Ok(()) => {
                 failpoint!("writer::uploaded");
                 let mut inner = self.inner();
                 for own_key in own_keys {
@@ -1055,10 +1267,6 @@ impl<B: Bucket> Writer<B> {
                     pending.objects = None;
                 }
                 Ok(())
-            }
-            // Another object at its key, which only this writer writes: a key written twice.
-            Ok(Created::Exists(_)) => {
-                Err(self.stop(Error::Corrupt(format!("{key} holds another segment"))))
             }
         }
     }
@@ -1179,38 +1387,18 @@ impl<B: Bucket> Writer<B> {
 
     /// Executes one object-storage create PUT while tracking active PUT concurrency and recording
     /// per-PUT duration and payload size on [`Self::budget`] (board 17254).
-    async fn put_object(&self, key: &str, bytes: Vec<u8>) -> Result<Created, Error> {
+    async fn put_object_refreshing(
+        &self,
+        key: &str,
+        bytes: bytes::Bytes,
+        refresh: impl FnMut(&bytes::Bytes) -> Option<bytes::Bytes>,
+    ) -> Result<Created, Error> {
         let len = bytes.len() as u64;
         let _in_flight = self.budget.start_put();
         let started = std::time::Instant::now();
-        let created = bucket::create(&*self.bucket, key, bytes).await?;
+        let created = bucket::create_refreshing(&*self.bucket, key, bytes, refresh).await?;
         self.budget.record_put(started.elapsed(), len);
         Ok(created)
-    }
-
-    /// Creates the object at `key` of `body`'s bytes, unless an object is there
-    /// ([`bucket::create`]), once `check` passes them: read once the writer's budget has room for
-    /// them, and held only until the create is done.
-    async fn create(
-        &self,
-        key: &str,
-        body: &Body,
-        check: impl FnOnce(&[u8]) -> Result<(), Error>,
-    ) -> Result<Created, Error> {
-        let (bytes, _grant) = self.read_body_for_upload(key, body, true).await?;
-        check(&bytes)?;
-        self.put_object(key, bytes).await
-    }
-
-    async fn create_pregranted(
-        &self,
-        key: &str,
-        body: &Body,
-        check: impl FnOnce(&[u8]) -> Result<(), Error>,
-    ) -> Result<Created, Error> {
-        let (bytes, _grant) = self.read_body_for_upload(key, body, false).await?;
-        check(&bytes)?;
-        self.put_object(key, bytes).await
     }
 
     /// cladefs: the head as its newest counted state names it, with the segments acknowledged
@@ -1789,7 +1977,7 @@ impl<B: Bucket> Writer<B> {
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
         self.format.store(format, std::sync::atomic::Ordering::Release);
         let _checkpoint_grant = self.budget.hold(Priority::Demand, est_bytes).await;
-        let (state, checkpoint_bytes) = {
+        let (state, checkpoint_bytes, kept) = {
             let inner = self.inner();
             let mut state = inner.state.clone();
             for pending in inner.pending.range(..=through).map(|(_, p)| p) {
@@ -1799,16 +1987,51 @@ impl<B: Bucket> Writer<B> {
                 state.spent.insert_run(start, end);
             }
             debug_assert!(state.begun.is_none(), "a checkpoint of a commit begun");
-            let (checkpoint_bytes, _kept) =
+            let (checkpoint_bytes, kept) =
                 crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
-            (state, checkpoint_bytes)
+            (state, checkpoint_bytes, kept)
         };
         let key = self.paths.checkpoint(self.cell, through, self.epoch);
-        match self.put_object(&key, checkpoint_bytes).await {
+        let mut cur_format = format;
+        let encrypting = self.keys.try_encrypting()?;
+        let put_result = self
+            .put_object_refreshing(&key, bytes::Bytes::from(checkpoint_bytes), |_| {
+                let live = self.bucket_format();
+                if live <= cur_format {
+                    return None;
+                }
+                let (reencoded, _) = crate::checkpoint::encode_kept_as(&state, &encrypting, live);
+                cur_format = live;
+                Some(bytes::Bytes::from(reencoded))
+            })
+            .await;
+        match put_result {
             Err(error) => return Err(self.stop(error)),
             Ok(Created::Created(_)) => {}
-            Ok(Created::Exists(_)) => {
-                return Err(self.stop(Error::Corrupt(format!("{key} holds another checkpoint"))));
+            Ok(Created::Exists(existing)) => {
+                let keys = self.keys.of(self.cell.id);
+                if let Ok((found, existing_format)) =
+                    crate::checkpoint::decode_under_with_format(&existing.bytes, &keys, self.paths)
+                    && found == (State { lengths: kept, ..state.clone() })
+                {
+                    let target = self.bucket_format();
+                    if existing_format < target {
+                        let (upgraded, _) =
+                            crate::checkpoint::encode_kept_as(&state, &encrypting, target);
+                        // Upgrade our own earlier-format landed checkpoint in place;
+                        // `Updated::Changed` means `sweep-storage` already upgraded it.
+                        if let Err(err) =
+                            bucket::update(&*self.bucket, &key, upgraded, &existing.meta.version)
+                                .await
+                        {
+                            return Err(self.stop(Error::from(err)));
+                        }
+                    }
+                } else {
+                    return Err(
+                        self.stop(Error::Corrupt(format!("{key} holds another checkpoint")))
+                    );
+                }
             }
         }
         failpoint!("writer::acknowledge");
@@ -1846,10 +2069,14 @@ impl<B: Bucket> Writer<B> {
         self.write_state(true, |head| head).await?;
         let mut held = self.held.lock().await;
         self.reconcile_wal_if_uncertain(&mut held).await?;
-        let next = layout::Head { token: final_token, promoting: None, ..held.head.clone() };
-        match head::swap(&*self.bucket, self.cell, &held, next).await {
-            Ok(swapped) => *held = swapped,
-            Err(error) => return Err(self.stop(error)),
+        if let Err(error) = self
+            .swap_held(&mut held, |head| {
+                head.token = final_token;
+                head.promoting = None;
+            })
+            .await
+        {
+            return Err(self.stop(error));
         }
         drop(held);
         failpoint!("writer::acknowledged");
@@ -1993,9 +2220,19 @@ impl<B: Bucket> Writer<B> {
         let format = layout::format_for_storage(storage)?;
         self.storage.store(storage, std::sync::atomic::Ordering::Release);
         self.format.store(format, std::sync::atomic::Ordering::Release);
-        let (checkpoint, kept) =
-            crate::checkpoint::encode_kept_as(&state, self.keys.try_encrypting()?, format);
-        self.put_object(&key, checkpoint).await?;
+        let encrypting = self.keys.try_encrypting()?;
+        let (checkpoint, kept) = crate::checkpoint::encode_kept_as(&state, &encrypting, format);
+        let mut cur_format = format;
+        self.put_object_refreshing(&key, bytes::Bytes::from(checkpoint), |_| {
+            let live = self.bucket_format();
+            if live <= cur_format {
+                return None;
+            }
+            let (reencoded, _) = crate::checkpoint::encode_kept_as(&state, &encrypting, live);
+            cur_format = live;
+            Some(bytes::Bytes::from(reencoded))
+        })
+        .await?;
         {
             let mut inner = self.inner();
             inner.checkpoint = inner.checkpoint.max(Some(segment));
@@ -2151,6 +2388,45 @@ fn transient_local_resource(err: &std::io::Error) -> bool {
     use std::io::ErrorKind::{Interrupted, OutOfMemory, QuotaExceeded, StorageFull, WouldBlock};
     matches!(err.kind(), StorageFull | QuotaExceeded | Interrupted | WouldBlock | OutOfMemory)
         || host_fs::transient_errno(err, false)
+}
+
+/// Leading little-endian `u32` bucket layout format version of an encoded segment or own-extent
+/// footer.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn leading_footer_format(raw_footer: &[u8]) -> Option<u32> {
+    let head = raw_footer.get(..4)?;
+    let arr: [u8; 4] = head.try_into().expect("4-byte prefix");
+    Some(u32::from_le_bytes(arr))
+}
+
+/// Checks whether `existing` is an in-place restamped copy of `uploaded` under `keys`: identical
+/// authenticated frame dimensions, encryption parameters (key ID + random salt), stored part
+/// layout, and bit-for-bit identical encrypted part payload bytes, returning both authenticated
+/// raw footers so the caller can verify semantic footer equality.
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn same_framed_content<'a>(
+    uploaded: &'a [u8],
+    existing: &'a [u8],
+    keys: &dyn extent_frame::Keys,
+) -> Result<Option<(&'a [u8], &'a [u8])>, extent_frame::Error> {
+    let a = extent_frame::Parts::of(uploaded, keys)?;
+    let b = extent_frame::Parts::of(existing, keys)?;
+    if a.frame.data_len != b.frame.data_len
+        || a.frame.stored_len != b.frame.stored_len
+        || a.frame.encryption != b.frame.encryption
+        || a.stored != b.stored
+    {
+        return Ok(None);
+    }
+    let Ok(stored_len) = usize::try_from(a.frame.stored_len) else {
+        return Ok(None);
+    };
+    if uploaded.get(..stored_len) != existing.get(..stored_len) {
+        return Ok(None);
+    }
+    let a_footer = extent_frame::footer(uploaded, keys)?;
+    let b_footer = extent_frame::footer(existing, keys)?;
+    Ok(Some((a_footer, b_footer)))
 }
 
 /// Whether `err` is a local host `EIO` (retried up to `Writer::MAX_BODY_EIO_RETRIES`, board 15186).

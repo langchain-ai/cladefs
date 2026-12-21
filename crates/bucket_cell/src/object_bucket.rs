@@ -1276,6 +1276,10 @@ impl Bucket for ObjectBucket {
     fn ratchet(&self) -> &formats::Ratchet {
         &self.inner.ratchet
     }
+
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        Arc::clone(&self.inner.ratchet)
+    }
 }
 
 /// How long a request that failed `failures` times in a row waits before it goes again: from 50 ms,

@@ -2832,7 +2832,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     async fn opened(
         self: &Arc<Self>,
         writer: Writer<B>,
-        _bucket: &Arc<B>,
+        bucket: &Arc<B>,
         mut recovering: Recovering<D>,
         options: crate::Options,
         placement: u64,
@@ -2840,9 +2840,10 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
         let (cache, parts) = (self.options.cache.clone(), self.options.held.clone());
         let writer = Arc::new(writer.uploading_within(self.uploads.clone()));
         let keys = writer.keys().clone();
-        // Propagate the target cell's owning bucket storage gate into `LocalCell` framing and WAL
-        // recovery so routed member cells respect their member bucket's ratchet (board 15225).
-        recovering.with_bucket_storage(writer.storage());
+        // Propagate the target cell's owning bucket storage ratchet into `LocalCell` framing and
+        // WAL recovery so routed member cells respect their member bucket's ratchet (board 15225)
+        // and already-open cells adopt monotonic ratchet advances without reopening.
+        recovering.with_bucket_ratchet(bucket.ratchet_shared());
 
         let head_now = writer.head();
         let head_level = head_now.level;

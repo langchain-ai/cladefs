@@ -985,6 +985,16 @@ impl Cache {
         }
     }
 
+    /// Drops any cached tail and parts for `key` across every shard (used when a checkpoint object
+    /// was rewritten in place by `sweep-storage` and a cached tail became stale).
+    pub async fn invalidate_object(&self, key: &str) {
+        for shard in &self.shards {
+            if shard.is_initialized() && shard.has_key(key) {
+                shard.drop_superseded(key, false).await;
+            }
+        }
+    }
+
     /// Keeps `bytes`, the stored bytes of part `part` of the object at `key`, on the shard that
     /// holds its tail.
     pub async fn keep_part(&self, key: &str, part: u64, bytes: &[u8]) -> io::Result<()> {

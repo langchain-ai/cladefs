@@ -285,20 +285,51 @@ fn listed_then_gone(cell: CellId) -> Error {
 }
 
 /// Creates `state`, `cell`'s, at its key: written once, one of its own landed though its answer
-/// was lost found its own ([`bucket::create`]); another's there, corrupt. The writer's alone
-/// ([`crate::Writer`], of `full`, board 16378).
+/// was lost found its own ([`bucket::create_refreshing`]); another's there, corrupt. Tolerates an
+/// in-place format upgrade (e.g. `cladefsctl sweep-storage`) between a lost-response PUT and its
+/// retry, and re-encodes on retry if the bucket's storage ratchet advanced during backoff. The
+/// writer's alone ([`crate::Writer`], of `full`, board 16378).
 #[cfg(feature = "full")]
 pub(crate) async fn create(
     bucket: &impl Bucket,
     cell: CellId,
     state: &EpochState,
 ) -> Result<(), Error> {
-    let storage = bucket.ratchet().storage();
+    let mut storage = bucket.ratchet().storage();
     let (_, bytes) = state.encode_for_storage(storage)?;
     let key = layout::state(cell, state.epoch, state.n);
-    match bucket::create(bucket, &key, bytes).await? {
+    match bucket::create_refreshing(bucket, &key, bytes::Bytes::from(bytes), |_| {
+        let live = bucket.ratchet().storage();
+        if live <= storage {
+            return None;
+        }
+        // `storage` already passed `encode_for_storage`, and `Ratchet::advance` rejects values
+        // above `CURRENT_STORAGE`, so `live > storage` is always writable.
+        let (_, reencoded) = state
+            .encode_for_storage(live)
+            .expect("live ratchet advance above writable storage is always writable");
+        storage = live;
+        Some(bytes::Bytes::from(reencoded))
+    })
+    .await?
+    {
         bucket::Created::Created(_) => Ok(()),
-        bucket::Created::Exists(_) => Err(Error::Corrupt(format!("{key} holds another state"))),
+        bucket::Created::Exists(existing) => {
+            if let Ok(found) = EpochState::decode(cell, state.epoch, state.n, &existing.bytes)
+                && found == (EpochState { format: found.format, ..state.clone() })
+            {
+                let live = bucket.ratchet().storage();
+                if let Ok((target_format, upgraded)) = state.encode_for_storage(live)
+                    && found.format < target_format
+                {
+                    // Upgrade our own earlier-format landed state in place; `Updated::Changed`
+                    // means `sweep-storage` already upgraded it concurrently.
+                    let _ = bucket::update(bucket, &key, upgraded, &existing.meta.version).await?;
+                }
+                return Ok(());
+            }
+            Err(Error::Corrupt(format!("{key} holds another state")))
+        }
     }
 }
 
