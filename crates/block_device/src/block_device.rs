@@ -170,6 +170,9 @@ struct Inner {
     sparse_denom: u64,
     /// Maximum cached radix-tree nodes retained in `pages`, restored across `abort_staged`.
     max_cached_nodes: usize,
+    /// Optional daemon-scoped memory tracker attached to `pages` and preserved across
+    /// `stage`/`abort_staged`.
+    memory: Option<Arc<crate::MemoryTracker>>,
 }
 
 impl Inner {
@@ -651,6 +654,7 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
+            memory: None,
         })
     }
 
@@ -677,6 +681,7 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
+            memory: None,
         };
         let mut reclaim = ReclaimState::default();
         let Some(root) = decoded else {
@@ -1814,6 +1819,31 @@ impl BlockDevice {
         }
     }
 
+    /// Attaches a daemon-scoped [`crate::MemoryTracker`] so this device's `dirty_buf`,
+    /// `plan_data`, and `plan_owners` heap allocations are counted by the memory governor and
+    /// proactively shrunk under memory pressure.
+    pub fn attach_memory_tracker(self: &Arc<Self>, tracker: Arc<crate::MemoryTracker>) {
+        tracker.register(self);
+        let mut inner = self.inner.lock_sync();
+        inner.pages.set_memory_tracker(Some(Arc::clone(&tracker)));
+        if let Some(staged) = &mut inner.staged {
+            staged.committed.set_memory_tracker(Some(Arc::clone(&tracker)));
+        }
+        inner.memory = Some(tracker);
+    }
+
+    /// Releases idle reusable heap buffers (`plan_data`, `plan_owners`, and when clean `dirty_buf`)
+    /// back to the allocator without blocking behind an active I/O flush.
+    pub fn shrink_idle_buffers(&self) {
+        let Some(mut inner) = self.inner.try_lock() else {
+            return;
+        };
+        inner.pages.shrink_idle_buffers();
+        if let Some(staged) = &mut inner.staged {
+            staged.committed.shrink_idle_buffers();
+        }
+    }
+
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
     /// bounding dirty in-memory state across multi-chunk operations while keeping a single atomic
     /// commit boundary at the next [`BlockDevice::flush`] (board 15220).
@@ -1845,6 +1875,7 @@ impl BlockDevice {
                     .context("snapshotting committed tree before staging")?;
             committed.set_sparse_denom(inner.sparse_denom);
             committed.set_max_nodes(inner.max_cached_nodes);
+            committed.set_memory_tracker(inner.memory.clone());
             Some(committed)
         } else {
             None
@@ -1941,6 +1972,7 @@ impl BlockDevice {
             inner.pages = staged.committed;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
+            inner.pages.set_memory_tracker(inner.memory.clone());
             self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
@@ -1949,6 +1981,7 @@ impl BlockDevice {
                 .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
+            inner.pages.set_memory_tracker(inner.memory.clone());
             self.tree_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -2670,5 +2703,74 @@ mod tests {
         let mut got = vec![0u8; BLOCKS * BS];
         assert_eq!(bd.read(0, &mut got).unwrap(), got.len());
         assert_eq!(got, data, "cancelled flush must leave last committed root intact");
+    }
+
+    #[test]
+    fn memory_tracker_counts_dirty_and_plan_buffers_and_evicts_retained_capacity() {
+        const BS: usize = 4096;
+        const WRITE_LEN: usize = 2 << 20;
+        let tracker = Arc::new(crate::MemoryTracker::new());
+        let releases = Arc::new(AtomicUsize::new(0));
+        let releases_cb = Arc::clone(&releases);
+        tracker.set_on_release(Arc::new(move || {
+            releases_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let open_dev = || {
+            let dev = FakeDevice::new(4096, BS as u32).calm().with_atomic_commits();
+            let bd = BlockDevice::open(DeviceHolder::new(dev), Options::default()).unwrap();
+            bd.attach_memory_tracker(Arc::clone(&tracker));
+            bd
+        };
+        let bd1 = open_dev();
+        let bd2 = open_dev();
+
+        let data = vec![0x3cu8; WRITE_LEN];
+        bd1.write(0, &data).unwrap();
+        bd2.write(0, &data).unwrap();
+        assert!(
+            tracker.held() >= (2 * WRITE_LEN) as u64,
+            "expected >= {} held, got {}",
+            2 * WRITE_LEN,
+            tracker.held()
+        );
+        assert!(tracker.peak() >= tracker.held());
+
+        // Stage + flush retains reusable scratch buffers under default retain_cap (16 MiB).
+        bd1.stage().unwrap();
+        bd1.flush().unwrap();
+        bd2.flush().unwrap();
+        assert!(
+            tracker.held() > 0,
+            "default retain_cap should keep reusable dirty/plan buffers before eviction"
+        );
+
+        // Governor eviction shrinks idle retained buffers across all live BlockDevices and lowers
+        // retain_cap so subsequent flushes/aborts release buffers immediately.
+        let before_releases = releases.load(Ordering::Relaxed);
+        tracker.evict_to(0);
+        assert_eq!(tracker.held(), 0, "evict_to(0) must release all idle buffers");
+        assert_eq!(tracker.retain_cap(), 0);
+        assert!(releases.load(Ordering::Relaxed) > before_releases);
+
+        // With retain_cap == 0, staging + aborting releases dirty/plan buffers immediately.
+        bd1.write(0, &data).unwrap();
+        assert!(tracker.held() >= WRITE_LEN as u64);
+        bd1.stage().unwrap();
+        bd1.abort_staged().unwrap();
+        assert_eq!(tracker.held(), 0, "abort_staged under retain_cap=0 must release all buffers");
+
+        // Flushing under retain_cap == 0 must also drop reusable buffers rather than pinning 16 MiB.
+        bd1.write(0, &data).unwrap();
+        assert!(tracker.held() >= WRITE_LEN as u64);
+        bd1.flush().unwrap();
+        assert_eq!(tracker.held(), 0, "flush under retain_cap=0 must release all buffers");
+
+        // Unflushed dirty data released on Drop must also zero out the tracker.
+        bd2.write(0, &data).unwrap();
+        assert!(tracker.held() >= WRITE_LEN as u64);
+        drop(bd1);
+        drop(bd2);
+        assert_eq!(tracker.held(), 0, "dropping BlockDevices must release all tracked bytes");
     }
 }

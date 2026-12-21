@@ -103,8 +103,8 @@ pub(super) struct Classified {
 
 pub(super) struct Layout {
     pub(super) extents: Vec<(ExtentId, u32)>,
-    pub(super) data: Vec<u8>,
-    pub(super) owners: Vec<Owner>,
+    pub(super) data: TrackedBuf<u8>,
+    pub(super) owners: TrackedBuf<Owner>,
     pub(super) changed_ranges: Vec<Range<u64>>,
     pub(super) max_blocks: usize,
 }
@@ -119,8 +119,8 @@ impl Pages {
     /// `BlockDevice::flush` when all changes were already written via `BlockDevice::stage`.
     pub fn empty_plan(&self) -> Plan {
         Plan {
-            data: Vec::new(),
-            owners: Vec::new(),
+            data: TrackedBuf::new(self.memory.clone()),
+            owners: TrackedBuf::new(self.memory.clone()),
             extents: Vec::new(),
             changed: Vec::new(),
             nodes: Vec::new(),
@@ -437,10 +437,10 @@ impl Pages {
         } else {
             (chunks_written.div_ceil(fanout as usize) + height as usize).min(scratch.rebuilt.len())
         };
-        let mut data = std::mem::take(&mut self.plan_data);
+        let mut data = self.plan_data.take();
         data.clear();
         data.reserve((chunks_written + est_nodes) * block_size);
-        let mut owners = std::mem::take(&mut self.plan_owners);
+        let mut owners = self.plan_owners.take();
         owners.clear();
         owners.reserve(chunks_written + est_nodes);
         scratch.chunk_refs.clear();
@@ -689,16 +689,10 @@ impl Pages {
             self.owners.insert_untrimmed(extent, ext_owners);
         }
         self.owners.insert_many(&extents, &owners);
-        data.clear();
-        if data.capacity() > 16 << 20 {
-            data.shrink_to(16 << 20);
-        }
+        let retain = self.retain_cap();
+        data.clear_and_trim_bytes(retain);
         self.plan_data = data;
-        owners.clear();
-        let max_owners = (16 << 20) / std::mem::size_of::<Owner>();
-        if owners.capacity() > max_owners {
-            owners.shrink_to(max_owners);
-        }
+        owners.clear_and_trim_bytes(retain);
         self.plan_owners = owners;
         let cut = self.cut;
         let old_n = self.tree.counts[0];
@@ -738,10 +732,10 @@ impl Pages {
         let dirty = std::mem::take(&mut self.dirty);
         let holes = std::mem::take(&mut self.holes);
         if self.region.is_none() {
-            self.dirty_buf.clear();
+            self.dirty_buf.clear_and_trim_bytes(retain);
             self.dirty_free.clear();
-            if self.dirty_buf.capacity() > 16 << 20 {
-                self.dirty_buf.shrink_to(16 << 20);
+            if retain == 0 {
+                self.dirty_free.shrink_to_fit();
             }
             return;
         }
@@ -794,10 +788,10 @@ impl Pages {
                 }
             }
         }
-        self.dirty_buf.clear();
+        self.dirty_buf.clear_and_trim_bytes(retain);
         self.dirty_free.clear();
-        if self.dirty_buf.capacity() > 16 << 20 {
-            self.dirty_buf.shrink_to(16 << 20);
+        if retain == 0 {
+            self.dirty_free.shrink_to_fit();
         }
     }
 }
@@ -941,9 +935,9 @@ impl TreeSnapshot {
 /// A commit of the contents, planned ([`Pages::plan`]).
 pub(crate) struct Plan {
     /// The blocks to write, in order, the extents' one after another.
-    pub(super) data: Vec<u8>,
+    pub(super) data: TrackedBuf<u8>,
     /// What each of them holds.
-    pub(super) owners: Vec<Owner>,
+    pub(super) owners: TrackedBuf<Owner>,
     /// The extents to write, and the blocks each holds.
     pub(super) extents: Vec<(ExtentId, u32)>,
     /// The chunk ranges it writes or discards.

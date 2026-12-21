@@ -429,7 +429,9 @@ impl BlockImage {
             return Err(Errno::EINVAL);
         }
         let open_cell_for_dev = open_cell.clone();
-        let opened = open_block_device(open_cell_for_dev, read_only).await?;
+        let opened =
+            open_block_device(open_cell_for_dev, read_only, daemon.memory.block_buffers.clone())
+                .await?;
         let (blocks, size, block_size) = opened;
         let (queue, flusher) = if read_only {
             (None, None)
@@ -963,6 +965,7 @@ impl BlockImage {
 async fn open_block_device(
     open_cell: Arc<OpenCell>,
     read_only: bool,
+    memory: Arc<block_device::MemoryTracker>,
 ) -> Result<(Arc<BlockDevice>, u64, u32), Errno> {
     let device = cladefs_fs::OpenCellDevice::for_guest_disk(open_cell).map_err(|err| {
         log::error!("cladefsd: creating OpenCellDevice for BLOCK_ATTACH: {err:#}");
@@ -979,6 +982,7 @@ async fn open_block_device(
         blocks.set_sparse_denom(SPARSE_DENOM);
     }
     blocks.set_max_cached_nodes(MAX_CACHED_NODES);
+    blocks.attach_memory_tracker(memory);
     let size = blocks.size().map_err(|err| {
         log::error!("cladefsd: querying BlockDevice size on BLOCK_ATTACH: {err:#}");
         Errno::EIO

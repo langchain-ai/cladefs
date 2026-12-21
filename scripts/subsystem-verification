@@ -9,8 +9,8 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate block_device production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  block_device.rs format.rs lib.rs pages/journal.rs pages/mod.rs pages/owners.rs pages/plan.rs
-  pages/tree.rs testing.rs window.rs
+  block_device.rs format.rs lib.rs memory.rs pages/journal.rs pages/mod.rs pages/owners.rs
+  pages/plan.rs pages/tree.rs testing.rs window.rs
 
 crate bucket_cell production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
@@ -156,7 +156,8 @@ e2e //crates/cladefsd:version_exports_test cladefsd/src/tests/guest_exports.rs t
 hostile //crates/cladefsd:cladefsd_test cladefsd/src/tests/hostile.rs a_compromised_vm_process_harms_no_tenant_beside_it
   memory_backend.rs memory_backend/error.rs memory_backend/guest_memory.rs memory_backend/handler.rs
   memory_backend/handler/cold.rs
-  memory_backend/handler/commit_queue.rs memory_backend/handler/commit_worker.rs
+  memory_backend/handler/commit_memory.rs memory_backend/handler/commit_queue.rs
+  memory_backend/handler/commit_worker.rs
   memory_backend/handler/diff.rs memory_backend/handler/disk.rs memory_backend/handler/faults.rs
   memory_backend/handler/flush.rs memory_backend/handler/live.rs
   memory_backend/handler/lookahead.rs memory_backend/handler/persist.rs

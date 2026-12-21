@@ -63,6 +63,7 @@ use tokio::io::unix::AsyncFd;
 use tokio::sync::mpsc as async_mpsc;
 
 mod cold;
+mod commit_memory;
 mod commit_queue;
 #[cfg(target_os = "linux")]
 mod commit_worker;
@@ -82,8 +83,11 @@ mod vq_decode;
 #[cfg(target_os = "linux")]
 mod vq_worker;
 
+pub(crate) use commit_memory::DiskCommitMemory;
+
 #[cfg(target_os = "linux")]
 use cold::*;
+use commit_memory::*;
 use commit_queue::*;
 #[cfg(target_os = "linux")]
 use commit_worker::*;
@@ -1447,7 +1451,7 @@ impl Vm {
         }
         let runtime = tenant.daemon().runtime().handle().clone();
         let cell = embedded.open_cell().clone();
-        let blocks = open_blocks(&embedded)?;
+        let blocks = open_blocks(&embedded, Arc::clone(&tenant.daemon().memory.block_buffers))?;
         let image = blocks.size().map_err(|err| Error::Storage(err.context("its image's size")))?;
         if source.is_some()
             && (image != 0 || end == 0 || diffs.is_some() || matches!(filling, Filling::Eager))
@@ -2360,7 +2364,8 @@ impl Vm {
             // Caller timed out/cancelled before we committed to parking: restore our live handle
             // and keep the VM running without parking (review 541 #3503, review 550 #3556).
             let cell = embedded.open_cell().clone();
-            let blocks = open_blocks(&embedded)?;
+            let blocks =
+                open_blocks(&embedded, Arc::clone(&self.tenant.daemon().memory.block_buffers))?;
             self.memory = Some(MemoryHandle::served(blocks, cell, embedded, &self.peer));
             drop(swap_hold);
             return Ok(());
@@ -2378,14 +2383,15 @@ impl Vm {
             }
         };
         let cell = embedded.open_cell().clone();
-        let blocks = match open_blocks(&embedded) {
-            Ok(blocks) => blocks,
-            Err(err) => {
-                // A closed channel means the receiver has gone.
-                let _ = ack.send(Err(err.clone_diagnostic()));
-                return Err(err);
-            }
-        };
+        let blocks =
+            match open_blocks(&embedded, Arc::clone(&self.tenant.daemon().memory.block_buffers)) {
+                Ok(blocks) => blocks,
+                Err(err) => {
+                    // A closed channel means the receiver has gone.
+                    let _ = ack.send(Err(err.clone_diagnostic()));
+                    return Err(err);
+                }
+            };
         self.memory = Some(MemoryHandle::served(blocks, cell, embedded, &self.peer));
         let rebound = self.rebind_memory_extents(&placed);
         drop(swap_hold);
@@ -3502,7 +3508,10 @@ const MEMORY_CELL_MAX_CACHED_NODES: usize = 64;
 
 /// Opens a fresh [`BlockDevice`] view over `embedded`'s cell, discarding any uncommitted writes
 /// from an earlier handle.
-pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevice>, Error> {
+pub(super) fn open_blocks(
+    embedded: &Arc<EmbeddedCell>,
+    memory: Arc<block_device::MemoryTracker>,
+) -> Result<Arc<BlockDevice>, Error> {
     let device = embedded
         .device()
         .map_err(|err| Error::Storage(err.context("its memory cell as a device")))?;
@@ -3512,6 +3521,7 @@ pub(super) fn open_blocks(embedded: &Arc<EmbeddedCell>) -> Result<Arc<BlockDevic
     )
     .map_err(|err| Error::Storage(err.context("its memory cell's image")))?;
     blocks.set_max_cached_nodes(MEMORY_CELL_MAX_CACHED_NODES);
+    blocks.attach_memory_tracker(memory);
     Ok(blocks)
 }
 

@@ -33,6 +33,7 @@ use crate::format::{
     MAX_JOURNAL_ENTRIES, MAX_JOURNAL_RUNS_PER_ENTRY, MAX_JOURNAL_TOTAL_BLOCKS, Owner, Ref,
     SPARSE_KEPT, TreeRoot,
 };
+use crate::memory::{DEFAULT_RETAIN_CAP, MemoryTracker, TrackedBuf};
 use crate::window::{Contents, Extents};
 use anyhow::{Context as _, Error, ensure};
 use extent_device::{Device, ExtentId, WriteFlags, WriteOptions};
@@ -136,8 +137,9 @@ pub(crate) struct Pages {
     /// The chunks written since, whole: each maps a chunk index to its byte offset inside
     /// `dirty_buf` (avoiding per-page heap allocations across commits).
     dirty: BTreeMap<u64, usize>,
-    /// Contiguous backing storage for `dirty` chunks, reused across commits.
-    dirty_buf: Vec<u8>,
+    /// Contiguous backing storage for `dirty` chunks, reused across commits and tracked by
+    /// `memory` when attached.
+    dirty_buf: TrackedBuf<u8>,
     /// Recycled `block_size`-byte offsets inside `dirty_buf` freed by `discard`/`resize`.
     dirty_free: Vec<usize>,
     /// The chunks discarded since that the last commit holds data in, none of them in `dirty`:
@@ -172,10 +174,15 @@ pub(crate) struct Pages {
     /// commit: kept in memory so the next commit compacts every sparse extent instead of dropping
     /// overflow candidates permanently (board 15833, review 477 #3013).
     pending_sparse: Vec<(ExtentId, u32)>,
-    /// Reusable backing storage for `Plan::data`, recycled in `Pages::apply` (capped at 16 MiB).
-    plan_data: Vec<u8>,
-    /// Reusable backing storage for `Plan::owners`, recycled in `Pages::apply` (capped at 16 MiB).
-    plan_owners: Vec<Owner>,
+    /// Reusable backing storage for `Plan::data`, recycled in `Pages::apply` (capped by
+    /// `memory.retain_cap()`, default 16 MiB).
+    plan_data: TrackedBuf<u8>,
+    /// Reusable backing storage for `Plan::owners`, recycled in `Pages::apply` (capped by
+    /// `memory.retain_cap()`, default 16 MiB).
+    plan_owners: TrackedBuf<Owner>,
+    /// Optional daemon-scoped memory tracker governing `dirty_buf`, `plan_data`, and
+    /// `plan_owners`.
+    memory: Option<Arc<MemoryTracker>>,
     /// Reusable planning scratch containers (board 15419).
     scratch: PlanScratch,
     journal: JournalIndex,
@@ -310,7 +317,7 @@ impl Pages {
             size: root.size,
             cut,
             dirty: BTreeMap::new(),
-            dirty_buf: Vec::new(),
+            dirty_buf: TrackedBuf::new(None),
             dirty_free: Vec::new(),
             holes: Vec::new(),
             region: None,
@@ -321,8 +328,9 @@ impl Pages {
             live_counts: HashMap::new(),
             sparse_denom: 2,
             pending_sparse: Vec::new(),
-            plan_data: Vec::new(),
-            plan_owners: Vec::new(),
+            plan_data: TrackedBuf::new(None),
+            plan_owners: TrackedBuf::new(None),
+            memory: None,
             scratch: PlanScratch::default(),
             journal: journal_index,
             journal_cache: HashMap::new(),
@@ -337,6 +345,30 @@ impl Pages {
 
     pub fn set_sparse_denom(&mut self, denom: u64) {
         self.sparse_denom = denom.max(2);
+    }
+
+    /// Attaches a daemon-scoped [`MemoryTracker`] to `dirty_buf`, `plan_data`, and `plan_owners`.
+    pub(crate) fn set_memory_tracker(&mut self, tracker: Option<Arc<MemoryTracker>>) {
+        self.dirty_buf.attach(tracker.clone());
+        self.plan_data.attach(tracker.clone());
+        self.plan_owners.attach(tracker.clone());
+        self.memory = tracker;
+    }
+
+    pub(super) fn retain_cap(&self) -> usize {
+        self.memory.as_ref().map_or(DEFAULT_RETAIN_CAP, |m| m.retain_cap())
+    }
+
+    /// Releases idle reusable heap buffers (`plan_data`, `plan_owners`, and when clean `dirty_buf`
+    /// and `dirty_free`) back to the allocator.
+    pub(crate) fn shrink_idle_buffers(&mut self) {
+        self.plan_data.clear_and_trim_bytes(0);
+        self.plan_owners.clear_and_trim_bytes(0);
+        if self.dirty.is_empty() {
+            self.dirty_buf.clear_and_trim_bytes(0);
+            self.dirty_free.clear();
+            self.dirty_free.shrink_to_fit();
+        }
     }
 
     fn block_size(&self) -> usize {
@@ -1157,10 +1189,11 @@ impl Pages {
     /// Returns recycled slots to [`Self::dirty_free`] and resets [`Self::dirty_buf`] when empty.
     fn free_dirty_slots(&mut self, removed: BTreeMap<u64, usize>) {
         if self.dirty.is_empty() {
-            self.dirty_buf.clear();
+            let retain = self.retain_cap();
+            self.dirty_buf.clear_and_trim_bytes(retain);
             self.dirty_free.clear();
-            if self.dirty_buf.capacity() > 16 << 20 {
-                self.dirty_buf.shrink_to(16 << 20);
+            if retain == 0 {
+                self.dirty_free.shrink_to_fit();
             }
         } else {
             self.dirty_free.extend(removed.into_values());

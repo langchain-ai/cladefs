@@ -321,7 +321,7 @@ impl Pages {
         let data_in_dirty_buf = contiguous_dirty_buf
             && total_bytes <= TRANSFER_PIECE
             && self.dirty_buf.len() >= data_bytes;
-        let mut data = std::mem::take(&mut self.plan_data);
+        let mut data = self.plan_data.take();
         data.clear();
         let mut changed = if self.region.is_some() { Vec::with_capacity(n) } else { Vec::new() };
         if data_in_dirty_buf {
@@ -330,7 +330,9 @@ impl Pages {
             }
             if let Some(ob) = owner_len {
                 data.reserve(ob);
-                format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, &mut data);
+                data.with_vec(|v| {
+                    format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, v);
+                });
             }
         } else {
             data.reserve(total_bytes);
@@ -341,7 +343,9 @@ impl Pages {
                 data.extend_from_slice(&self.dirty_buf[off..off + bs]);
             }
             if has_owners {
-                format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, &mut data);
+                data.with_vec(|v| {
+                    format::encode_chunk_owners_into(self.dirty.keys().copied(), bs, v);
+                });
             }
         }
         Ok(Some(JournalPlan {
@@ -369,10 +373,8 @@ impl Pages {
             has_owners,
             ..
         } = plan;
-        data.clear();
-        if data.capacity() > 16 << 20 {
-            data.shrink_to(16 << 20);
-        }
+        let retain = self.retain_cap();
+        data.clear_and_trim_bytes(retain);
         self.plan_data = data;
         for dead_ext in &dead {
             self.journal_owned.remove(dead_ext);
@@ -431,10 +433,10 @@ impl Pages {
                 }
             }
         }
-        self.dirty_buf.clear();
+        self.dirty_buf.clear_and_trim_bytes(retain);
         self.dirty_free.clear();
-        if self.dirty_buf.capacity() > 16 << 20 {
-            self.dirty_buf.shrink_to(16 << 20);
+        if retain == 0 {
+            self.dirty_free.shrink_to_fit();
         }
     }
 
@@ -549,7 +551,7 @@ impl Pages {
 pub(crate) struct JournalPlan {
     /// When `dirty_buf_len > 0`, holds only the optional owners trailer (block data is read
     /// zero-copy from `Pages::dirty_buf[..dirty_buf_len]`); otherwise holds blocks + owners.
-    pub(super) data: Vec<u8>,
+    pub(super) data: TrackedBuf<u8>,
     pub(super) dirty_buf_len: usize,
     pub extent: ExtentId,
     pub entry: JournalEntry,
@@ -594,7 +596,7 @@ impl JournalPlan {
                     .write_slices_with_post_durable(
                         self.extent,
                         0,
-                        &[blocks, &self.data],
+                        &[blocks, &self.data[..]],
                         options,
                         on_durable.take(),
                     )
@@ -615,7 +617,7 @@ impl JournalPlan {
                 .write_slices_with_post_durable(
                     self.extent,
                     0,
-                    &[&self.data],
+                    &[&self.data[..]],
                     options,
                     on_durable.take(),
                 )

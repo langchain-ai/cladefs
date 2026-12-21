@@ -22,6 +22,17 @@ pub(super) struct CopyShard {
     pub(super) cv: Condvar,
 }
 
+#[cfg(target_os = "linux")]
+fn sync_pool_scratch(buf: &Vec<u8>, tracked: &mut usize, counter: &AtomicU64) {
+    let now = buf.capacity();
+    if now > *tracked {
+        counter.fetch_add((now - *tracked) as u64, Ordering::Relaxed);
+    } else if *tracked > now {
+        counter.fetch_sub((*tracked - now) as u64, Ordering::Relaxed);
+    }
+    *tracked = now;
+}
+
 /// Process-wide sharded worker pool for `F_DISK` copy tasks (`process_vm_readv` and streaming
 /// sync commits): each VM pins to one shard so its copy tasks execute in strict FIFO order and
 /// reuse the shard's scratch buffer without spawning an OS thread per VM.
@@ -29,15 +40,37 @@ pub(super) struct CopyShard {
 pub(super) struct DiskCopyPool {
     pub(super) shards: Vec<Arc<CopyShard>>,
     pub(super) next_shard: std::sync::atomic::AtomicUsize,
+    scratch_bytes: Arc<AtomicU64>,
+    shrink_gen: Arc<AtomicU64>,
 }
 
 #[cfg(target_os = "linux")]
 impl DiskCopyPool {
-    pub(super) fn global() -> &'static Self {
+    fn slot() -> &'static OnceLock<DiskCopyPool> {
         // The process shares worker threads across disks. Jobs carry their own disk state.
         static POOL: OnceLock<DiskCopyPool> = OnceLock::new();
-        POOL.get_or_init(|| {
+        &POOL
+    }
+
+    pub(super) fn scratch_bytes() -> u64 {
+        Self::slot().get().map_or(0, |p| p.scratch_bytes.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn shrink_scratch() {
+        let Some(pool) = Self::slot().get() else {
+            return;
+        };
+        pool.shrink_gen.fetch_add(1, Ordering::AcqRel);
+        for shard in &pool.shards {
+            shard.cv.notify_all();
+        }
+    }
+
+    pub(super) fn global() -> &'static Self {
+        Self::slot().get_or_init(|| {
             let count = disk_pool_threads();
+            let scratch_bytes = Arc::new(AtomicU64::new(0));
+            let shrink_gen = Arc::new(AtomicU64::new(0));
             let mut shards = Vec::with_capacity(count);
             for i in 0..count {
                 let shard = Arc::new(CopyShard {
@@ -45,24 +78,49 @@ impl DiskCopyPool {
                     cv: Condvar::new(),
                 });
                 let worker = shard.clone();
+                let scratch_counter = Arc::clone(&scratch_bytes);
+                let shrink_counter = Arc::clone(&shrink_gen);
                 // cladefs: outside the simulation: shared daemon pool for VM disk copies (doc-24).
                 std::thread::Builder::new()
                     .name(format!("cladefsd disk copy {i}"))
                     .spawn(move || {
                         let mut scratch = Vec::new();
+                        let mut tracked = 0usize;
+                        let mut seen_shrink = shrink_counter.load(Ordering::Acquire);
                         loop {
                             let job = {
                                 let mut q =
                                     worker.queue.lock().unwrap_or_else(PoisonError::into_inner);
                                 while q.is_empty() {
+                                    let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                                    if cur_shrink != seen_shrink {
+                                        seen_shrink = cur_shrink;
+                                        if scratch.capacity() > 0 {
+                                            scratch = Vec::new();
+                                            sync_pool_scratch(
+                                                &scratch,
+                                                &mut tracked,
+                                                &scratch_counter,
+                                            );
+                                        }
+                                    }
                                     if scratch.capacity() > 0 {
                                         let (guard, wait_res) = worker
                                             .cv
                                             .wait_timeout(q, COMMIT_IDLE_SHRINK_DELAY)
                                             .unwrap_or_else(PoisonError::into_inner);
                                         q = guard;
-                                        if wait_res.timed_out() && q.is_empty() {
+                                        let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                                        if (wait_res.timed_out() || cur_shrink != seen_shrink)
+                                            && q.is_empty()
+                                        {
+                                            seen_shrink = cur_shrink;
                                             scratch = Vec::new();
+                                            sync_pool_scratch(
+                                                &scratch,
+                                                &mut tracked,
+                                                &scratch_counter,
+                                            );
                                         }
                                     } else {
                                         q = worker
@@ -74,12 +132,23 @@ impl DiskCopyPool {
                                 q.pop_front().expect("checked non-empty")
                             };
                             job(&mut scratch);
+                            let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                            if cur_shrink != seen_shrink {
+                                seen_shrink = cur_shrink;
+                                scratch = Vec::new();
+                            }
+                            sync_pool_scratch(&scratch, &mut tracked, &scratch_counter);
                         }
                     })
                     .expect("spawning shared disk copy pool worker");
                 shards.push(shard);
             }
-            Self { shards, next_shard: std::sync::atomic::AtomicUsize::new(0) }
+            Self {
+                shards,
+                next_shard: std::sync::atomic::AtomicUsize::new(0),
+                scratch_bytes,
+                shrink_gen,
+            }
         })
     }
 
@@ -117,28 +186,64 @@ pub(super) struct FlushPoolState {
 #[cfg(target_os = "linux")]
 pub(super) struct DiskFlushPool {
     pub(super) state: Arc<(Mutex<FlushPoolState>, Condvar)>,
+    scratch_bytes: Arc<AtomicU64>,
+    shrink_gen: Arc<AtomicU64>,
 }
 
 #[cfg(target_os = "linux")]
 impl DiskFlushPool {
-    pub(super) fn global() -> &'static Self {
+    fn slot() -> &'static OnceLock<DiskFlushPool> {
         // The process shares worker threads across disks. Jobs carry their own disk state.
         static POOL: OnceLock<DiskFlushPool> = OnceLock::new();
-        POOL.get_or_init(|| {
+        &POOL
+    }
+
+    pub(super) fn scratch_bytes() -> u64 {
+        Self::slot().get().map_or(0, |p| p.scratch_bytes.load(Ordering::Relaxed))
+    }
+
+    pub(super) fn shrink_scratch() {
+        let Some(pool) = Self::slot().get() else {
+            return;
+        };
+        pool.shrink_gen.fetch_add(1, Ordering::AcqRel);
+        pool.state.1.notify_all();
+    }
+
+    pub(super) fn global() -> &'static Self {
+        Self::slot().get_or_init(|| {
             let state = Arc::new((Mutex::new(FlushPoolState::default()), Condvar::new()));
+            let scratch_bytes = Arc::new(AtomicU64::new(0));
+            let shrink_gen = Arc::new(AtomicU64::new(0));
             let count = disk_pool_threads();
             for i in 0..count {
                 let shared = state.clone();
+                let scratch_counter = Arc::clone(&scratch_bytes);
+                let shrink_counter = Arc::clone(&shrink_gen);
                 // cladefs: outside the simulation: shared daemon pool for VM disk flushes (doc-24).
                 std::thread::Builder::new()
                     .name(format!("cladefsd disk flush {i}"))
                     .spawn(move || {
                         let mut coalesce_buf = Vec::new();
+                        let mut tracked = 0usize;
+                        let mut seen_shrink = shrink_counter.load(Ordering::Acquire);
                         loop {
                             let driver = {
                                 let (lock, cv) = &*shared;
                                 let mut s = lock.lock().unwrap_or_else(PoisonError::into_inner);
                                 loop {
+                                    let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                                    if cur_shrink != seen_shrink {
+                                        seen_shrink = cur_shrink;
+                                        if coalesce_buf.capacity() > 0 {
+                                            coalesce_buf = Vec::new();
+                                            sync_pool_scratch(
+                                                &coalesce_buf,
+                                                &mut tracked,
+                                                &scratch_counter,
+                                            );
+                                        }
+                                    }
                                     let now = Instant::now();
                                     while let Some((&(at, _), drv)) = s.delayed.first_key_value() {
                                         if drv.strong_count() == 0 {
@@ -179,12 +284,20 @@ impl DiskFlushPool {
                                                 .wait_timeout(s, dur)
                                                 .unwrap_or_else(PoisonError::into_inner);
                                             s = guard;
-                                            if wait_res.timed_out()
-                                                && s.ready.is_empty()
-                                                && next_delay.is_none()
+                                            let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                                            if (cur_shrink != seen_shrink
+                                                || (wait_res.timed_out()
+                                                    && s.ready.is_empty()
+                                                    && next_delay.is_none()))
                                                 && coalesce_buf.capacity() > 0
                                             {
+                                                seen_shrink = cur_shrink;
                                                 coalesce_buf = Vec::new();
+                                                sync_pool_scratch(
+                                                    &coalesce_buf,
+                                                    &mut tracked,
+                                                    &scratch_counter,
+                                                );
                                             }
                                         }
                                         None => {
@@ -194,11 +307,17 @@ impl DiskFlushPool {
                                 }
                             };
                             driver.drive(&mut coalesce_buf);
+                            let cur_shrink = shrink_counter.load(Ordering::Acquire);
+                            if cur_shrink != seen_shrink {
+                                seen_shrink = cur_shrink;
+                                coalesce_buf = Vec::new();
+                            }
+                            sync_pool_scratch(&coalesce_buf, &mut tracked, &scratch_counter);
                         }
                     })
                     .expect("spawning shared disk flush pool worker");
             }
-            Self { state }
+            Self { state, scratch_bytes, shrink_gen }
         })
     }
 
@@ -245,7 +364,7 @@ where
                 let linger = if has_closed_staged {
                     None
                 } else {
-                    s.linger_remaining(now, self.coalesce_window)
+                    s.linger_remaining(now, self.coalesce_window, self.shared.memory.is_pressured())
                 };
                 match linger {
                     None => {
@@ -333,7 +452,7 @@ where
                             blocks: group.blocks,
                             discards: Vec::new(),
                             slices: Vec::new(),
-                            bytes: Vec::new(),
+                            bytes: CommitBuf::empty(),
                             flush: false,
                             abort_staged: true,
                         });
@@ -347,10 +466,7 @@ where
                     } else {
                         if s.buf_pool_cap > 0 {
                             if s.closed || s.idle_shrink_at.is_some_and(|at| at <= now) {
-                                s.buf_pool.clear();
-                                s.buf_pool.shrink_to_fit();
-                                s.buf_pool_cap = 0;
-                                s.idle_shrink_at = None;
+                                s.clear_buf_pool(&self.shared.memory);
                             } else if let Some(at) = s.idle_shrink_at {
                                 s.delayed_deadline = Some(at);
                                 next_delay = Some(at);
@@ -361,7 +477,11 @@ where
                         break;
                     }
                 } else {
-                    if let Some(remaining) = s.linger_remaining(now, self.coalesce_window) {
+                    if let Some(remaining) = s.linger_remaining(
+                        now,
+                        self.coalesce_window,
+                        self.shared.memory.is_pressured(),
+                    ) {
                         let at = now + remaining;
                         s.delayed_deadline = Some(at);
                         next_delay = Some(at);
@@ -381,7 +501,12 @@ where
                     if s.failed_disks.contains(&target) {
                         let mut pool_cap = s.buf_pool_cap;
                         for item in batch.drain(..) {
-                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                            recycle_buf_locked(
+                                &mut s.buf_pool,
+                                &mut pool_cap,
+                                &self.shared.memory,
+                                item.bytes,
+                            );
                         }
                         s.buf_pool_cap = pool_cap;
                         if s.buf_pool_cap > 0 {
@@ -401,10 +526,20 @@ where
                         let mut pool_cap = s.buf_pool_cap;
                         if s.unflushed_group.contains_key(&target) {
                             for item in batch.drain(1..) {
-                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                                recycle_buf_locked(
+                                    &mut s.buf_pool,
+                                    &mut pool_cap,
+                                    &self.shared.memory,
+                                    item.bytes,
+                                );
                             }
                             let bytes = std::mem::take(&mut batch[0].bytes);
-                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
+                            recycle_buf_locked(
+                                &mut s.buf_pool,
+                                &mut pool_cap,
+                                &self.shared.memory,
+                                bytes,
+                            );
                             batch[0].discards.clear();
                             batch[0].slices.clear();
                             batch[0].abort_staged = true;
@@ -413,7 +548,12 @@ where
                             s.buf_pool_cap = pool_cap;
                         } else {
                             for item in batch.drain(..) {
-                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                                recycle_buf_locked(
+                                    &mut s.buf_pool,
+                                    &mut pool_cap,
+                                    &self.shared.memory,
+                                    item.bytes,
+                                );
                             }
                             s.buf_pool_cap = pool_cap;
                             s.recompute_cached_pending_discards(target);
@@ -535,7 +675,12 @@ where
                         s.in_flight_discard_ops.clear();
                         let mut pool_cap = s.buf_pool_cap;
                         for item in batch.drain(..) {
-                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                            recycle_buf_locked(
+                                &mut s.buf_pool,
+                                &mut pool_cap,
+                                &self.shared.memory,
+                                item.bytes,
+                            );
                         }
                         batch_meta.clear();
                         s.buf_pool_cap = pool_cap;
@@ -558,7 +703,12 @@ where
                                 if urgent {
                                     s.urgent_queued = s.urgent_queued.saturating_sub(1);
                                 }
-                                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                                recycle_buf_locked(
+                                    &mut s.buf_pool,
+                                    &mut pool_cap,
+                                    &self.shared.memory,
+                                    item.bytes,
+                                );
                             } else {
                                 kept.push_back((item, enqueued_at, seq, urgent));
                             }
@@ -589,7 +739,12 @@ where
                     let mut staged_blocks: Option<B> = None;
                     let mut pool_cap = s.buf_pool_cap;
                     for item in batch.drain(..) {
-                        recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                        recycle_buf_locked(
+                            &mut s.buf_pool,
+                            &mut pool_cap,
+                            &self.shared.memory,
+                            item.bytes,
+                        );
                         if need_staged_blocks && staged_blocks.is_none() {
                             staged_blocks = Some(item.blocks);
                         }
@@ -704,15 +859,27 @@ pub(super) struct CommitWorker<J = CopyTask, O = CopyOutcome, B = CellBlocks> {
 
 #[cfg(target_os = "linux")]
 impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
-    pub(super) fn spawn(guest: &Arc<dyn GuestMemory>) -> Result<Self, Error> {
+    pub(super) fn spawn(
+        guest: &Arc<dyn GuestMemory>,
+        memory: Arc<DiskCommitMemory>,
+    ) -> Result<Self, Error> {
         let guest = guest.clone();
-        Self::spawn_with_handlers(
+        Self::spawn_with_handlers_timing_and_memory(
             move |scratch, task| match task {
                 CopyTask::Snapshot { base, runs, buf } => {
                     let res = read_runs_snapshot(&*guest, base, &runs, buf);
                     (CopyOutcome::Snapshot(res), runs)
                 }
-                CopyTask::SyncCommit { blocks, base, runs, discards, wp_ns, cancel } => {
+                CopyTask::SyncCommit {
+                    blocks,
+                    base,
+                    runs,
+                    discards,
+                    wp_ns,
+                    cancel,
+                    stage_cap,
+                    _reservation,
+                } => {
                     let res = commit_runs(
                         CommitRunsJob {
                             guest: &*guest,
@@ -722,6 +889,7 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
                             discards: &discards,
                             wp_ns,
                             cancel: &cancel,
+                            stage_cap,
                         },
                         scratch,
                     );
@@ -729,12 +897,16 @@ impl CommitWorker<CopyTask, CopyOutcome, CellBlocks> {
                 }
             },
             |coalesce_buf, batch| flush_queued_batch(batch, coalesce_buf),
+            DISK_FLUSH_COALESCE_WINDOW,
+            COMMIT_IDLE_SHRINK_DELAY,
+            memory,
         )
     }
 }
 
 #[cfg(target_os = "linux")]
 impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B> {
+    #[cfg(test)]
     pub(super) fn spawn_with_handlers<FC, FF>(run_copy: FC, run_flush: FF) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
@@ -743,6 +915,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         Self::spawn_with_handlers_window(run_copy, run_flush, DISK_FLUSH_COALESCE_WINDOW)
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_with_handlers_window<FC, FF>(
         run_copy: FC,
         run_flush: FF,
@@ -760,11 +933,32 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         )
     }
 
+    #[cfg(test)]
     pub(super) fn spawn_with_handlers_timing<FC, FF>(
         run_copy: FC,
         run_flush: FF,
         coalesce_window: Duration,
         idle_shrink_delay: Duration,
+    ) -> Result<Self, Error>
+    where
+        FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
+        FF: FnMut(&mut Vec<u8>, &[QueuedCommit<B>]) -> anyhow::Result<DiskStats> + Send + 'static,
+    {
+        Self::spawn_with_handlers_timing_and_memory(
+            run_copy,
+            run_flush,
+            coalesce_window,
+            idle_shrink_delay,
+            DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
+        )
+    }
+
+    pub(super) fn spawn_with_handlers_timing_and_memory<FC, FF>(
+        run_copy: FC,
+        run_flush: FF,
+        coalesce_window: Duration,
+        idle_shrink_delay: Duration,
+        memory: Arc<DiskCommitMemory>,
     ) -> Result<Self, Error>
     where
         FC: FnMut(&mut Vec<u8>, J) -> (O, Vec<Range<u64>>) + Send + 'static,
@@ -836,7 +1030,10 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
             bell: flush_bell,
             wake_pool: OnceLock::new(),
             vq_bells: Mutex::new(Vec::new()),
+            memory: Arc::clone(&memory),
         });
+        let queue_ref: Arc<dyn DiskCommitQueue> = flush.clone();
+        memory.register_queue(&queue_ref);
         let driver = Arc::new(FlushDriverImpl {
             shared: flush.clone(),
             run_flush: Mutex::new(run_flush),
@@ -878,24 +1075,12 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
         self.copy_done.try_recv()
     }
 
-    pub(super) fn take_buf(&self, min_cap: usize) -> Vec<u8> {
-        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mut buf) = s.buf_pool.pop() {
-            s.buf_pool_cap = s.buf_pool_cap.saturating_sub(buf.capacity());
-            if buf.capacity() < min_cap {
-                buf.reserve(min_cap - buf.len());
-            }
-            buf
-        } else {
-            Vec::with_capacity(min_cap)
-        }
+    pub(super) fn take_buf_reserved(&self, reservation: CommitReservation) -> CommitBuf {
+        self.flush.take_buf_reserved(reservation)
     }
 
-    pub(super) fn recycle_buf(&self, buf: Vec<u8>) {
-        let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut pool_cap = s.buf_pool_cap;
-        recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, buf);
-        s.buf_pool_cap = pool_cap;
+    pub(super) fn recycle_buf(&self, buf: CommitBuf) {
+        self.flush.recycle_buf(buf);
     }
 
     /// Enqueues `commit` for asynchronous coalesced flushing. Returns `Ok(false)` (recycling
@@ -908,14 +1093,20 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
 
     pub(super) fn enqueue_at(
         &self,
-        commit: QueuedCommit<B>,
+        mut commit: QueuedCommit<B>,
         enqueued_at: Instant,
     ) -> Result<bool, Error> {
+        commit.bytes.attach(&self.flush.memory);
         let should_schedule = {
             let mut s = self.flush.state.lock().unwrap_or_else(PoisonError::into_inner);
             if s.panicked {
                 let mut pool_cap = s.buf_pool_cap;
-                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+                recycle_buf_locked(
+                    &mut s.buf_pool,
+                    &mut pool_cap,
+                    &self.flush.memory,
+                    commit.bytes,
+                );
                 s.buf_pool_cap = pool_cap;
                 return Err(Error::internal("disk commit worker panicked"));
             }
@@ -923,7 +1114,12 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
                 || s.reject_new_enqueues.contains(&commit.disk_id)
             {
                 let mut pool_cap = s.buf_pool_cap;
-                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+                recycle_buf_locked(
+                    &mut s.buf_pool,
+                    &mut pool_cap,
+                    &self.flush.memory,
+                    commit.bytes,
+                );
                 s.buf_pool_cap = pool_cap;
                 return Ok(false);
             }
@@ -936,6 +1132,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
             s.queue.push_back((commit, enqueued_at, seq, false));
             is_partial
                 || s.urgent_flush > 0
+                || self.flush.memory.is_pressured()
                 || s.queued_bytes >= DISK_FLUSH_COALESCE_BYTES
                 || s.queue.len() >= DISK_FLUSH_COALESCE_COMMITS
                 || s.queue.len() == 1
@@ -980,7 +1177,12 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
                     if urgent {
                         s.urgent_queued = s.urgent_queued.saturating_sub(1);
                     }
-                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                    recycle_buf_locked(
+                        &mut s.buf_pool,
+                        &mut pool_cap,
+                        &self.flush.memory,
+                        item.bytes,
+                    );
                 } else {
                     kept.push_back((item, enqueued_at, seq, urgent));
                 }
@@ -999,7 +1201,7 @@ impl<J: Send + 'static, O: Send + 'static, B: FlushTarget> CommitWorker<J, O, B>
                         blocks,
                         discards: Vec::new(),
                         slices: Vec::new(),
-                        bytes: Vec::new(),
+                        bytes: CommitBuf::empty(),
                         flush: false,
                         abort_staged: true,
                     },
@@ -1149,8 +1351,6 @@ impl<J, O, B> Drop for CommitWorker<J, O, B> {
         }
         // A detached commit queue can keep FlushShared alive past VM teardown.
         s.monitors.clear();
-        s.buf_pool.clear();
-        s.buf_pool.shrink_to_fit();
-        s.buf_pool_cap = 0;
+        s.clear_buf_pool(&self.flush.memory);
     }
 }

@@ -1867,6 +1867,21 @@ pub(super) fn gauges_on(daemon: &Daemon) -> Vec<(&'static str, &'static str, u64
             "The most of that the daemon holds before requests wait for it.",
             crate::memory::total_in_flight_on(daemon).budget(),
         ),
+        (
+            "disk_commit_bytes",
+            "Memory held by F_DISK commit queues, pooled snapshot buffers, and copy/flush scratch.",
+            daemon.memory.disk_commits_total(),
+        ),
+        (
+            "disk_commit_limit_bytes",
+            "Governed limit on F_DISK commit queues and BlockDevice dirty/plan buffers.",
+            daemon.memory.disk_commits_limit(),
+        ),
+        (
+            "block_buffer_bytes",
+            "Memory held by open BlockDevice dirty_buf, plan_data, and plan_owners buffers.",
+            daemon.memory.block_buffers.held(),
+        ),
     ];
     if let Some(limit) = slabs.total_cap() {
         gauges.push(("memory_limit_bytes", "The limit of every tenant's memory.", limit));

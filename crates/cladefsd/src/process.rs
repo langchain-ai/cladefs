@@ -81,6 +81,13 @@ pub struct AnonBudget {
     /// Its page-ins' buffers, which a part is read into before it is written into its slab, as
     /// the daemon maps no slab (doc-26): [`PAGE_INS`].
     pub page_ins: u64,
+    /// Its Linux `F_DISK` commit queues, pooled snapshot buffers, and worker scratch buffers: the
+    /// most held at once so far, bounded by the memory governor (`super::memory::State::disk_commits`).
+    pub disk_commits: u64,
+    /// Its open [`block_device::BlockDevice`] dirty and planning heap buffers (`dirty_buf`,
+    /// `plan_data`, `plan_owners`): the most held at once so far, bounded by the memory governor
+    /// (`super::memory::State::block_buffers`).
+    pub block_buffers: u64,
     /// Its own: [`OWN`].
     pub own: u64,
 }
@@ -96,6 +103,8 @@ impl AnonBudget {
             + self.pages
             + self.extents
             + self.page_ins
+            + self.disk_commits
+            + self.block_buffers
             + self.own
     }
 }
@@ -191,6 +200,8 @@ fn budget(daemon: &Daemon, state: &mut State) -> AnonBudget {
         pages: daemon.host.local().pages().usage().peak,
         extents: state.extents,
         page_ins: page_ins_budget_on(daemon),
+        disk_commits: daemon.memory.disk_commits_peak(),
+        block_buffers: daemon.memory.block_buffers.peak(),
         own: OWN,
     }
 }

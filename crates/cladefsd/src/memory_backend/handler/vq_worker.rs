@@ -686,7 +686,7 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                         region_base: u64,
                                         blocks: CellBlocks,
                                         flush: Arc<FlushShared>,
-                                        buf: Vec<u8>,
+                                        buf: CommitBuf,
                                         total_bytes: u64,
                                         sync_flush: bool,
                                     },
@@ -775,19 +775,26 @@ pub(super) fn run_commit_vq_worker(mut cfg: CommitVqWorkerConfig) {
                                             } else if !overlaps_reclaim
                                                 && !tight_headroom
                                                 && within_lag
-                                                && total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64
+                                                && total_bytes
+                                                    <= flush.memory().async_chunk_cap() as u64
                                                 && total_bytes <= LARGE_DIRTY_CLAIM_BYTES
                                             {
-                                                let buf = flush.take_buf(total_bytes as usize);
-                                                Plan::Fast {
-                                                    stage_gen: fp.fence.stage_gen(),
-                                                    disk_id,
-                                                    region_base,
-                                                    blocks,
-                                                    flush,
-                                                    buf,
-                                                    total_bytes,
-                                                    sync_flush,
+                                                if let Some(buf) =
+                                                    flush.try_take_buf(total_bytes as usize)
+                                                {
+                                                    Plan::Fast {
+                                                        stage_gen: fp.fence.stage_gen(),
+                                                        disk_id,
+                                                        region_base,
+                                                        blocks,
+                                                        flush,
+                                                        buf,
+                                                        total_bytes,
+                                                        sync_flush,
+                                                    }
+                                                } else {
+                                                    flush.memory().urge_all();
+                                                    Plan::Slow { expected_disk_id: Some(disk_id) }
                                                 }
                                             } else {
                                                 Plan::Slow { expected_disk_id: Some(disk_id) }

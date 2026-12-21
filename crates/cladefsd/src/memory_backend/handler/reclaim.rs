@@ -776,8 +776,8 @@ pub(super) fn read_runs_snapshot(
     guest: &dyn GuestMemory,
     base: u64,
     runs: &[Range<u64>],
-    mut buf: Vec<u8>,
-) -> Result<(Vec<(u64, usize)>, Vec<u8>, u64), Error> {
+    mut buf: CommitBuf,
+) -> Result<(Vec<(u64, usize)>, CommitBuf, u64), Error> {
     const MAX_IOV: usize = 64;
     let total_bytes: usize =
         runs.iter().map(|run| (run.end - run.start) as usize).fold(0usize, usize::saturating_add);

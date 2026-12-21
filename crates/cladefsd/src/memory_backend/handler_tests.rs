@@ -248,6 +248,7 @@ fn make_test_flush_shared() -> Arc<FlushShared<()>> {
         bell: Arc::new(Bell::new().unwrap()),
         wake_pool: OnceLock::new(),
         vq_bells: Mutex::new(Vec::new()),
+        memory: DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
     })
 }
 
@@ -391,7 +392,7 @@ fn flush_shared_isolates_failed_disk_and_enforces_backpressure() {
     let mk_commit = |disk_id: u64, bytes_len: usize| QueuedCommit::<()> {
         disk_id,
         blocks: (),
-        bytes: vec![0xaa; bytes_len],
+        bytes: vec![0xaa; bytes_len].into(),
         slices: vec![(0, bytes_len)],
         discards: Vec::new(),
         flush: true,
@@ -486,7 +487,7 @@ fn remap_refuses_partial_overlap_across_queue_flush_and_staged_prefix() {
         disk_id: 1,
         blocks: (),
         discards: Vec::from([0..12288]),
-        bytes: vec![0x55; 4096],
+        bytes: vec![0x55; 4096].into(),
         slices: vec![(4096, 4096)],
         flush: false,
         abort_staged: false,
@@ -541,7 +542,7 @@ fn remap_checks_every_run_in_queued_and_staged_batches() {
             blocks: (),
             discards: discards.to_vec(),
             slices: writes.iter().map(|r| (r.start, (r.end - r.start) as usize)).collect(),
-            bytes: vec![1; writes.iter().map(|r| (r.end - r.start) as usize).sum()],
+            bytes: vec![1; writes.iter().map(|r| (r.end - r.start) as usize).sum()].into(),
             flush: true,
             abort_staged: false,
         };
@@ -623,6 +624,7 @@ fn commit_failure_preserves_errno_and_allows_reopening_an_uncertain_root() {
             discards: &[],
             wp_ns: 0,
             cancel: &cancel,
+            stage_cap: MAX_ASYNC_DISK_COMMIT_BYTES,
         },
         &mut vec![],
     )
@@ -689,6 +691,7 @@ fn commit_runs_cancels_when_vm_gone() {
             discards: &[0..(16 * 4096)],
             wp_ns: 0,
             cancel: &cancel,
+            stage_cap: MAX_ASYNC_DISK_COMMIT_BYTES,
         },
         &mut vec![],
     )
@@ -750,7 +753,7 @@ fn commit_scrape_separates_stalled_disks_and_keeps_failures_after_detach() {
     let commit = |disk_id, len| QueuedCommit {
         disk_id,
         blocks: (),
-        bytes: vec![1; len],
+        bytes: vec![1; len].into(),
         slices: vec![(0, len)],
         discards: vec![],
         flush: true,
@@ -941,4 +944,110 @@ async fn persist_deadline_counts_queue_time_and_spares_a_finished_vm() {
     assert_eq!(events.recv().await, Some(2));
     assert_eq!(events.recv().await, None);
     assert_eq!(tokio::time::Instant::now(), before);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
+    use extent_device::fake_device::FakeDevice;
+
+    let block_buffers = Arc::new(block_device::MemoryTracker::new());
+    let mem = DiskCommitMemory::new(Arc::clone(&block_buffers));
+
+    // Set a tight 2 MiB active limit, 2 MiB combined limit, and 0 idle pool target.
+    mem.govern(2 << 20, 2 << 20, 0);
+    assert_eq!(mem.limit(), 2 << 20);
+    assert_eq!(mem.async_chunk_cap(), 1 << 20);
+    assert_eq!(mem.sync_stage_cap(), 1 << 20);
+
+    // Reserving the full 2 MiB succeeds; any further reservation stalls until release.
+    let res = mem.try_reserve_active(2 << 20).expect("initial 2 MiB reservation");
+    assert_eq!(mem.active_bytes(), 2 << 20);
+    assert!(mem.try_reserve_active(4096).is_none(), "must stall once active hits limit");
+
+    // Register a waiter bell and verify dropping the reservation wakes it promptly (Linux-only
+    // unit test, outside the simulation).
+    let bell = Arc::new(Bell::new().unwrap());
+    let _wait_guard = mem.register_waiter(&bell);
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(20));
+        drop(res);
+    });
+    let mut pfd = libc::pollfd { fd: bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` points to a valid single `pollfd` with an owned live pipe fd.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+    assert_eq!(rc, 1, "waiter bell must be rung on release");
+    bell.answer();
+    releaser.join().unwrap();
+    drop(_wait_guard);
+    assert_eq!(mem.active_bytes(), 0);
+
+    // BlockDevice dirty buffers share the same active limit: when BlockDevice holds >= limit,
+    // one commit can still proceed while active == 0 (deadlock-free), but a second stalls until
+    // BlockDevice releases its buffers and rings waiters via `on_release`.
+    let dev = FakeDevice::new(2048, 4096).calm().with_atomic_commits();
+    let bd =
+        BlockDevice::open(extent_device::DeviceHolder::new(dev), block_device::Options::default())
+            .unwrap();
+    bd.attach_memory_tracker(Arc::clone(&block_buffers));
+    bd.write(0, &vec![0xabu8; 2 << 20]).unwrap();
+    assert!(block_buffers.held() >= 2 << 20);
+
+    let first = mem
+        .try_reserve_active(1 << 20)
+        .expect("active == 0 must allow one commit even while block_buffers is full");
+    assert!(
+        mem.try_reserve_active(1 << 20).is_none(),
+        "second concurrent commit must stall while active + block_buffers > limit"
+    );
+
+    let _wait_guard2 = mem.register_waiter(&bell);
+    bd.flush().unwrap();
+    block_buffers.evict_to(0);
+    assert_eq!(block_buffers.held(), 0);
+    let mut pfd = libc::pollfd { fd: bell.fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    // SAFETY: `pfd` points to a valid single `pollfd` with an owned live pipe fd.
+    let rc = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+    assert_eq!(rc, 1, "block_buffers release must wake waiting F_DISK committers");
+    bell.answer();
+    drop(_wait_guard2);
+    let second = mem
+        .try_reserve_active(1 << 20)
+        .expect("commit reservation must succeed once block_buffers released");
+    drop(first);
+    drop(second);
+    assert_eq!(mem.active_bytes(), 0);
+
+    // With `active_limit = commit_limit / 2` and `combined_limit = commit_limit`, retained
+    // `BlockDevice` buffers up to `commit_limit / 2` must NOT serialize concurrent F_DISK commits.
+    mem.govern(4 << 20, 8 << 20, 4 << 20);
+    block_buffers.evict_to(4 << 20);
+    bd.write(0, &vec![0xcdu8; 3 << 20]).unwrap();
+    assert!(block_buffers.held() >= 3 << 20);
+    let c1 = mem.try_reserve_active(2 << 20).expect("first concurrent commit fits");
+    let c2 = mem
+        .try_reserve_active(2 << 20)
+        .expect("second concurrent commit fits alongside retained block_buffers");
+    assert!(
+        mem.try_reserve_active(1 << 20).is_none(),
+        "third commit must stall once active reaches active_limit"
+    );
+    drop(c1);
+    drop(c2);
+    bd.flush().unwrap();
+    block_buffers.evict_to(0);
+
+    // Pooled idle buffers are counted and trimmed immediately by `govern()`.
+    mem.govern(8 << 20, 16 << 20, 8 << 20);
+    let flush = Arc::new(FlushShared::<()>::with_memory_for_test(Arc::clone(&mem), bell));
+    let queue_ref: Arc<dyn commit_memory::DiskCommitQueue> = flush.clone();
+    mem.register_queue(&queue_ref);
+    let buf = flush.try_take_buf(1 << 20).expect("take 1 MiB buf");
+    assert_eq!(mem.active_bytes(), buf.buf.capacity() as u64);
+    flush.recycle_buf(buf);
+    assert_eq!(mem.active_bytes(), 0);
+    assert!(mem.pooled_bytes() >= 1 << 20);
+
+    mem.govern(2 << 20, 4 << 20, 0);
+    assert_eq!(mem.pooled_bytes(), 0, "govern(..., 0) must drain idle per-VM buffer pools");
 }

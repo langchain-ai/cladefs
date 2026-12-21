@@ -426,7 +426,8 @@ impl Vm {
     #[cfg(target_os = "linux")]
     pub(super) fn ensure_committer(&mut self) -> Result<(), Error> {
         if self.committer.is_none() {
-            let worker = CommitWorker::spawn(&self.guest)?;
+            let memory = self.tenant.daemon().memory.disk_commits.clone();
+            let worker = CommitWorker::spawn(&self.guest, memory)?;
             // A replacement worker inherits every still-attached disk's counters.
             worker.flush.state.lock().unwrap_or_else(PoisonError::into_inner).monitors.extend(
                 self.regions.iter().filter_map(Region::disk).map(|d| (d.id, d.monitor.clone())),
@@ -474,11 +475,12 @@ impl Vm {
             unit: ps,
             max_cached_nodes: Some(DISK_CELL_MAX_CACHED_NODES),
         };
+        let block_memory = self.tenant.daemon().memory.block_buffers.clone();
         let opened = match cell {
-            ImageSource::Live(live) => {
-                cladefs_fs::OpenCellDevice::for_guest_disk(live.as_arc().clone())
-                    .and_then(|device| crate::disk_image::open(live.as_arc(), device, how))
-            }
+            ImageSource::Live(live) => cladefs_fs::OpenCellDevice::for_guest_disk(
+                live.as_arc().clone(),
+            )
+            .and_then(|device| crate::disk_image::open(live.as_arc(), device, how, block_memory)),
             ImageSource::Version { reader, .. } if read_only => {
                 crate::disk_image::open_version(reader.clone(), how.max_cached_nodes)
             }
@@ -951,7 +953,7 @@ impl Vm {
                     blocks,
                     discards: pending_discards,
                     slices: Vec::new(),
-                    bytes: Vec::new(),
+                    bytes: CommitBuf::empty(),
                     flush: true,
                     abort_staged: false,
                 })?;
@@ -972,11 +974,11 @@ impl Vm {
                 }
                 return Ok(Ok(()));
             }
-            let chunks: Vec<Vec<Range<u64>>> = if total_bytes <= MAX_ASYNC_DISK_COMMIT_BYTES as u64
-            {
+            let chunk_cap = self.tenant.daemon().memory.disk_commits.async_chunk_cap();
+            let chunks: Vec<Vec<Range<u64>>> = if total_bytes <= chunk_cap as u64 {
                 vec![runs]
             } else {
-                let split = split_runs_into_chunks(&runs, MAX_ASYNC_DISK_COMMIT_BYTES as u64);
+                let split = split_runs_into_chunks(&runs, chunk_cap as u64);
                 self.commit_runs_buf = runs;
                 split
             };
@@ -987,17 +989,12 @@ impl Vm {
                     chunk_runs.iter().map(|r| r.end - r.start).fold(0u64, u64::saturating_add);
                 let chunk_len = chunk_bytes as usize;
                 let is_last = ci + 1 == num_chunks;
-                self.wait_for_flush_condition(|s| {
-                    (s.queued_bytes.saturating_add(s.in_flight_bytes).saturating_add(chunk_len)
-                        <= MAX_QUEUED_DISK_COMMIT_BYTES
-                        && s.queue.len() < MAX_QUEUED_DISK_COMMITS)
-                        || (s.queue.is_empty() && s.in_flight.is_none())
-                })?;
+                let reservation = self.wait_for_commit_budget(chunk_len)?;
                 let buf = self
                     .committer
                     .as_ref()
                     .expect("commit worker spawned above")
-                    .take_buf(chunk_len);
+                    .take_buf_reserved(reservation);
                 let done =
                     self.run_copy_task(CopyTask::Snapshot { base, runs: chunk_runs, buf })?;
                 let (snapshotted, returned_runs) = match done {
@@ -1100,12 +1097,16 @@ impl Vm {
         }
 
         // Synchronous path: drain any earlier queued async commits for this disk first so every
-        // earlier commit lands before this barrier, then stream and flush synchronously.
+        // earlier commit lands before this barrier, then reserve global commit memory and stream
+        // and flush synchronously.
         self.drain_disk(index)?;
         if self.regions[index].disk().is_some_and(|disk| disk.failed) {
             self.commit_runs_buf = runs;
             return Ok(Err(Errno::EIO));
         }
+        let stage_cap = self.tenant.daemon().memory.disk_commits.sync_stage_cap();
+        let sync_bytes = total_bytes.min(stage_cap as u64) as usize;
+        let reservation = self.wait_for_global_commit_budget(sync_bytes)?;
         let done = self.run_copy_task(CopyTask::SyncCommit {
             blocks: blocks.clone(),
             base,
@@ -1113,6 +1114,8 @@ impl Vm {
             discards: pending_discards,
             wp_ns,
             cancel: self.gone.clone(),
+            stage_cap,
+            _reservation: reservation,
         })?;
         let (committed, returned_runs) = match done {
             Some((CopyOutcome::Sync(res), runs)) => (res, runs),
@@ -1293,23 +1296,79 @@ impl Vm {
         let Some(shared) = self.committer.as_ref().map(CommitWorker::flush_shared) else {
             return Ok(());
         };
-        wait_for_flush_with(&shared, pred, |bell| {
-            if self.gone.load(Ordering::Acquire) {
-                self.close_uffd_on_dead_peer();
-                bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err))?;
-                return Ok(());
+        wait_for_flush_with(&shared, pred, |bell| self.poll_uffd_or_bell(bell))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn poll_uffd_or_bell(&mut self, bell: &Bell) -> Result<(), Error> {
+        if self.gone.load(Ordering::Acquire) {
+            self.close_uffd_on_dead_peer();
+            bell.wait(100).map_err(|err| Error::io("waiting for disk drain", err))?;
+            return Ok(());
+        }
+        while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
+            self.fault_sync(fault)?;
+        }
+        match self.uffd().next(100, Some(bell.fd())) {
+            Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
+            Ok(Next::Also) => bell.answer(),
+            Ok(Next::Nothing) => {}
+            Err(err) => return Err(Error::io("its faults", err)),
+        }
+        Ok(())
+    }
+
+    /// Waits until both this VM's per-VM commit queue cap and the daemon-wide [`DiskCommitMemory`]
+    /// budget admit `chunk_len` bytes, serving `userfaultfd` faults meanwhile so backpressure
+    /// cannot deadlock page-fault handling.
+    #[cfg(target_os = "linux")]
+    fn wait_for_commit_budget(&mut self, chunk_len: usize) -> Result<CommitReservation, Error> {
+        let shared = self.committer.as_ref().expect("commit worker spawned above").flush_shared();
+        let memory = shared.memory().clone();
+        let _wait_guard = memory.register_waiter(&shared.bell);
+        let mut _urgent: Option<UrgentFlushGuard<'_>> = None;
+        loop {
+            shared.bell.answer();
+            let per_vm_ok = {
+                let s = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
+                if s.panicked {
+                    return Err(Error::internal("disk commit worker panicked"));
+                }
+                (s.queued_bytes.saturating_add(s.in_flight_bytes).saturating_add(chunk_len)
+                    <= MAX_QUEUED_DISK_COMMIT_BYTES
+                    && s.queue.len() < MAX_QUEUED_DISK_COMMITS)
+                    || (s.queue.is_empty() && s.in_flight.is_none())
+            };
+            if per_vm_ok {
+                if let Some(reservation) = memory.try_reserve_active(chunk_len) {
+                    return Ok(reservation);
+                }
+                memory.urge_all();
+            } else if _urgent.is_none() {
+                _urgent = Some(shared.enter_urgent());
             }
-            while let Some(fault) = self.window_dispatch.pending_faults.pop_front() {
-                self.fault_sync(fault)?;
+            self.poll_uffd_or_bell(&shared.bell)?;
+        }
+    }
+
+    /// Waits until the daemon-wide [`DiskCommitMemory`] budget admits `bytes` for a synchronous
+    /// disk commit, serving `userfaultfd` faults meanwhile.
+    #[cfg(target_os = "linux")]
+    fn wait_for_global_commit_budget(&mut self, bytes: usize) -> Result<CommitReservation, Error> {
+        let shared = self.committer.as_ref().expect("commit worker spawned above").flush_shared();
+        let memory = shared.memory().clone();
+        if let Some(reservation) = memory.try_reserve_active(bytes) {
+            return Ok(reservation);
+        }
+        let _wait_guard = memory.register_waiter(&shared.bell);
+        loop {
+            shared.bell.answer();
+            if let Some(reservation) = memory.try_reserve_active(bytes) {
+                return Ok(reservation);
             }
-            match self.uffd().next(100, Some(bell.fd())) {
-                Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
-                Ok(Next::Also) => bell.answer(),
-                Ok(Next::Nothing) => {}
-                Err(err) => return Err(Error::io("its faults", err)),
-            }
-            Ok(())
-        })
+            memory.urge_all();
+            self.poll_uffd_or_bell(&shared.bell)?;
+        }
     }
 
     /// Applies any completed async flush stats/errors for disk region `index`.

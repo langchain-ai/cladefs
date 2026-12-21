@@ -22,12 +22,14 @@
 
 mod block_device;
 mod format;
+mod memory;
 mod pages;
 #[cfg(feature = "testing")]
 pub mod testing;
 mod window;
 
 pub use block_device::{BlockDevice, Cancelled, Failed, FlushStats, Options, PinnedRuns};
+pub use memory::{DEFAULT_RETAIN_CAP, MemoryTracker};
 pub use window::{Contents, Extents, Run, Window};
 
 /// Decodes the persisted logical size (in bytes) from a committed `BlockDevice` root buffer,

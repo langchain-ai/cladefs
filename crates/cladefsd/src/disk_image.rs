@@ -79,6 +79,7 @@ pub(crate) fn open(
     open_cell: &Arc<OpenCell>,
     device: cladefs_fs::OpenCellDevice,
     how: Opening,
+    memory: Arc<block_device::MemoryTracker>,
 ) -> anyhow::Result<(Arc<BlockDevice>, u64)> {
     if let Some(kind) = open_cell.kind()
         && kind != bucket_cell::cell::Kind::Disk
@@ -102,6 +103,7 @@ pub(crate) fn open(
             blocks
         }
     };
+    blocks.attach_memory_tracker(memory);
     if let Some(nodes) = how.max_cached_nodes {
         blocks.set_max_cached_nodes(nodes);
     }

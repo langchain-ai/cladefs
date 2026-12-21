@@ -39,6 +39,13 @@ pub(super) struct State {
     tenant_in_flight: Arc<AtomicU64>,
     /// cladefs: what every tenant's connections have the daemon hold together (board 8465).
     total_in_flight: Arc<InFlight>,
+    /// Daemon-scoped heap buffer tracker and relief handle for open [`block_device::BlockDevice`]
+    /// instances (`dirty_buf`, `plan_data`, `plan_owners`).
+    pub(super) block_buffers: Arc<block_device::MemoryTracker>,
+    /// Daemon-scoped memory budget and relief coordinator for Linux `F_DISK` commit queues,
+    /// per-VM buffer pools, and shared copy/flush worker scratch buffers.
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+    pub(super) disk_commits: Arc<crate::memory_backend::DiskCommitMemory>,
     /// Tracks a zero-yield `IdleOnly` eviction pass (`(recheck_after, idle_change_seq, bytes)`) so
     /// sustained `IdleOnly` pressure does not rescan every cached extent every 100 ms when no
     /// idle extents remain.
@@ -47,6 +54,9 @@ pub(super) struct State {
 
 impl State {
     pub(super) fn new() -> Self {
+        let block_buffers = Arc::new(block_device::MemoryTracker::new());
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        let disk_commits = crate::memory_backend::DiskCommitMemory::new(Arc::clone(&block_buffers));
         Self {
             registry: Mutex::new(Registry {
                 quotas: QuotaRegistry::new(DEFAULT_WEIGHT),
@@ -61,8 +71,56 @@ impl State {
             total_in_flight: Arc::new(InFlight::made(DefaultBudget::Fixed(
                 DEFAULT_TOTAL_IN_FLIGHT,
             ))),
+            block_buffers,
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            disk_commits,
             idle_empty: Mutex::new(None),
         }
+    }
+
+    pub(super) fn disk_commits_total(&self) -> u64 {
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        {
+            self.disk_commits.total_bytes()
+        }
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+        {
+            0
+        }
+    }
+
+    pub(super) fn disk_commits_peak(&self) -> u64 {
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        {
+            self.disk_commits.peak_bytes()
+        }
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+        {
+            0
+        }
+    }
+
+    pub(super) fn disk_commits_limit(&self) -> u64 {
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        {
+            self.disk_commits.limit()
+        }
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+        {
+            0
+        }
+    }
+
+    pub(super) fn govern_disk_commits(
+        &self,
+        active_limit: u64,
+        combined_limit: u64,
+        idle_target: u64,
+    ) {
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+        self.disk_commits.govern(active_limit, combined_limit, idle_target);
+        #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
+        let _ = (active_limit, combined_limit, idle_target);
     }
 }
 
@@ -251,6 +309,11 @@ pub(super) struct Held {
     /// The decoded maps kept and the versions' memory.
     pub decoded_kept: u64,
     pub versions: u64,
+    /// Linux `F_DISK` async commit queues (queued + in-flight copied guest pages), per-VM pooled
+    /// snapshot buffers, and copy/flush worker scratch buffers.
+    pub disk_commits: u64,
+    /// `BlockDevice` dirty and planning heap buffers (`dirty_buf`, `plan_data`, `plan_owners`).
+    pub block_buffers: u64,
     /// The uploads' objects, the tenants' bytes in flight and the cells' maps of their extents.
     pub uploads: u64,
     pub in_flight: u64,
@@ -273,6 +336,8 @@ impl Held {
             tails: fetch.tails_bytes(),
             decoded_kept: cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host),
             versions: daemon.versions.bytes(daemon),
+            disk_commits: daemon.memory.disk_commits_total(),
+            block_buffers: daemon.memory.block_buffers.held(),
             uploads: cladefs_core::bucket::upload_memory_on(&daemon.host).held,
             in_flight: in_flight_held_on(daemon),
             extents: crate::process::extents_held_on(daemon),
@@ -290,6 +355,8 @@ impl Held {
             + self.tails
             + self.decoded_kept
             + self.versions
+            + self.disk_commits
+            + self.block_buffers
     }
 }
 
@@ -298,8 +365,8 @@ impl std::fmt::Display for Held {
         write!(
             f,
             "slabs={} pages={} pages-dirty={} held-parts={} framing-in-use={} framing-kept={} \
-             recent={} tails={} decoded-kept={} versions={} uploads={} in-flight={} \
-             extents={}",
+             recent={} tails={} decoded-kept={} versions={} disk-commits={} block-buffers={} \
+             uploads={} in-flight={} extents={}",
             self.slabs,
             self.pages,
             self.pages_dirty,
@@ -310,6 +377,8 @@ impl std::fmt::Display for Held {
             self.tails,
             self.decoded_kept,
             self.versions,
+            self.disk_commits,
+            self.block_buffers,
             self.uploads,
             self.in_flight,
             self.extents,
@@ -341,15 +410,45 @@ pub(super) async fn govern_on(daemon: &Arc<Daemon>, allowance: u64) {
     .await
 }
 
-/// Trims all derived (non-slab) caches on `daemon` to fit within `allowance`.
-fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
+/// Applies the initial fixed-budget bounds on `daemon` before the first periodic governor tick
+/// runs so `in_flight`, `F_DISK` commit queues, and `BlockDevice` buffers are constrained from
+/// startup.
+pub(super) fn apply_initial_fixed_limits(daemon: &Daemon, allowance: u64) {
+    trim_derived_caches(daemon, allowance);
+    let registry = daemon.memory.registry.lock().unwrap();
+    registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
+}
+
+/// Trims all derived (non-slab) caches on `daemon` to fit within `allowance`, and returns the
+/// slab budget remaining after active `F_DISK` commit buffers and `BlockDevice` dirty/plan buffers
+/// are accounted for.
+fn trim_derived_caches(daemon: &Daemon, allowance: u64) -> u64 {
     daemon.memory.governed.store(allowance, Ordering::Relaxed);
     // cladefs: every tenant's bytes in flight within a share of what it allows (board 8465).
-    total_in_flight_on(daemon).govern(allowance / GOVERNED_IN_FLIGHT_SHARE);
-    let parts = held_parts_on(daemon);
+    let commit_limit = allowance / GOVERNED_IN_FLIGHT_SHARE;
+    total_in_flight_on(daemon).govern(commit_limit);
     let room = allowance
         .saturating_sub(daemon.host.slabs().arenas_bytes())
         .saturating_sub(daemon.versions.bytes(daemon));
+    // Shed idle F_DISK commit pools/scratch and BlockDevice reusable buffers before evicting
+    // cached data pages, and bound active F_DISK commit queues + BlockDevice dirty buffers within
+    // `commit_limit`. Give `disk_commits` half of `commit_limit` for in-flight snapshots and the
+    // full `commit_limit` as the combined (`active + block_buffers`) admission ceiling, while
+    // keeping idle retained `BlockDevice` buffers and FUSE dirty ceiling within the other half so
+    // retained buffers never starve or serialize `F_DISK` admission.
+    let disk_buf_target = room.min(commit_limit);
+    let disk_commit_limit = (commit_limit / 2).max(1 << 20);
+    let combined_limit = commit_limit.max(disk_commit_limit);
+    let block_cap = disk_buf_target / 2;
+    daemon.memory.block_buffers.set_dirty_limit((commit_limit / 2).max(SLAB));
+    daemon.memory.govern_disk_commits(disk_commit_limit, combined_limit, disk_buf_target / 2);
+    let block_target =
+        block_cap.min(disk_buf_target.saturating_sub(daemon.memory.disk_commits_total()));
+    daemon.memory.block_buffers.evict_to(block_target);
+    let disk_and_block =
+        daemon.memory.disk_commits_total().saturating_add(daemon.memory.block_buffers.held());
+    let room = room.saturating_sub(disk_and_block);
+    let parts = held_parts_on(daemon);
     if parts.bytes() > room {
         parts.evict_to(room);
     }
@@ -383,6 +482,18 @@ fn trim_derived_caches(daemon: &Daemon, allowance: u64) {
     if cladefs_core::host_cell::decoded_kept_bytes_on(&daemon.host) > room {
         cladefs_core::host_cell::evict_decoded_on(&daemon.host, room);
     }
+    // Deduct un-evictable non-slab cache holders (active F_DISK commits, BlockDevice buffers,
+    // pinned held-parts, versions, and any dirty-page overshoot past the page cache's dirty budget)
+    // from the slab allowance so total sustained caches remain within `allowance + dirty`, while
+    // keeping a floor of `allowance / 2` so transient `held-parts` spikes cannot crush
+    // `ExtentCache` below active page-ins and trigger `ENOMEM`.
+    let dirty_slack = (allowance / 5).max(8 << 20);
+    let pinned_non_slab = disk_and_block
+        .saturating_add(parts.bytes())
+        .saturating_add(daemon.versions.bytes(daemon))
+        .saturating_add(pages.usage().dirty.saturating_sub(dirty_slack));
+    let slab_floor = (allowance / 2 / SLAB * SLAB).max(SLAB);
+    (allowance.saturating_sub(pinned_non_slab) / SLAB * SLAB).max(slab_floor)
 }
 
 fn weighted_tenants(daemon: &Daemon) -> Vec<(u64, u64)> {
@@ -494,11 +605,11 @@ pub(super) async fn govern_with_on(
     // cladefs: its shrinks wait for what they evict this long at most, together (board 8535,
     // board 14813).
     let mut budget = WaitBudget::new();
-    trim_derived_caches(daemon, allowance);
+    let slab_allowance = trim_derived_caches(daemon, allowance);
 
-    if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
+    if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= slab_allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
+        registry.apply_total(&daemon.host, slab_allowance, hosts_memory(daemon));
         return;
     }
 
@@ -506,16 +617,17 @@ pub(super) async fn govern_with_on(
 
     daemon.host.slabs().release_spares(None);
     let before_idle = daemon.host.slabs().arenas_bytes();
-    if before_idle > allowance {
+    if before_idle > slab_allowance {
         let now = std::time::Instant::now();
         let seq_before = daemon.host.cache().idle_change_seq();
         if !skip_idle_scan(daemon, mode, now, seq_before, before_idle) {
-            shrink_weighted(daemon, &weighted, allowance, EvictScope::IdleOnly, &mut budget).await;
-            record_idle_scan(daemon, now, seq_before, before_idle, allowance);
+            shrink_weighted(daemon, &weighted, slab_allowance, EvictScope::IdleOnly, &mut budget)
+                .await;
+            record_idle_scan(daemon, now, seq_before, before_idle, slab_allowance);
         }
     }
 
-    let effective_cap = effective_cap_for(daemon, allowance, mode);
+    let effective_cap = effective_cap_for(daemon, slab_allowance, mode);
     apply_governed_cap(daemon, effective_cap);
 
     if let ReclaimMode::Mapped { .. } = mode
@@ -577,12 +689,12 @@ fn govern_with_sync_on_wait(
     use cladefs_core::cache::EvictScope;
 
     let mut budget = WaitBudget::new();
-    trim_derived_caches(daemon, allowance);
+    let slab_allowance = trim_derived_caches(daemon, allowance);
     wait.service_relief();
 
-    if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= allowance {
+    if matches!(mode, ReclaimMode::None) || daemon.host.slabs().arenas_bytes() <= slab_allowance {
         let registry = daemon.memory.registry.lock().unwrap();
-        registry.apply_total(&daemon.host, allowance, hosts_memory(daemon));
+        registry.apply_total(&daemon.host, slab_allowance, hosts_memory(daemon));
         return;
     }
 
@@ -590,23 +702,23 @@ fn govern_with_sync_on_wait(
 
     daemon.host.slabs().release_spares(None);
     let before_idle = daemon.host.slabs().arenas_bytes();
-    if before_idle > allowance {
+    if before_idle > slab_allowance {
         let now = std::time::Instant::now();
         let seq_before = daemon.host.cache().idle_change_seq();
         if !skip_idle_scan(daemon, mode, now, seq_before, before_idle) {
             shrink_weighted_sync(
                 daemon,
                 &weighted,
-                allowance,
+                slab_allowance,
                 EvictScope::IdleOnly,
                 &mut budget,
                 wait,
             );
-            record_idle_scan(daemon, now, seq_before, before_idle, allowance);
+            record_idle_scan(daemon, now, seq_before, before_idle, slab_allowance);
         }
     }
 
-    let effective_cap = effective_cap_for(daemon, allowance, mode);
+    let effective_cap = effective_cap_for(daemon, slab_allowance, mode);
     apply_governed_cap(daemon, effective_cap);
 
     if let ReclaimMode::Mapped { .. } = mode

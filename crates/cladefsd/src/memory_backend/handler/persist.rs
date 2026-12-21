@@ -209,7 +209,10 @@ impl Vm {
             Err(PersistError::Recoverable(err)) => {
                 log::error!("cladefsd: persisting a VM's memory: {err}");
                 rollback_persist(self.blocks(), &err)?;
-                let fresh = open_blocks(&self.memory().embedded)?;
+                let fresh = open_blocks(
+                    &self.memory().embedded,
+                    Arc::clone(&self.tenant.daemon().memory.block_buffers),
+                )?;
                 self.memory.as_mut().expect("memory cell attached").blocks = fresh;
                 serde_json::json!({ "error": err.to_string() })
             }
