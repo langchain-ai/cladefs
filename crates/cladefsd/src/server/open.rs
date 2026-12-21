@@ -222,7 +222,7 @@ impl Connection {
         }
         let opening = self.opening()?;
         if let Some(pinned) = self.tenant.policy.pinned_version.as_ref() {
-            if !matches!(how, codec::Opening::Existing | codec::Opening::ReadOnlyDisk) {
+            if !matches!(how, codec::Opening::Existing) {
                 return Err(Errno::EROFS);
             }
             let cell = self.named(path)?.cell;
@@ -243,7 +243,12 @@ impl Connection {
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
-        if let codec::Opening::DiskVersion(version) = how {
+        if let codec::Opening::DiskVersion(version) | codec::Opening::SqliteVersion(version) = how {
+            let expected_kind = match how {
+                codec::Opening::DiskVersion(_) => bucket_cell::cell::Kind::Disk,
+                codec::Opening::SqliteVersion(_) => bucket_cell::cell::Kind::Sqlite,
+                _ => unreachable!(),
+            };
             let cell: cladefs_core::CellId =
                 path.to_str().ok_or(Errno::EINVAL)?.parse().map_err(|_| Errno::EINVAL)?;
             if self.tenant.policy.allowed_cells.is_some() {
@@ -256,15 +261,15 @@ impl Connection {
             if cell.id == 0 {
                 return Err(Errno::EINVAL);
             }
+            if self.disk_version.get().is_some() {
+                return Err(Errno::EEXIST);
+            }
             let reader = self
                 .daemon()
                 .versions
-                .open_uploaded(self.daemon(), (cell, version))
+                .open_uploaded(self.daemon(), (cell, version), expected_kind)
                 .await
                 .map_err(|e| e.errno)?;
-            if reader.kind() != bucket_cell::cell::Kind::Disk {
-                return Err(Errno::EINVAL);
-            }
             let capacity = reader.info()?.capacity;
             let owner = Tenant::for_version(self.daemon(), reader.clone())?;
             let view = reader.open_view()?;
@@ -274,67 +279,10 @@ impl Connection {
             let _ = self.report.said_build(build);
             return Ok((cell, false, capacity));
         }
-        let disk_read = matches!(how, codec::Opening::ReadOnlyDisk);
-        let snapshot = if matches!(how, codec::Opening::ReadOnlySqlite) {
-            Some((self.named(path)?.cell, bucket_cell::cell::Kind::Sqlite))
-        } else if let Some(pool) = self.daemon().disk_pool()
-            && (disk_read
-                || matches!(how, codec::Opening::Existing | codec::Opening::ExistingSqlite)
-                    && self.named(path)?.read_only)
-        {
-            let cell = self.named(path)?.cell;
-            if cell.id == 0 {
-                return Err(Errno::EINVAL);
-            }
-            let kind = match cells::managed_cell_dir(pool, cell).await {
-                Ok(dir) => Box::pin(cells::snapshot_kind(self.daemon(), &dir, cell)).await?,
-                Err(Errno::ENOENT) if disk_read => Some(bucket_cell::cell::Kind::Disk),
-                Err(err) => return Err(err),
-            };
-            if let Some(kind) = kind
-                && ((disk_read && kind != bucket_cell::cell::Kind::Disk)
-                    || (matches!(how, codec::Opening::ExistingSqlite)
-                        && kind != bucket_cell::cell::Kind::Sqlite))
-            {
-                return Err(Errno::EINVAL);
-            }
-            kind.map(|kind| (cell, kind))
-        } else {
-            None
-        };
-        if let Some((cell, kind)) = snapshot {
-            if cell.id == 0 {
-                return Err(Errno::EINVAL);
-            }
-            let bucket = crate::storage::daemon_bucket_on(self.daemon())?;
-            let ro = Box::pin(cladefs_core::ReadOnlyCell::open(
-                Arc::clone(&self.daemon().host),
-                bucket,
-                cell,
-                kind,
-                Some(self.arena().clone()),
-                crate::storage::opened_cache(self.daemon()),
-            ))
-            .await
-            .map_err(|err| cells::errno_of(format_args!("opening cell {cell} read-only"), err))?;
-            let capacity = match ro.info() {
-                Ok(info) => info.capacity,
-                Err(errno) => {
-                    ro.close().await;
-                    return Err(errno);
-                }
-            };
-            let cell = ro.cell();
-            opening.opened_read_only(Arc::new(ro));
-            // Telemetry only. Missing samples do not authorize allocations.
-            let _ = self.report.said_build(build);
-            return Ok((cell, false, capacity));
-        }
         let (resolved, effective_how, named_cell, drainer_cell, read_only) = if let Some(pool) =
             self.daemon().disk_pool()
         {
             let AuthorizedCell { cell: req_cell, read_only, .. } = self.named(path)?;
-            let read_only = read_only || disk_read;
             if read_only && matches!(how, codec::Opening::CreateEphemeral(_, _)) {
                 return Err(Errno::EROFS);
             }
@@ -359,6 +307,7 @@ impl Connection {
                 .await?;
             }
             if req_cell.id != 0 {
+                crate::migration::handover::finish_pending_install(self.daemon(), req_cell).await?;
                 (
                     cells::managed_cell_dir(pool, req_cell).await?,
                     how,
@@ -372,8 +321,7 @@ impl Connection {
                 match how {
                     codec::Opening::Existing
                     | codec::Opening::ExistingSqlite
-                    | codec::Opening::ReadOnlySqlite
-                    | codec::Opening::ReadOnlyDisk
+                    | codec::Opening::SqliteVersion(_)
                     | codec::Opening::DiskVersion(_)
                     | codec::Opening::LocalEphemeral { .. }
                     | codec::Opening::ExistingEphemeralMemory { .. } => {
@@ -385,11 +333,8 @@ impl Connection {
                         (final_path, how, Some(cell), Some(cell), false)
                     }
                     codec::Opening::CreateEphemeral(capacity, kind) => {
-                        let disk_for_stage = Arc::clone(&disk);
-                        let staging = cells::blocking(move || {
-                            crate::disks::DiskPool::staging_path(&disk_for_stage, req_cell.tenant)
-                        })
-                        .await?;
+                        let staging =
+                            crate::disks::DiskPool::staging_path(&disk, req_cell.tenant).await?;
                         let made = cells::create(
                             daemon,
                             staging.clone(),
@@ -405,16 +350,10 @@ impl Connection {
                                 return Err(err.errno);
                             }
                         };
-                        let pool_commit = Arc::clone(pool);
-                        let local_commit = Arc::clone(daemon.host.local());
-                        let disk_commit = Arc::clone(&disk);
-                        let staging_commit = staging.clone();
-                        let final_path = match cells::blocking(move || {
-                            pool_commit
-                                .commit_staged(&local_commit, &disk_commit, made, &staging_commit)
-                                .map_err(|err| err.errno())
-                        })
-                        .await
+                        let final_path = match pool
+                            .commit_staged(&disk, made, &staging)
+                            .await
+                            .map_err(|err| err.errno())
                         {
                             Ok(final_path) => final_path,
                             Err(err) => {
@@ -434,23 +373,13 @@ impl Connection {
                             named => named,
                         };
                         let child = cells::new_cell(daemon, child_tenant).await?;
-                        let disk_prep = Arc::clone(&disk);
-                        let final_path = cells::blocking(move || {
-                            drop(crate::disks::DiskPool::ensure_tenant_dir(
-                                &disk_prep,
-                                child.tenant,
-                            )?);
-                            Ok(crate::disks::DiskPool::cell_path(&disk_prep, child))
-                        })
-                        .await?;
+                        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, child.tenant).await?);
+                        let final_path = crate::disks::DiskPool::cell_path(&disk, child);
                         (final_path, how, Some(child), Some(child), false)
                     }
                 }
             }
         } else {
-            if disk_read {
-                return Err(Errno::EINVAL);
-            }
             self.tenant.reaches(path)?;
             if let codec::Opening::ForkOf { tenant, cell, version, .. } = how {
                 // Authorize cross-tenant restores BEFORE removing any unfinished destination or
@@ -465,34 +394,10 @@ impl Connection {
             }
             (path.to_owned(), how, None, None, false)
         };
-        if let Some(cell) = drainer_cell {
-            // If the background durable-volume startup drainer is currently opening or staging
-            // this cell, yield it immediately before taking our table hold so foreground opens
-            // never stall behind cold uploads (boards 17273, 17308).
-            self.daemon().yield_wal_drainer(cell).await;
-        }
         let writer: Weak<dyn cells::CellWriter> = self.this.clone();
-        let (hold, kept) = match cells::hold_to_write_taking_kept(
-            self.daemon(),
-            &cell_dir_key(&resolved),
-            writer.clone(),
-        )
-        .await
-        {
-            Ok(held) => held,
-            Err(Errno::EBUSY)
-                if drainer_cell.is_some_and(|c| self.daemon().wal_drainers.is_active(c)) =>
-            {
-                // A background drainer began its clean-close window between our first yield and
-                // `hold_to_write_taking_kept`: yield it (triggering `cut_short`) and retry once.
-                if let Some(cell) = drainer_cell {
-                    self.daemon().yield_wal_drainer(cell).await;
-                }
-                cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
-                    .await?
-            }
-            Err(err) => return Err(err),
-        };
+        let (hold, kept) =
+            cells::hold_to_write_taking_kept(self.daemon(), &cell_dir_key(&resolved), writer)
+                .await?;
         // cladefs: nor one of another tenant's cells (TASK-364).
         let scope = match self.scope(&resolved, &hold, named_cell, read_only) {
             Ok(scope) => scope,
@@ -501,9 +406,6 @@ impl Connection {
                 return Err(err);
             }
         };
-        // Adopt a compatible parked `OpenCell` (e.g. opened by `drain_recovered_wal_cells`) in
-        // place so foreground VM opens resume immediately without closing, re-taking from the
-        // bucket, or waiting on background cold uploads (board 17273).
         let adopted = if let Some(kept) = kept {
             let adopt_tenant = drainer_cell
                 .map(|c| c.tenant)
@@ -512,10 +414,6 @@ impl Connection {
             if matches!(effective_how, codec::Opening::Existing) && !read_only {
                 match kept.try_adopt(adopt_tenant, Some(self.arena())) {
                     Ok(open_cell) => {
-                        // Restore the daemon's foreground detach policy so an adopted cell does
-                        // not keep the startup drainer's immediate-detach (`Duration::ZERO`)
-                        // policy (Medium #20).
-                        open_cell.set_wal_detach_idle(self.daemon().wal_detach_idle());
                         if let Err(err) = hold.open(&open_cell) {
                             cladefs_core::open_cell::release(open_cell).await;
                             return Err(err);
@@ -779,17 +677,10 @@ impl Connection {
                 }
                 open_cell
             }
-            (None, codec::Opening::Existing | codec::Opening::ReadOnlyDisk) => {
-                let opened = Arc::new(open_cell_at(daemon, path, None, arena).await?);
-                if matches!(how, codec::Opening::ReadOnlyDisk)
-                    && opened.kind().is_some_and(|kind| kind != bucket_cell::cell::Kind::Disk)
-                {
-                    cladefs_core::open_cell::release(opened).await;
-                    return Err(Errno::EINVAL);
-                }
-                opened
+            (None, codec::Opening::Existing) => {
+                Arc::new(open_cell_at(daemon, path, None, arena).await?)
             }
-            (None, codec::Opening::ReadOnlySqlite | codec::Opening::DiskVersion(_)) => {
+            (None, codec::Opening::SqliteVersion(_) | codec::Opening::DiskVersion(_)) => {
                 return Err(Errno::EINVAL);
             }
             // cladefs: a SQLite VFS's opening, of a SQLite cell alone: a VM's disk or memory would

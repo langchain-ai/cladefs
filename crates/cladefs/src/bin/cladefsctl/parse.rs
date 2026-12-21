@@ -175,8 +175,7 @@ fn usage() -> anyhow::Error {
      cladefsctl sync TENANT/CELL | \
      cladefsctl import [--fs xfs|ext4|raw] [--version] [--ephemeral] [--tenant TENANT] CAPACITY IMAGE [REF] | \
      cladefsctl import-memory [--version] [--tenant TENANT] FILE | \
-     cladefsctl fork [--tenant TENANT] TENANT/CELL | \
-     cladefsctl fork-version [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
+     cladefsctl fork [--ephemeral] [--tenant TENANT] TENANT/CELL VERSION | \
      cladefsctl version TENANT/CELL | cladefsctl versions TENANT/CELL | \
      cladefsctl drop-versions TENANT/CELL VERSION... | \
      cladefsctl share TENANT/CELL VERSION | cladefsctl unshare TENANT/CELL VERSION | \
@@ -209,18 +208,16 @@ fn usage() -> anyhow::Error {
      cladefsctl forget-tenant-keys TENANT | cladefsctl shred-tenant [--bucket URL] TENANT | \
      cladefsctl kms reload | \
      cladefsctl decommission-host [--none-ok] INCARNATION | cladefsctl ephemeral-hosts | \
-     cladefsctl mount-disk TENANT/CELL VERSION | \
-     cladefsctl unmount-disk [--force] TENANT/CELL VERSION | cladefsctl mounted-disks | \
      cladefsctl serve-9p [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-9p [--force] TENANT/CELL [VERSION] | cladefsctl list-9p [--json] | \
      cladefsctl mount-9p [--ro] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
      cladefsctl serve-nfs [--ro] [--listen ADDR] TENANT/CELL [VERSION] | \
      cladefsctl stop-nfs [--force] TENANT/CELL [VERSION] | cladefsctl list-nfs [--json] | \
      cladefsctl mount-nfs [--ro] [--vers 4|4.0|4.1|4.2] [--tls-dir DIR] [--server-name NAME] ADDR MOUNTPOINT | \
-     cladefsctl format-bucket URL [DETAILS] | cladefsctl add-bucket ROOT URL [DETAILS] | \
+     cladefsctl format-bucket URL [DETAILS] | \
      cladefsctl buckets URL | cladefsctl formats URL | \
      cladefsctl declare-wal-lost ROOT UUID [REASON] | cladefsctl ratchet URL [--storage N] [--fxfs N] | \
-     cladefsctl migrate-to-states URL [--storage N] [--dry-run] [--concurrency N] | cladefsctl --version; \
+     cladefsctl sweep-storage URL [--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json] | cladefsctl --version; \
      without CLADEFSD_GRPC, bucket administration alone; \
      global flags: [--config PATH] [--timeout SECONDS]"
     )
@@ -271,10 +268,6 @@ pub(super) enum Command {
         tenant: u64,
         file: PathBuf,
         make_version: bool,
-    },
-    Fork {
-        src: cladefs::CellId,
-        target_tenant: Option<u64>,
     },
     /// cladefs: a version made (doc-20).
     Version {
@@ -465,20 +458,6 @@ pub(super) enum Command {
     },
     /// cladefs: the incarnations of hosts with ephemeral cells' references (board 8521).
     EphemeralHosts,
-    /// cladefs: a version of a disk cell mounted on the host as a read-only block device
-    /// (board 15893).
-    MountDisk {
-        target: cladefs::CellId,
-        version: u64,
-    },
-    /// cladefs: a mounted disk detached, even while open if `force` (board 15893).
-    UnmountDisk {
-        target: cladefs::CellId,
-        version: u64,
-        force: bool,
-    },
-    /// cladefs: the mounted disks (board 15893).
-    MountedDisks,
     /// A disk cell or version exported over 9P2000.L or NFSv4 (boards 16073, 16074).
     Serve {
         protocol: Protocol,
@@ -509,14 +488,8 @@ pub(super) enum Command {
         tls_dir: Option<PathBuf>,
         server_name: Option<String>,
     },
-    /// cladefs: a bucket formatted, a root of its own unless formatted or added (TASK-633.9).
+    /// cladefs: a bucket formatted, a root of its own unless formatted (TASK-633.9).
     FormatBucket {
-        url: String,
-        details: bucket_cell::identity::Details,
-    },
-    /// cladefs: a bucket added to a root bucket's (TASK-633.9).
-    AddBucket {
-        root: String,
         url: String,
         details: bucket_cell::identity::Details,
     },
@@ -539,11 +512,15 @@ pub(super) enum Command {
         storage: Option<u32>,
         removed_fxfs: Option<u32>,
     },
-    /// cladefs: metadata-only whole-bucket migration from layouts 31–38 to 39+ (hotbed question
-    /// 738).
-    MigrateToStates {
+    /// cladefs: rewrite every bucket object below `CURRENT_STORAGE` and shrink `storage_versions`
+    /// (board 19258).
+    SweepStorage {
         url: String,
-        options: bucket_cell::migrate::Options,
+        dry_run: bool,
+        concurrency: usize,
+        settle_secs: u64,
+        shrink: bool,
+        json: bool,
     },
 }
 
@@ -708,10 +685,6 @@ impl Command {
                 let [file] = *r else { bail!(usage()) };
                 Self::ImportMemory { tenant: t, file: file.into(), make_version }
             }
-            ["fork", "--tenant", t, src] => {
-                Self::Fork { src: parse_cell(src)?, target_tenant: Some(tenant(t)?) }
-            }
-            ["fork", src] => Self::Fork { src: parse_cell(src)?, target_tenant: None },
             ["version", cell] => Self::Version { target: target(cell)? },
             ["versions", cell] => Self::Versions { target: target(cell)? },
             ["drop-versions", cell, ref ids @ ..] if !ids.is_empty() => Self::DropVersions {
@@ -724,7 +697,7 @@ impl Command {
             ["unshare", cell, id] => {
                 Self::Share { target: target(cell)?, version: version(id)?, shared: false }
             }
-            ["fork-version", ref rest @ ..] => {
+            ["fork" | "fork-version", ref rest @ ..] => {
                 let mut ephemeral = false;
                 let mut target_tenant = None;
                 let mut r = rest;
@@ -868,16 +841,6 @@ impl Command {
                 Self::DecommissionHost { incarnation: incarnation(given)?, none_ok: true }
             }
             ["ephemeral-hosts"] => Self::EphemeralHosts,
-            ["mount-disk", cell, id] => {
-                Self::MountDisk { target: target(cell)?, version: version(id)? }
-            }
-            ["unmount-disk", cell, id] => {
-                Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: false }
-            }
-            ["unmount-disk", "--force", cell, id] => {
-                Self::UnmountDisk { target: target(cell)?, version: version(id)?, force: true }
-            }
-            ["mounted-disks"] => Self::MountedDisks,
             ["serve-9p", ref rest @ ..] => parse_serve(Protocol::NineP, rest)?,
             ["stop-9p", ref rest @ ..] => parse_stop(Protocol::NineP, rest)?,
             ["list-9p", ref rest @ ..] => parse_list(Protocol::NineP, rest)?,
@@ -888,10 +851,6 @@ impl Command {
             ["mount-nfs", ref rest @ ..] => parse_mount(Protocol::Nfs, rest)?,
             ["format-bucket", url, ref rest @ ..] => {
                 Self::FormatBucket { url: url.to_owned(), details: details(rest)? }
-            }
-            ["add-bucket", root, url, ref rest @ ..] => {
-                let details = details(rest)?;
-                Self::AddBucket { root: root.to_owned(), url: url.to_owned(), details }
             }
             ["buckets", url] => Self::Buckets { url: url.to_owned() },
             ["declare-wal-lost", url, uuid, ref rest @ ..] if rest.len() <= 1 => {
@@ -908,40 +867,62 @@ impl Command {
                 let (storage, removed_fxfs) = parse_ratchet(rest)?;
                 Self::Ratchet { url: url.to_owned(), storage, removed_fxfs }
             }
-            ["migrate-to-states", url, ref rest @ ..] => {
-                let options = parse_migrate_to_states(rest)?;
-                Self::MigrateToStates { url: url.to_owned(), options }
-            }
+            ["sweep-storage", url, ref rest @ ..] => parse_sweep_storage(url, rest)?,
             _ => bail!(usage()),
         })
     }
 }
 
-/// Parses `[--storage N] [--dry-run] [--concurrency N]` for `migrate-to-states`.
-fn parse_migrate_to_states(args: &[&str]) -> anyhow::Result<bucket_cell::migrate::Options> {
-    let mut options = bucket_cell::migrate::Options::default();
-    let mut iter = args.iter();
-    while let Some(&flag) = iter.next() {
-        match flag {
-            "--dry-run" => options.dry_run = true,
-            "--storage" => {
-                let val = iter.next().with_context(|| "--storage takes a version number")?;
-                options.target_storage =
-                    val.parse::<u32>().with_context(|| format!("--storage: {val:?}"))?;
+/// Parse `[--dry-run] [--concurrency N] [--settle-secs N] [--no-shrink] [--json]` for
+/// `sweep-storage URL`.
+fn parse_sweep_storage(url: &str, args: &[&str]) -> anyhow::Result<Command> {
+    let mut dry_run = false;
+    let mut concurrency = bucket_cell::upgrade::DEFAULT_CONCURRENCY;
+    let mut settle_secs = bucket_cell::upgrade::DEFAULT_SETTLE_WAIT.as_secs();
+    let mut shrink = true;
+    let mut json = false;
+    let mut rest = args;
+    while !rest.is_empty() {
+        rest = match *rest {
+            ["--dry-run", ref tail @ ..] => {
+                dry_run = true;
+                tail
             }
-            "--concurrency" => {
-                let val = iter.next().with_context(|| "--concurrency takes a positive integer")?;
-                let parsed =
-                    val.parse::<usize>().with_context(|| format!("--concurrency: {val:?}"))?;
+            ["--no-shrink", ref tail @ ..] => {
+                shrink = false;
+                tail
+            }
+            ["--json", ref tail @ ..] => {
+                json = true;
+                tail
+            }
+            ["--concurrency", val, ref tail @ ..] => {
+                let parsed: usize = val.parse().with_context(|| {
+                    format!("--concurrency must be a positive integer: {val:?}")
+                })?;
                 if parsed == 0 {
                     bail!("--concurrency must be >= 1");
                 }
-                options.concurrency = parsed;
+                concurrency = parsed;
+                tail
+            }
+            ["--settle-secs", val, ref tail @ ..] => {
+                settle_secs = val.parse().with_context(|| {
+                    format!("--settle-secs must be a non-negative integer: {val:?}")
+                })?;
+                tail
             }
             _ => bail!(usage()),
-        }
+        };
     }
-    Ok(options)
+    Ok(Command::SweepStorage {
+        url: url.to_owned(),
+        dry_run,
+        concurrency,
+        settle_secs,
+        shrink,
+        json,
+    })
 }
 
 /// cladefs: the details `args` say of a bucket, `--region`, `--endpoint`, `--kms` and

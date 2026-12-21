@@ -10,6 +10,7 @@ use crate::uploads::{Closed, ClosedOwn};
 use bucket_cell::{Body, Objects};
 use extent_device::ExtentId;
 use extent_frame::segment::{Footer, Location};
+use std::collections::BTreeMap;
 
 // The group limit is fixed. The budget and BUGGIFY only reduce the chunk size
 // within a repacked group, never the set of commits gathered together.
@@ -187,6 +188,76 @@ fn fold<F>(cell_id: CellId, group: &[Closed<F>]) -> Folded {
         folded.max_next_sequence = folded.max_next_sequence.max(seg.footer.contents.next_sequence);
     }
     folded
+}
+
+/// Re-encodes an authenticated in-memory `Encryption::Sectors` segment object into Zstd-compressed
+/// `Encryption::Encrypted` when its payload compresses (same `framing::Look` heuristic as
+/// `frame_segment`), returning `(bytes, did_reencode)` — with `(object, false)` when it is already
+/// compressed, incompressible, or compression does not shrink it (board 19224).
+///
+/// Runs inside `dense()`'s lazy governed `Body` closure so the segment file is read from local
+/// disk at most once, under `writer.budget()`, and handles `force_verbatim` / continuation
+/// segments uniformly without changing the segment key, footer, or extent offsets.
+fn maybe_compress_sectors(
+    object: Vec<u8>,
+    keys: &dyn extent_frame::Keys,
+    encrypting: (&extent_keys::Secret, extent_frame::KeyId),
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let parts = extent_frame::Parts::of(&object, keys).map_err(std::io::Error::other)?;
+    if !matches!(parts.frame.encryption, extent_frame::Encryption::Sectors { .. })
+        || parts.frame.data_len == 0
+    {
+        return Ok((object, false));
+    }
+    let footer_range = parts.frame.footer();
+    let f_start = usize::try_from(footer_range.start).map_err(std::io::Error::other)?;
+    let f_end = usize::try_from(footer_range.end).map_err(std::io::Error::other)?;
+    let footer_slice = object.get(f_start..f_end).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "footer past object end")
+    })?;
+    let raw_footer = parts.check_footer(footer_slice).map_err(std::io::Error::other)?;
+    let num_parts = parts.frame.parts();
+    let mut part_packer = extent_frame::PartPacker::new();
+    let mut look = crate::framing::Look::default();
+    let mut part_buf = Vec::with_capacity(
+        usize::try_from(parts.frame.data_len.min(extent_frame::PART)).expect("PART fits in usize"),
+    );
+    let open_part = |idx: u64, buf: &mut Vec<u8>| -> std::io::Result<()> {
+        let part = parts.part(idx).map_err(std::io::Error::other)?;
+        let start = usize::try_from(part.stored.offset).map_err(std::io::Error::other)?;
+        let len = usize::try_from(part.stored.len).map_err(std::io::Error::other)?;
+        let end = start.checked_add(len).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "part offset overflow")
+        })?;
+        let slice = object.get(start..end).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "part past object end")
+        })?;
+        buf.clear();
+        buf.extend_from_slice(slice);
+        let checked = part.stored.check_mut(buf).map_err(std::io::Error::other)?;
+        part.open(checked).map_err(std::io::Error::other)?;
+        Ok(())
+    };
+    for idx in 0..num_parts {
+        open_part(idx, &mut part_buf)?;
+        look = look.plus(crate::framing::Look::at(&part_buf, &mut part_packer));
+    }
+    if look.saves_little() {
+        return Ok((object, false));
+    }
+    let mut packer = extent_frame::Packer::new(encrypting);
+    // Preallocate to `object.len()` so `out` never reallocates by doubling past `budget_len`.
+    let mut out = Vec::with_capacity(object.len());
+    for idx in 0..num_parts {
+        open_part(idx, &mut part_buf)?;
+        let packed = part_packer.pack(idx, &part_buf, packer.key());
+        packer.push_part(&mut out, &part_buf, &packed);
+        if out.len() >= object.len() {
+            return Ok((object, false));
+        }
+    }
+    out.extend_from_slice(&packer.finish(raw_footer));
+    if out.len() < object.len() { Ok((out, true)) } else { Ok((object, false)) }
 }
 
 fn own_body(reader: ClosedOwn, stop_token: Option<std::sync::Weak<RunningUploader>>) -> Body {
@@ -422,9 +493,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             let total_raw_data: u64 = group.iter().map(|s| s.data_len).sum();
             // Also detect intra-segment overwrites already elided from `footer.contents.extents`
             // by `Window::try_fold` while the segment was still open: when the framed file holds
-            // >= 25% dead bytes (and > 64 KiB wasted), repack to upload only live runs (board 17309).
+            // >= 25% dead bytes (and >= 64 KiB wasted), repack to upload only live runs (board 17309).
             let dead_min = if upload_site(5880, 0.25) { 4 << 10 } else { 64 << 10 };
-            let dead_intra_segment = total_raw_data > surviving_bytes.saturating_add(dead_min)
+            let dead_intra_segment = total_raw_data.saturating_sub(surviving_bytes) >= dead_min
                 && surviving_bytes.saturating_mul(4) <= total_raw_data.saturating_mul(3);
             let must_repack = any_punched
                 || folded.elided_runs > 0
@@ -435,7 +506,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 && (must_repack || (group.len() >= 2 && surviving_bytes <= COALESCE_PACK_LIMIT));
 
             if !want_repack {
-                self.dense(&mut batch, group).await?;
+                self.dense(writer, &mut batch, group).await?;
             } else {
                 self.repack(
                     writer,
@@ -476,10 +547,13 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
 
     async fn dense(
         &self,
+        writer: &Writer<B>,
         batch: &mut Batch<'_>,
         group: Vec<Closed<D::File>>,
     ) -> Result<(), Failure> {
         let Batch { cell_id, writer_epoch, paths, cache, cross_device_cache, .. } = *batch;
+        let local_punch_enabled = self.cell().local_punch_enabled();
+        let zstd_enabled = extent_frame::zstd_level() != 0;
         // Dense fast path: upload each segment directly with zero extent repacking.
         for mut closed in group {
             let (number, tag) = (closed.number, closed.tag());
@@ -527,18 +601,53 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             .await?;
             let (footer, data_len) = (closed.footer.clone(), closed.data_len);
             batch.data = batch.data.saturating_add(data_len);
-            let need_seed = cross_device_cache || shifted.is_some() || closed.restamped;
-            let seed_cache = if need_seed { cache.clone() } else { None };
+            let maybe_compress =
+                local_punch_enabled && zstd_enabled && closed.unchecked_sectors && data_len > 0;
+            let compress_key = if maybe_compress {
+                Some(writer.keys().try_encrypting().map_err(Failure::from)?)
+            } else {
+                None
+            };
+            // Reserve peak RAM when `maybe_compress_sectors` may hold the raw object, one 1 MiB
+            // part scratch buffer, and the compressed output simultaneously (board 19224).
+            let budget_len = if maybe_compress {
+                size.saturating_mul(2).saturating_add(extent_frame::PART.saturating_mul(2))
+            } else {
+                size
+            };
+            let reencoded =
+                maybe_compress.then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+            let base_need_seed = cross_device_cache || shifted.is_some() || closed.restamped;
+            let seed_cache = if base_need_seed || maybe_compress { cache.clone() } else { None };
             let closed = Arc::new(closed);
-            let body = Body::new_async(size, move || {
+            let reencoded_body = reencoded.clone();
+            let body = Body::new_async(budget_len, move || {
                 let closed = Arc::clone(&closed);
                 let seed_cache = seed_cache.clone();
                 let seg_key = seg_key.clone();
                 let stop_token = stop_token.clone();
+                let compress_key = compress_key.clone();
+                let reencoded_body = reencoded_body.clone();
                 async move {
                     let _running = hold_running_for_body(&stop_token)?;
-                    let bytes = host_fs::blocking_async(|| closed.bytes()).await?;
-                    if let Some(cache) = &seed_cache
+                    let (bytes, did_reencode) = host_fs::blocking_async(move || {
+                        let object = closed.bytes()?;
+                        if let Some((secret, key_id)) = compress_key {
+                            maybe_compress_sectors(
+                                object,
+                                &closed.keys.of(cell_id.id),
+                                (&*secret, key_id),
+                            )
+                        } else {
+                            Ok((object, false))
+                        }
+                    })
+                    .await?;
+                    if let Some(flag) = &reencoded_body {
+                        flag.store(did_reencode, std::sync::atomic::Ordering::Release);
+                    }
+                    if (base_need_seed || did_reencode)
+                        && let Some(cache) = &seed_cache
                         && let Err(err) = cache.keep_framed_object(&seg_key, &bytes).await
                     {
                         log::debug!("cladefs: seeding part-cache for {seg_key}: {err}");
@@ -548,7 +657,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
             });
             batch.prepared.push((
                 Objects { footer, segment: body, own, data_len },
-                crate::cell::AckSpec::Single { number, shifted },
+                crate::cell::AckSpec::Single { number, shifted, reencoded },
                 tag,
                 continues,
                 frees,

@@ -14,7 +14,7 @@ go_proto_library(
         "@rules_go//proto:go_grpc_v2",
     ],
     importpath = "github.com/semistrict/cladefs/go/cladefsd/v1",
-    proto = "//crates/cladefs/proto/cladefs/cladefsd/v1:cladefsd_proto",
+    proto = "//crates/cladefs_proto/proto/cladefs/cladefsd/v1:cladefsd_proto",
 )
 
 go_library(

@@ -175,7 +175,7 @@ Per bucket prefix, `<C>` a cell's prefix `tenants/<tenant>/cells/<cell>/`:
 | `<C>extents/<branch>/<epoch>.<segment>.<sequence>` | an extent of 4 MiB or more, raw, uploaded by the writer of `epoch` before its segment `segment`, which names it: the key is the writer's declaration of what may yet name it, which the collector goes by (Garbage collection) | create-only, before the segment naming it |
 | `<C>checkpoints/<branch>/<epoch>.<segment>` | the branch's state as of segment `segment`, by the writer of `epoch`; at a fork point to another cell, by whoever records the fork, of the epoch of the segment there (Forks) | create-only |
 | `<C>branches/<branch>` | the format of the branch's objects, first; its owner; where it was forked from, whether it is a fork's, whether deleted, whether a point, whether its fork of a point is being made, or made, and whether another than its host resumed it, whether a failed fork's claim | create; updated with a condition |
-| `<C>head` | the cell's head, one object (doc-27; Head slots, TASK-691, retired): its writer's epoch, who took it, and the token it was taken with (its cell's epoch, Cells); the end of its segments, the runs of epochs they were written in, and its newest checkpoint (The head, TASK-407); its versions, each its ID, the segment it is at and its cell's cut (Versions, TASK-476) | created, then swapped with a condition; deleted only with its cell, dead (Dead cells removed whole); or, of a branch of no record listed, if no deletion's (Fences kept) |
+| `<C>head` | the cell's taking record (`layout::Record`, doc-33): what made the cell, its keys, its writer's epoch, who took it, the fencing token it was taken with, and optional WAL volume UUID; joined with the epoch's newest state (`<C>e/<E>/state/<n>`) to form `layout::Head` | created, then updated with a condition only on a take (claim), deletion, or WAL volume attach/detach; deleted only with its cell, dead (Dead cells removed whole) |
 | `<C>gc/lease` | the collector's epoch over the cell, which its passes take, and what the last pass over the cell to end recorded: its listing's digest, what it deferred, what the cell takes (Garbage collection, Passes that skip; TASK-395.2, TASK-395.6, TASK-395.8) | likewise |
 | `<C>moves/<rest>/<pass>` | the live extents of the object at `<C><rest>`, compacted by the cell's pass of epoch `pass`, and where in it each is; `<C>moves/moves/<rest>/<pass>/<pass>` those moves' (Garbage collection, TASK-407.1) | create-only, by the collector |
 | `<C>refs/<parent>/<at>/<tenant>.<cell>.<child>` | a reference of a fork of the cell's branch `parent` to a child of another cell, or a point's fork's (Garbage collection, References) | create-only, before the child's record; retired by the child's cell's pass, marked first; deleted by the cell's pass where listed marked |
@@ -456,71 +456,45 @@ gaps and the collector's pins of the positions a writer may still create at are 
 who writes a branch and what the branch holds; keys written once do the rest. specs/bucket models
 it (Bucket.tla, every model; `KeysWrittenOnce`, `HeadsCurrent`, `NoAckedLost`).
 
-- **The head**, `<C>heads/<branch>` (`layout::Head`, `extent_bucket::head`): the epoch of its
-  writer's taking, who took it, and the fencing token it was taken with (its cell's epoch, Cells);
-  the end of the branch's segments, the runs of epochs they were written in, from which a segment's
-  key follows (`Head::epoch_of`), and the branch's newest checkpoint, by its number and its writer's
-  epoch. Its writer swaps it with a condition (S3 `If-Match`, GCS generation), from the version it
-  last wrote (`head::swap`). Nothing deletes it: a deleted branch's, final, fences its writers.
-- **Keys written once.** A writer's segment is at `segments/<branch>/<epoch>.<segment>`, its checkpoint
-  at `checkpoints/<branch>/<epoch>.<segment>`, an extent of its own at
-  `extents/<branch>/<epoch>.<segment>.<sequence>`, each created by the writer of `epoch` alone: two
-  writers' segments of one number land at two keys (rule `epoch_keys`; specs/bucket's
-  `NoEpochKeys`, whose writers of one key overwrite each other). A create that finds its key taken
-  is corrupt: no other writer writes it.
-- **A commit is its PUTs, then the head's swap** (`Writer::acknowledge`): once a segment and every
-  one before it are created, its extents of their own before it, the writer swaps the head to name
-  them, its end past them. Only what the head names is the branch's: a segment its writer uploaded
-  and never named, taken over first, never is, nor ever will be, and the collector deletes it
-  (`collector_epochs`, Garbage collection). A swap that finds the head changed is a later taking's
-  or a deletion's: the writer stops (`Fenced`), and answers `EROFS` from then on (doc-4), its VMM
-  stopping the guest. Written whatever is there, a writer taken over would write the head over its
-  successor's, which named the successor's commits (rule `head_swap`; `NoHeadSwap`: an
-  acknowledged commit lost).
-- **Taking a branch** (opening it, the first time or after a crash, here or elsewhere): the head
-  swapped from epoch E to E+1, unless its token is higher than the taker's placement's (TASK-39.7,
-  `Stale`), naming what it named; the branch recovered from it (Checkpoints); and the writer going
-  on from its end. What an earlier writer uploaded past the end, never named, is nothing of the
-  branch's: no fence, no gap to fill. A take reads the head once and swaps it, its record read at
-  once (TASK-165.11); the head it took is what it recovers from, read no more.
-- **Deletion** swaps the head to the final epoch (`Head::FINAL`), which no writer takes, naming
-  what it named, and recovers the branch from it: nothing swaps it after, so every deletion of the
-  branch finds the same forks, and gives their children their records before the branch is marked
-  deleted (TASK-183). A point, which no writer has, has no head to end.
+- **The taking record and per-epoch states**, `<C>head` (`layout::Record`, `bucket_cell::head`)
+  and `<C>e/<E>/state/<n>` (`layout::EpochState`, `bucket_cell::states`, doc-33): the taking record
+  holds the epoch of its writer's taking, who took it, the fencing token it was taken with, and
+  optional WAL volume attachment; it is updated conditionally (S3 `If-Match`, GCS generation) only on
+  a take (claim), deletion, or WAL volume attach/detach. Each epoch's writer writes immutable
+  per-epoch state objects recording the end of the cell's segments, the runs of epochs they were
+  written in, the newest checkpoint, and the cell's versions; `layout::Head` is the reader's view
+  joining the taking record with its newest state. Nothing deletes the taking record while the cell
+  lives: a deleted cell's final epoch fences its writers.
+- **Keys written once.** A writer's segment is at `<C>e/<E>/segments/<segment>`, its checkpoint at
+  `<C>e/<E>/checkpoints/<segment>`, an extent of its own at
+  `<C>e/<E>/extents/<segment>.<sequence>`, and its states at `<C>e/<E>/state/<n>`, each created by
+  the writer of `epoch` alone: two writers' segments of one number land at two keys (rule
+  `epoch_keys`; specs/bucket's `NoEpochKeys`, whose writers of one key overwrite each other). A
+  create that finds its key taken is corrupt: no other writer writes it.
+- **A commit is its PUTs, then a GET of the taking record** (`Writer::acknowledge`, doc-33): once a
+  segment and every one before it are created, its extents of their own before it, and any new
+  state object written (for checkpoints or version changes), the writer verifies with a GET of the
+  taking record that its taking still stands. Only what was written while the writer's taking stood
+  is the cell's: a segment its writer uploaded after a later take froze the cell never counts, and
+  the collector deletes it (`collector_epochs`, Garbage collection). If the GET finds the taking
+  record changed, a later taking or deletion fenced the writer: the writer stops (`Fenced`) and
+  answers `EROFS` from then on (doc-4), its VMM stopping the guest (rule `head_swap`; `NoHeadSwap`:
+  an acknowledged commit lost).
+- **Taking a cell** (opening it, the first time or after a crash, here or elsewhere): the taking
+  record is claimed conditionally from epoch E to E+1, unless its token is higher than the taker's
+  placement's (TASK-39.7, `Stale`); the taker then freezes where epoch E ends, recovers the cell
+  from its checkpoint and segments, writes its first state for epoch E+1, and verifies its taking
+  record with a GET before acknowledging any new commits. What an earlier writer uploaded past the
+  frozen end never counts: no gap to fill.
+- **Deletion** updates the taking record conditionally to the final epoch (`Head::FINAL`), which no
+  writer takes, freezing the cell and recording its final state; nothing updates it after.
 - **Minting:** a writer mints extent IDs from its epoch's range, the epoch shifted above bit 40
-  (`EPOCH_SHIFT`): what it recovered is what the head it took names, no later writer's segment
+  (`EPOCH_SHIFT`): what it recovered is what the frozen prior epoch held, no later writer's segment
   among it, and no other writer mints from its range, so no ID names two extents, even one an
   earlier writer uploaded after a later took over. Host caches keyed by extent ID rely on this.
-- **An ambiguous swap or create** (an error after it took effect, retried into a failed condition)
-  is resolved by reading the object back: if it holds what was written, it took effect. Heads name
-  who took them, so a taking's swap is recognised the same way.
-- **What it costs.** An uploaded commit is two round trips one after the other, the segment's create
-  and the head's swap; before, its create alone, the fencing (TASK-371, which had taken a third
-  away). A take is the head's read and swap, then the recovery's reads, all of them at once, as
-  their keys are known; cladefs: the record, the head and the cell's object read at once, the
-  recovery from that head, and, of a branch the host just made, none of them (What a host knows,
-  TASK-449). *Measured on ubu1 (TASK-407.5, 2026-11-15,
-  docs/measurements/durable-commits-under-the-head-2026-11-15.md):* a guest's sync-loop round
-  through the daemon, at 25 ms a request, about 60 ms under the head against about 33 ms before:
-  one round trip more, a sync loop of about 17 a second where it was 30.
-- **Head slots** *(added 2026-11-20, TASK-691, format 23)*: GCS takes about one write a second
-  to an object, and a cell's head was swapped once an uploaded segment. So a head is kept in its
-  bucket's count of slots, `<C>head/<slot>` (`Settings::head_slots`, set at `format` and carried
-  by `add`, default 10, at most 64, the simulation 2): version k of the head is written to slot
-  k mod N, conditional on the version that slot held (the spec's `slotCondition`), each slot swapped no
-  faster than once a second (TASK-690). A read gets every slot at once and takes the newest
-  (`newestOfSlots`), and only if every slot is filled or one holds the deletion's head
-  (`whole_or_final`): the creator creates all N at birth (`slots_at_birth`, slot 0 first, the
-  rest at once), and a head with slots missing is being made, read as none. A half-made head is
-  never completed: a deletion, or the collector once it is an hour old (`UNMADE_FOR`), fails it by
-  creating **marks** (`Head.failed`) in its empty slots, and any read that finds a mark fails
-  (`marks_fail`, `Error::Unmade`), so its creator's remaining creates find their keys taken. The
-  collector deletes a failed head's slots, its marks only once a day old (`MARKS_KEPT`,
-  `marks_kept`), past any creator still at work. specs/head-slots (HeadSlots.tla: `FencedWrites`,
-  `SlotsNewest`, `OneHead`, `DeletedStays`, `FailedStays`) modelled it; specs/bucket keeps one head.
-  *Retired 2026-11-23 (doc-27 step 4, board 6220, format 29)*: the head is one object, `<C>head`,
-  swapped in place, its swaps spaced as TASK-690 spaces them; slots, marks, `head_slots` and
-  specs/head-slots are gone.
+- **An ambiguous claim or create** (an error after it took effect, retried into a failed condition)
+  is resolved by reading the object back: if it holds what was written, it took effect. Taking
+  records name who took them, so a claim is recognised the same way.
 - **Startup** probes that the cell honours conditional creates and updates, and refuses to run if
   not.
 
@@ -535,10 +509,11 @@ Each branch's commits go through:
    PUT (an extent is 64 MiB at most; no multipart upload), extents before the segments that name
    them, up to 16 segments of a cell at once within the host's upload budget (64 requests, its
    upload memory: 512 MiB unless `CLADEFSD_UPLOAD_MEMORY` says otherwise; Memory, below).
-5. **Acknowledged:** once every segment before it is uploaded too, by the head's swap naming it
-   (The head, TASK-407); a segment going on with a commit, with the segment ending it (Segments,
-   TASK-92.41). Then `COMMIT_UPLOADED` waiters up to it complete, the WAL's
-   start moves past it, durably, and its files leave the cell for the host's part cache.
+5. **Acknowledged:** once every segment before it is uploaded too, by a GET of the taking record
+   sent after the PUTs returned finding the writer's taking still (doc-33); a segment going on with
+   a commit, with the segment ending it (Segments, TASK-92.41). Then `COMMIT_UPLOADED` waiters up
+   to it complete, the WAL's start moves past it, durably, and its files leave the cell for the
+   host's part cache.
 
 Invariants: what is uploaded never exceeds what is local; a branch's committed segments are
 a contiguous prefix; an object is uploaded before anything that names it.
@@ -1608,11 +1583,8 @@ every ID from the allocator; a guest naming one is outside the protocol): so no 
 deletion, nor its next writer, records it again from a state naming a fork to it, as they would a
 writable fork's child, and a point's, whose records therefore stay, as do claims, a deletion's of a
 branch it found none of (`Own`), and a point's fork's never made, its host perhaps yet to write its
-reference. Writers of the removed branches fail: a head swap is conditional on the version its
-writer holds, which is gone; a taking from a read of the record before the deletion creates a head
-and stops at its read of the record again, finding none, and that head, in a cell of no record, the
-next pass deletes, being no fence (below); a late segment is garbage the next pass deletes. A
-deletion run again after
+reference. Writers of the removed cells fail: their acknowledgement GET of the taking record finds
+it gone; a late segment is garbage the next pass deletes. A deletion run again after
 leaves a deleted record (`Own`), which stays: such a cell costs sweeps as before.
 
 **Points' forks' references retired unmarked.** A point's fork's reference has one writer, its host, which wrote it

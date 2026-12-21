@@ -1,0 +1,37 @@
+# Mutant (board 18881 / TLA+ passPrefixes): flat-list `<C>refs/<at>/` in active_referenced at a
+# stale reader pin and drop the origin when only stale pins are observed, allowing a migrating or
+# promoting keeper across listing pages to vanish so the pass deletes the live origin's checkpoint.
+# Killer: handoff::stale_pin_relist_preserves_migrating_origin
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -2080,7 +2080,8 @@
+             }
+             // Only list the narrow `reader-pins/` subprefix (never `<C>refs/<at>/`) so we confirm
+             // pin expiry without relying on a flat listing across migrating/promoting keepers.
+-            let fresh = bucket::list(bucket, &layout::reader_pins(cell, at)).await?;
++            let fresh = bucket::list(bucket, &layout::origin(cell, at)).await?;
++            let mut origin_active = false;
+             let mut fresh_keys = BTreeSet::new();
+             for meta in fresh {
+                 if !objects.contains_key(&meta.key) {
+@@ -2109,16 +2110,18 @@
+                     | Role::Retired { .. }
+                     | Role::Mirror { .. }
+                     | Role::CollectorLease { .. }
+-                    | Role::External => {}
++                    | Role::External => origin_active = true,
+                 }
+                 fresh_keys.insert(meta.key);
+             }
+             for key in listed_stale {
+                 if !fresh_keys.contains(key) {
+                     reapable.insert(key.to_owned());
+                 }
+             }
+-            active.insert((parent, at));
++            if origin_active {
++                active.insert((parent, at));
++            }
+         } else {
+             active.insert((parent, at));
+         }

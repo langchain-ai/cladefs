@@ -8,10 +8,13 @@
 //! collapses cluster-wide write gating to a single active monotonic `storage` number stored at
 //! bucket format time (plus the retired `fxfs 66` line kept for wire compatibility):
 //!
-//! - **`storage`** (`1..=CURRENT_STORAGE`): single linear version for the host release train
-//!   (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers branch directly on
-//!   `ratchet.storage() >= N` only where a format actually changes between `N-1` and `N`;
-//!   existing per-format header numbers stay private to each format's decoder.
+//! - **`storage`** (reads `OLDEST_STORAGE..=CURRENT_STORAGE`, writes
+//!   `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`): single linear version for the host release
+//!   train (`cladefsd`, `cladefs-gc`, `cladefsctl`, VMM). Writers write `CURRENT_STORAGE` and
+//!   `CURRENT_STORAGE - 1` (`OLDEST_WRITABLE_STORAGE`), branching on `ratchet.storage() >= N`
+//!   only at that live boundary, and refuse hard to write to a bucket ratcheted below
+//!   [`OLDEST_WRITABLE_STORAGE`]; existing per-format header numbers stay private to each format's
+//!   decoder.
 //! - **`removed_fxfs`** (`OLDEST_REMOVED_FXFS..=CURRENT_REMOVED_FXFS`, serialized on disk as
 //!   `fxfs 66`): retired guest Fxfs on-disk format version (removed per hotbed question 673),
 //!   preserved in the frozen `format-gates` v1 text wire format so existing buckets stay readable.
@@ -20,18 +23,22 @@
 //! readers keep what they don't know, and this object is no build's to read where that is: version
 //! 2 of it says the bucket moved, with the gates it had then, so that builds before the move
 //! (which read version 1 alone) refuse the bucket by name, and one whose move was cut short before
-//! its `metadata.json` was written is read from it.
+//! its `metadata.json` was written is read from it. Every build also checks `metadata.json`'s
+//! `storage_versions` against `OLDEST_STORAGE..=CURRENT_STORAGE` ([`check_storage_versions`]) and
+//! refuses hard if the bucket holds objects of a storage version this build does not read.
 //!
 //! Wire format ([`FORMAT`], frozen; version 1 shown, version 2 the same under `cladefs format 2`):
 //! ```text
 //! cladefs format 1
-//! storage 1
+//! storage 6
 //! fxfs 66
 //! ```
 //!
-//! Purpose: during partial/rolling upgrades and rollbacks, nodes running the new build read all
-//! old versions (`oldest..=current`) while continuing to write the bucket's gated profile until an
-//! operator explicitly ratchets forward once all nodes run the new build.
+//! Purpose: during partial/rolling upgrades and one-step rollbacks, nodes running the new build
+//! read all old versions (`oldest..=current`) while continuing to write the bucket's gated version
+//! (`OLDEST_WRITABLE_STORAGE`) until an operator explicitly ratchets forward once all nodes run
+//! the new build. Upgrading across several storage versions goes through the last build that
+//! writes each, or ratchets first.
 
 use crate::{Format, Refused};
 use std::fmt::Write as _;
@@ -51,23 +58,31 @@ const HEADER: &str = "cladefs format ";
 /// Maximum encoded size accepted from untrusted bucket bytes (4 KiB).
 pub const MAX_BYTES: usize = 4 << 10;
 
-/// Oldest host `storage` profile version supported by this build.
-pub const OLDEST_STORAGE: u32 = 1;
+/// Oldest host `storage` profile version supported by this build (raised from 1 to 6 by hotbed
+/// question 738 when bucket layouts before 39 were dropped).
+pub const OLDEST_STORAGE: u32 = 6;
 
 /// Newest host `storage` version supported by this build.
 /// Bump by 1 whenever any host-side storage format change ships, and gate the new writer path on
 /// `ratchet.storage() >= N`.
-/// 2 (board 15005): `bucket layout` v36 (`Head::promoting: Option<u64>`).
-/// 3: `Kind::Disk` (`bucket layout` v37, `cell directory` v20) for `VIRTIO_EXTENT_F_DISK` cells.
-/// 4: `block device` v3 (`Root::journal` root-indexed delta journal for small flushes).
-/// 5: host-shared multi-cell fast WAL (`bucket layout` v38 `ActiveWal::shared`, `fast wal` v2).
 /// 6 (doc-33, board 16319): `bucket layout` v39, the taking record and per-epoch states, commits
 /// acknowledged by a GET of the record.
 /// 7 (board 16717): `bucket layout` v40 (`Fsync::Wal`, `Record::wal` UUIDv7) and `local wal` v1.
 /// 8 (board 16957): `bucket layout` v41 (`Kind::ReaderPin` expiring GC pins for read-only opens).
 /// 9 (board 17310): `cell directory` v21 (in-place `Encryption::Sectors` local segments and
 /// authenticated local punch-tail journals for bucket-backed cells' un-uploaded tails).
-pub const CURRENT_STORAGE: u32 = 9;
+/// 10: `bucket layout` v42 (a pending peer hand-over in the taking record).
+/// 11: `bucket layout` v43 (`Record::ephemeral_owner` unifying ephemeral cell ownership,
+/// promotion, and live migration onto `<C>head` + `Transfer` CAS).
+/// 12: `bucket layout` v44 (`Record::wal_peer` for process-scoped NVMe Peer WAL, replacing
+/// attached `WalVolume`s).
+pub const CURRENT_STORAGE: u32 = 12;
+
+/// Oldest host `storage` version this build writes: `CURRENT_STORAGE - 1`, never below
+/// [`OLDEST_STORAGE`] (the user, 2026-12-17; board 18791). Reading stays
+/// `OLDEST_STORAGE..=CURRENT_STORAGE`; writers refuse any bucket ratcheted below this floor.
+pub const OLDEST_WRITABLE_STORAGE: u32 =
+    if CURRENT_STORAGE > OLDEST_STORAGE { CURRENT_STORAGE - 1 } else { OLDEST_STORAGE };
 
 /// Oldest retired guest `fxfs` version accepted in frozen `format-gates` v1 objects (hotbed
 /// question 673).
@@ -78,7 +93,8 @@ pub const OLDEST_REMOVED_FXFS: u32 = 66;
 pub const CURRENT_REMOVED_FXFS: u32 = 66;
 
 const _: () = {
-    assert!(OLDEST_STORAGE <= CURRENT_STORAGE);
+    assert!(OLDEST_STORAGE <= OLDEST_WRITABLE_STORAGE);
+    assert!(OLDEST_WRITABLE_STORAGE <= CURRENT_STORAGE);
     assert!(OLDEST_REMOVED_FXFS <= CURRENT_REMOVED_FXFS);
 };
 
@@ -91,11 +107,19 @@ pub enum GateError {
     Corrupt(String),
     #[error("format gates: {0}")]
     UnsupportedHeader(#[from] Refused),
-    #[error(
-        "{knob} is gated at version {gated}, which this build cannot use ({supported}); \
-         upgrade this host before joining a ratcheted bucket"
-    )]
+    #[error("{knob} is gated at version {gated}, which this build does not support ({supported})")]
     IncompatibleGate { knob: &'static str, gated: u32, supported: String },
+    #[error(
+        "bucket storage version {gated} is below this build's write floor \
+         ({floor}..={CURRENT_STORAGE}); run `cladefsctl ratchet` to raise it"
+    )]
+    BelowWriteFloor { gated: u32, floor: u32 },
+    #[error(
+        "bucket holds objects of storage version(s) {unreadable}, outside what this build reads \
+         ({readable}); run `cladefsctl sweep-storage` on a build that reads them to rewrite old \
+         objects and shrink storage_versions"
+    )]
+    UnreadableStorageVersions { unreadable: String, readable: String },
     #[error(
         "cannot ratchet {knob} backward from version {current} to {requested}: \
          format gates are monotonic"
@@ -141,7 +165,7 @@ impl Gates {
         }
     }
 
-    /// Validates that both `storage` and `removed_fxfs` fall within this build's supported ranges.
+    /// Validates that both `storage` and `removed_fxfs` fall within this build's readable ranges.
     pub fn validate(&self) -> Result<(), GateError> {
         if !(OLDEST_STORAGE..=CURRENT_STORAGE).contains(&self.storage) {
             return Err(incompatible("storage", self.storage, OLDEST_STORAGE, CURRENT_STORAGE));
@@ -153,6 +177,20 @@ impl Gates {
                 OLDEST_REMOVED_FXFS,
                 CURRENT_REMOVED_FXFS,
             ));
+        }
+        Ok(())
+    }
+
+    /// Validates `self` for reading and checks that `self.storage` is at or above this build's
+    /// write floor ([`OLDEST_WRITABLE_STORAGE`]). Refuses any lower bucket hard, naming its level,
+    /// the floor, and `cladefsctl ratchet`.
+    pub fn check_writable(&self) -> Result<(), GateError> {
+        self.validate()?;
+        if self.storage < OLDEST_WRITABLE_STORAGE {
+            return Err(GateError::BelowWriteFloor {
+                gated: self.storage,
+                floor: OLDEST_WRITABLE_STORAGE,
+            });
         }
         Ok(())
     }
@@ -357,6 +395,55 @@ impl Ratchet {
     pub fn snapshot(&self) -> Gates {
         Gates { storage: self.storage(), removed_fxfs: self.removed_fxfs() }
     }
+
+    /// Checks that the currently loaded gates are writable by this build
+    /// ([`Gates::check_writable`]).
+    pub fn check_writable(&self) -> Result<(), GateError> {
+        self.snapshot().check_writable()
+    }
+}
+
+/// Checks that `storage` lies within this build's writable range
+/// (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`).
+pub fn check_writable_storage(storage: u32) -> Result<(), GateError> {
+    if !(OLDEST_STORAGE..=CURRENT_STORAGE).contains(&storage) {
+        return Err(incompatible("storage", storage, OLDEST_STORAGE, CURRENT_STORAGE));
+    }
+    if storage < OLDEST_WRITABLE_STORAGE {
+        return Err(GateError::BelowWriteFloor { gated: storage, floor: OLDEST_WRITABLE_STORAGE });
+    }
+    Ok(())
+}
+
+/// Checks that every storage version in `versions` lies within `readable`, returning
+/// [`GateError::UnreadableStorageVersions`] listing every offending version (sorted, deduplicated)
+/// if any falls outside `readable`.
+pub fn check_storage_versions_in(
+    versions: impl IntoIterator<Item = u32>,
+    readable: std::ops::RangeInclusive<u32>,
+) -> Result<(), GateError> {
+    let mut bad: Vec<u32> = versions.into_iter().filter(|v| !readable.contains(v)).collect();
+    if bad.is_empty() {
+        return Ok(());
+    }
+    bad.sort_unstable();
+    bad.dedup();
+    let unreadable = bad.iter().map(u32::to_string).collect::<Vec<_>>().join(", ");
+    let readable = crate::Versions(*readable.start(), *readable.end()).to_string();
+    Err(GateError::UnreadableStorageVersions { unreadable, readable })
+}
+
+/// Checks that every storage version a bucket may hold objects of (`metadata.json`'s
+/// `storage_versions`) lies within this build's readable range
+/// (`OLDEST_STORAGE..=CURRENT_STORAGE`).
+pub fn check_storage_versions(versions: impl IntoIterator<Item = u32>) -> Result<(), GateError> {
+    check_storage_versions_in(versions, OLDEST_STORAGE..=CURRENT_STORAGE)
+}
+
+/// Returns [`GateError::IncompatibleGate`] for a bucket gated at `storage` outside this build's
+/// supported `OLDEST_STORAGE..=CURRENT_STORAGE` range (including pre-ratchet storage-1 buckets).
+pub fn incompatible_storage(gated: u32) -> GateError {
+    incompatible("storage", gated, OLDEST_STORAGE, CURRENT_STORAGE)
 }
 
 fn incompatible(knob: &'static str, gated: u32, oldest: u32, current: u32) -> GateError {
@@ -440,6 +527,37 @@ mod tests {
             future_storage.validate(),
             Err(GateError::IncompatibleGate { knob: "storage", .. })
         ));
+        // Buckets below OLDEST_STORAGE (1..=5, pre-layout-39) are refused by validate(),
+        // Ratchet::from_gates(), Ratchet::load(), Ratchet::advance(), and Gates::ratchet().
+        for old in 1..OLDEST_STORAGE {
+            let old_gates = Gates { storage: old, removed_fxfs: CURRENT_REMOVED_FXFS };
+            assert!(matches!(
+                old_gates.validate(),
+                Err(GateError::IncompatibleGate { knob: "storage", gated, .. }) if gated == old
+            ));
+            assert!(matches!(
+                Ratchet::from_gates(old_gates),
+                Err(GateError::IncompatibleGate { knob: "storage", gated, .. }) if gated == old
+            ));
+            assert!(matches!(
+                old_gates.ratchet(Some(CURRENT_STORAGE), None),
+                Err(GateError::IncompatibleGate { knob: "storage", gated, .. }) if gated == old
+            ));
+            let ratchet = Ratchet::current();
+            assert!(matches!(
+                ratchet.load(old_gates),
+                Err(GateError::IncompatibleGate { knob: "storage", gated, .. }) if gated == old
+            ));
+            assert!(matches!(
+                ratchet.advance(old_gates),
+                Err(GateError::IncompatibleGate { knob: "storage", gated, .. }) if gated == old
+            ));
+        }
+        // Ratcheting below OLDEST_STORAGE from an oldest-supported bucket is also refused.
+        assert!(matches!(
+            Gates::oldest().ratchet(Some(OLDEST_STORAGE - 1), None),
+            Err(GateError::CannotDowngrade { knob: "storage", .. })
+        ));
         let future_fxfs =
             Gates { storage: CURRENT_STORAGE, removed_fxfs: CURRENT_REMOVED_FXFS + 1 };
         assert!(matches!(
@@ -501,5 +619,83 @@ mod tests {
                 assert!(res.is_err(), "fxfs={fxfs} must be refused");
             }
         }
+    }
+
+    #[test]
+    fn write_floor_accepts_current_and_previous_and_refuses_older() {
+        assert_eq!(OLDEST_WRITABLE_STORAGE, CURRENT_STORAGE - 1);
+        for storage in [OLDEST_WRITABLE_STORAGE, CURRENT_STORAGE] {
+            let gates = Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS };
+            gates.check_writable().unwrap();
+            check_writable_storage(storage).unwrap();
+        }
+        for storage in OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE {
+            let gates = Gates { storage, removed_fxfs: CURRENT_REMOVED_FXFS };
+            // Reading stays valid across OLDEST_STORAGE..=CURRENT_STORAGE.
+            gates.validate().unwrap();
+            let err = gates.check_writable().unwrap_err();
+            assert_eq!(
+                err,
+                GateError::BelowWriteFloor { gated: storage, floor: OLDEST_WRITABLE_STORAGE }
+            );
+            let msg = err.to_string();
+            assert!(msg.contains(&storage.to_string()), "{msg}");
+            assert!(msg.contains(&OLDEST_WRITABLE_STORAGE.to_string()), "{msg}");
+            assert!(msg.contains("cladefsctl ratchet"), "{msg}");
+            assert_eq!(check_writable_storage(storage), Err(err));
+        }
+        assert!(matches!(
+            check_writable_storage(CURRENT_STORAGE + 1),
+            Err(GateError::IncompatibleGate { knob: "storage", .. })
+        ));
+    }
+
+    #[test]
+    fn storage_versions_check_drives_every_range_edge() {
+        let range = 3..=6;
+        // Empty set and both ends of the range pass.
+        check_storage_versions_in([], range.clone()).unwrap();
+        check_storage_versions_in([3], range.clone()).unwrap();
+        check_storage_versions_in([6], range.clone()).unwrap();
+        check_storage_versions_in([3, 4, 5, 6], range.clone()).unwrap();
+
+        // Below range alone.
+        let below = check_storage_versions_in([2, 3, 5], range.clone()).unwrap_err();
+        assert_eq!(
+            below,
+            GateError::UnreadableStorageVersions {
+                unreadable: "2".to_owned(),
+                readable: "versions 3 to 6".to_owned(),
+            }
+        );
+        let msg = below.to_string();
+        assert!(msg.contains("versions 3 to 6") && msg.contains("storage_versions"), "{msg}");
+
+        // Above range alone.
+        let above = check_storage_versions_in([4, 7], range.clone()).unwrap_err();
+        assert_eq!(
+            above,
+            GateError::UnreadableStorageVersions {
+                unreadable: "7".to_owned(),
+                readable: "versions 3 to 6".to_owned(),
+            }
+        );
+
+        // Both below and above, unsorted with duplicates -> sorted & deduplicated.
+        let both = check_storage_versions_in([9, 1, 7, 2, 1, 6, 7], range.clone()).unwrap_err();
+        assert_eq!(
+            both,
+            GateError::UnreadableStorageVersions {
+                unreadable: "1, 2, 7, 9".to_owned(),
+                readable: "versions 3 to 6".to_owned(),
+            }
+        );
+
+        // Live build range helper.
+        check_storage_versions([OLDEST_STORAGE, CURRENT_STORAGE]).unwrap();
+        assert!(matches!(
+            check_storage_versions([CURRENT_STORAGE, CURRENT_STORAGE + 1]),
+            Err(GateError::UnreadableStorageVersions { .. })
+        ));
     }
 }

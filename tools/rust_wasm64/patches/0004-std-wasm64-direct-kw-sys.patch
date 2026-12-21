@@ -1,0 +1,273 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# On wasm64 fused unikernels (CONFIG_KW_UNIKERNEL), dispatch std's constant raw_syscall!
+# calls directly to the kernel's exact-arity kw_sys_<name> entrypoints instead of going
+# through variadic libc::syscall() -> kw_uk_syscall -> sys_call_table. This accelerates
+# futex/gettid/getrandom/statx/etc. and keeps wasm-ld from pulling libuk_dynsys.a (linked
+# lazily after program_local.o). Wasm64Arg is kept separate from SyscallArg so patch 0003
+# remains a verbatim backport of rust-lang/rust#167880.
+
+diff --git a/std/src/sys/pal/unix/syscall.rs b/std/src/sys/pal/unix/syscall.rs
+--- a/std/src/sys/pal/unix/syscall.rs
++++ b/std/src/sys/pal/unix/syscall.rs
+@@ -89,10 +89,258 @@
+     }
+ }
+ 
++#[cfg(target_arch = "wasm64")]
++#[doc(hidden)]
++pub(crate) trait Wasm64Arg {
++    fn into_raw(self) -> libc::c_long;
++}
++
++#[cfg(target_arch = "wasm64")]
++impl Wasm64Arg for i32 {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl Wasm64Arg for u32 {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self as libc::c_ulong as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl Wasm64Arg for i64 {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl Wasm64Arg for u64 {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl Wasm64Arg for isize {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl Wasm64Arg for usize {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl<T> Wasm64Arg for *const T {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self.expose_provenance() as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++impl<T> Wasm64Arg for *mut T {
++    #[inline(always)]
++    fn into_raw(self) -> libc::c_long {
++        self.expose_provenance() as libc::c_long
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++#[inline(always)]
++fn wasm64_syscall_ret(r: libc::c_long) -> libc::c_long {
++    if (r as libc::c_ulong) > (-4096isize as libc::c_ulong) {
++        unsafe {
++            *libc::__errno_location() = (-r) as libc::c_int;
++        }
++        -1
++    } else {
++        r
++    }
++}
++
++#[cfg(target_arch = "wasm64")]
++#[inline(always)]
++#[doc(hidden)]
++pub(crate) unsafe fn wasm64_syscall(
++    nr: libc::c_long,
++    a0: libc::c_long,
++    a1: libc::c_long,
++    a2: libc::c_long,
++    a3: libc::c_long,
++    a4: libc::c_long,
++    a5: libc::c_long,
++) -> libc::c_long {
++    unsafe extern "C" {
++        fn kw_sys_epoll_create1(a0: libc::c_long) -> libc::c_long;
++        fn kw_sys_dup3(a0: libc::c_long, a1: libc::c_long, a2: libc::c_long) -> libc::c_long;
++        fn kw_sys_pipe2(a0: libc::c_long, a1: libc::c_long) -> libc::c_long;
++        fn kw_sys_getdents64(a0: libc::c_long, a1: libc::c_long, a2: libc::c_long) -> libc::c_long;
++        fn kw_sys_futex(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++            a4: libc::c_long,
++            a5: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_clock_gettime(a0: libc::c_long, a1: libc::c_long) -> libc::c_long;
++        fn kw_sys_getpid() -> libc::c_long;
++        fn kw_sys_gettid() -> libc::c_long;
++        fn kw_sys_accept4(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_renameat2(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++            a4: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_getrandom(a0: libc::c_long, a1: libc::c_long, a2: libc::c_long) -> libc::c_long;
++        fn kw_sys_memfd_create(a0: libc::c_long, a1: libc::c_long) -> libc::c_long;
++        fn kw_sys_copy_file_range(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++            a4: libc::c_long,
++            a5: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_statx(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++            a4: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_pidfd_send_signal(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_pidfd_open(a0: libc::c_long, a1: libc::c_long) -> libc::c_long;
++        fn kw_sys_close_range(a0: libc::c_long, a1: libc::c_long, a2: libc::c_long) -> libc::c_long;
++        fn kw_sys_openat2(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++        ) -> libc::c_long;
++        fn kw_sys_faccessat2(
++            a0: libc::c_long,
++            a1: libc::c_long,
++            a2: libc::c_long,
++            a3: libc::c_long,
++        ) -> libc::c_long;
++    }
++    match nr {
++        libc::SYS_epoll_create1 => wasm64_syscall_ret(kw_sys_epoll_create1(a0)),
++        libc::SYS_dup3 => wasm64_syscall_ret(kw_sys_dup3(a0, a1, a2)),
++        libc::SYS_pipe2 => wasm64_syscall_ret(kw_sys_pipe2(a0, a1)),
++        libc::SYS_getdents64 => wasm64_syscall_ret(kw_sys_getdents64(a0, a1, a2)),
++        libc::SYS_futex => wasm64_syscall_ret(kw_sys_futex(a0, a1, a2, a3, a4, a5)),
++        libc::SYS_clock_gettime => wasm64_syscall_ret(kw_sys_clock_gettime(a0, a1)),
++        libc::SYS_getpid => wasm64_syscall_ret(kw_sys_getpid()),
++        libc::SYS_gettid => wasm64_syscall_ret(kw_sys_gettid()),
++        libc::SYS_accept4 => wasm64_syscall_ret(kw_sys_accept4(a0, a1, a2, a3)),
++        libc::SYS_renameat2 => wasm64_syscall_ret(kw_sys_renameat2(a0, a1, a2, a3, a4)),
++        libc::SYS_getrandom => wasm64_syscall_ret(kw_sys_getrandom(a0, a1, a2)),
++        libc::SYS_memfd_create => wasm64_syscall_ret(kw_sys_memfd_create(a0, a1)),
++        libc::SYS_copy_file_range => {
++            wasm64_syscall_ret(kw_sys_copy_file_range(a0, a1, a2, a3, a4, a5))
++        }
++        libc::SYS_statx => wasm64_syscall_ret(kw_sys_statx(a0, a1, a2, a3, a4)),
++        libc::SYS_pidfd_send_signal => {
++            wasm64_syscall_ret(kw_sys_pidfd_send_signal(a0, a1, a2, a3))
++        }
++        libc::SYS_pidfd_open => wasm64_syscall_ret(kw_sys_pidfd_open(a0, a1)),
++        libc::SYS_close_range => wasm64_syscall_ret(kw_sys_close_range(a0, a1, a2)),
++        libc::SYS_openat2 => wasm64_syscall_ret(kw_sys_openat2(a0, a1, a2, a3)),
++        libc::SYS_faccessat2 => wasm64_syscall_ret(kw_sys_faccessat2(a0, a1, a2, a3)),
++        _ => libc::syscall(nr, a0, a1, a2, a3, a4, a5),
++    }
++}
++
+ /// Invokes `libc::syscall`, automatically widening 32-bit integer arguments to
+ /// `c_long`/`c_ulong` via [`SyscallArg`].
++#[cfg(not(target_arch = "wasm64"))]
+ pub(crate) macro raw_syscall {
+     ($nr:expr $(, $arg:expr)* $(,)?) => {
+         libc::syscall($nr, $(SyscallArg::into_abi($arg)),*)
+     }
+ }
++
++#[cfg(target_arch = "wasm64")]
++pub(crate) macro raw_syscall {
++    ($nr:expr $(,)?) => {
++        wasm64_syscall($nr, 0, 0, 0, 0, 0, 0)
++    },
++    ($nr:expr, $a0:expr $(,)?) => {
++        wasm64_syscall($nr, Wasm64Arg::into_raw($a0), 0, 0, 0, 0, 0)
++    },
++    ($nr:expr, $a0:expr, $a1:expr $(,)?) => {
++        wasm64_syscall($nr, Wasm64Arg::into_raw($a0), Wasm64Arg::into_raw($a1), 0, 0, 0, 0)
++    },
++    ($nr:expr, $a0:expr, $a1:expr, $a2:expr $(,)?) => {
++        wasm64_syscall(
++            $nr,
++            Wasm64Arg::into_raw($a0),
++            Wasm64Arg::into_raw($a1),
++            Wasm64Arg::into_raw($a2),
++            0,
++            0,
++            0,
++        )
++    },
++    ($nr:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr $(,)?) => {
++        wasm64_syscall(
++            $nr,
++            Wasm64Arg::into_raw($a0),
++            Wasm64Arg::into_raw($a1),
++            Wasm64Arg::into_raw($a2),
++            Wasm64Arg::into_raw($a3),
++            0,
++            0,
++        )
++    },
++    ($nr:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr, $a4:expr $(,)?) => {
++        wasm64_syscall(
++            $nr,
++            Wasm64Arg::into_raw($a0),
++            Wasm64Arg::into_raw($a1),
++            Wasm64Arg::into_raw($a2),
++            Wasm64Arg::into_raw($a3),
++            Wasm64Arg::into_raw($a4),
++            0,
++        )
++    },
++    ($nr:expr, $a0:expr, $a1:expr, $a2:expr, $a3:expr, $a4:expr, $a5:expr $(,)?) => {
++        wasm64_syscall(
++            $nr,
++            Wasm64Arg::into_raw($a0),
++            Wasm64Arg::into_raw($a1),
++            Wasm64Arg::into_raw($a2),
++            Wasm64Arg::into_raw($a3),
++            Wasm64Arg::into_raw($a4),
++            Wasm64Arg::into_raw($a5),
++        )
++    },
++}

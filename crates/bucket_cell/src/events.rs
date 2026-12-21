@@ -23,12 +23,8 @@
 
 use crate::bucket::{self, Bucket, Created, IfChanged, Updated, Version};
 use crate::layout::{self, CellId};
-#[cfg(feature = "full")]
-use crate::routed::RoutedBucket;
 use prost::Message as _;
 use std::collections::BTreeSet;
-#[cfg(feature = "full")]
-use std::sync::Arc;
 
 /// Frozen format family of the `events` object (doc-28): every later build reads every version
 /// from `oldest` through `current`.
@@ -400,47 +396,10 @@ fn validate(log: &EventLog) -> Result<(), crate::Error> {
     Ok(())
 }
 
-/// The authoritative bucket holding [`layout::EVENTS`]: root bucket #1 when `home` is formatted
-/// and routed, else `home.own()`.
+/// The bucket number of `bucket` for [`PeersUpdated`] / [`BucketPeers`] (`0` if unformatted).
 #[cfg(feature = "full")]
-pub async fn authority<B: Bucket>(home: &RoutedBucket<B>) -> Result<Arc<B>, crate::Error> {
-    if !home.is_routed() {
-        return Ok(home.own());
-    }
-    let own = crate::identity::get(&*home.own()).await?;
-    match own {
-        Some(id) if id.number != crate::identity::ROOT => {
-            home.numbered(crate::identity::ROOT).await
-        }
-        _ => Ok(home.own()),
-    }
-}
-
-/// The bucket number of `home` for [`PeersUpdated`] / [`BucketPeers`] (`0` if unformatted).
-#[cfg(feature = "full")]
-pub async fn bucket_number<B: Bucket>(home: &RoutedBucket<B>) -> Result<u32, crate::Error> {
-    Ok(crate::identity::get(&*home.own()).await?.map_or(0, |id| u32::from(id.number)))
-}
-
-/// Resolves both the authoritative `events` bucket (root bucket #1 when `home` is formatted and
-/// routed, else `home.own()`) and `home`'s bucket number (`0` if unformatted) from a single
-/// identity read so concurrent formatting cannot pair a provisional `home` authority with a newly
-/// assigned member number (review 294 finding 1717).
-#[cfg(feature = "full")]
-pub async fn resolve_authority<B: Bucket>(
-    home: &RoutedBucket<B>,
-) -> Result<(Arc<B>, u32), crate::Error> {
-    let own = crate::identity::get(&*home.own()).await?;
-    let number = own.as_ref().map_or(0, |id| u32::from(id.number));
-    let auth = if home.is_routed()
-        && let Some(id) = own
-        && id.number != crate::identity::ROOT
-    {
-        home.numbered(crate::identity::ROOT).await?
-    } else {
-        home.own()
-    };
-    Ok((auth, number))
+pub async fn bucket_number<B: Bucket>(bucket: &B) -> Result<u32, crate::Error> {
+    Ok(crate::identity::get(bucket).await?.map_or(0, |id| u32::from(id.number)))
 }
 
 /// Reads and decodes [`layout::EVENTS`] from `bucket`, or `Ok(None)` if not yet created.
@@ -451,22 +410,15 @@ pub async fn get(bucket: &impl Bucket) -> Result<Option<EventLog>, crate::Error>
     decode(&object.bytes).map(Some)
 }
 
-/// Reads and decodes [`layout::EVENTS`] from the authoritative root bucket (#1 when `bucket` is a
-/// routed bucket for bucket 2+, else `bucket` itself; board 11663).
+/// Reads and decodes [`layout::EVENTS`] from `bucket`, or `Ok(None)` if not yet created.
 pub async fn get_authoritative(bucket: &impl Bucket) -> Result<Option<EventLog>, crate::Error> {
-    #[cfg(feature = "full")]
-    if let Some(fut) = bucket.events_object() {
-        let Some(object) = fut.await? else {
-            return Ok(None);
-        };
-        return decode(&object.bytes).map(Some);
-    }
     get(bucket).await
 }
 
 /// Publishes `change` to [`layout::EVENTS`] in `bucket` using CAS create/update.
 /// Returns the updated [`EventLog`].
 pub async fn publish(bucket: &impl Bucket, change: Publish) -> Result<EventLog, crate::Error> {
+    formats::gates::check_writable_storage(bucket.ratchet().storage())?;
     loop {
         let now = bucket.now();
         let current = bucket::get(bucket, layout::EVENTS).await?;
@@ -536,6 +488,7 @@ mod tests {
     use crate::testing::{Direct, SimBucket};
     use futures::executor::block_on;
     use object_store::memory::InMemory;
+    use std::sync::Arc;
 
     struct BucketEvents;
 

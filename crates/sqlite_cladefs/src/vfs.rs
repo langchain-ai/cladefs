@@ -87,6 +87,12 @@ pub trait Databases: Send + Sync + 'static {
 
     /// The database open whose file, or journal, is `name`, if any.
     fn find(&self, name: &str) -> Option<Arc<Database>>;
+
+    /// Lock-free negative hint: returns `true` only when `name` is guaranteed to be a non-existent
+    /// auxiliary file (such as a rollback journal), letting `xAccess` return `false` immediately.
+    fn fast_journal_absent(&self, _name: &str) -> bool {
+        false
+    }
 }
 
 /// One database, which a [`Registration`] holds: every main database SQLite opens on its VFS is
@@ -279,16 +285,16 @@ unsafe fn open<'a>(file: *mut ffi::sqlite3_file) -> &'a mut Open {
     unsafe { &mut (*(file as *mut Handle)).open }
 }
 
-/// `name`, a C string SQLite passes.
+/// `name`, a C string SQLite passes (borrows without allocating for UTF-8 names).
 ///
 /// # Safety
 ///
-/// `name` must be a C string.
-unsafe fn name_of(name: *const c_char) -> Option<String> {
+/// `name` must be a valid NUL-terminated C string living for `'a`, or null.
+unsafe fn name_of<'a>(name: *const c_char) -> Option<std::borrow::Cow<'a, str>> {
     match name.is_null() {
         true => None,
         // SAFETY: a C string, as the caller's contract says, not null.
-        false => Some(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned()),
+        false => Some(unsafe { CStr::from_ptr(name) }.to_string_lossy()),
     }
 }
 
@@ -373,9 +379,10 @@ unsafe extern "C" fn x_delete(
     _sync_dir: c_int,
 ) -> c_int {
     // SAFETY: as SQLite calls it.
-    let (app, name) = unsafe { (app(vfs), name_of(name).unwrap_or_default()) };
-    let Some(database) = app.databases.find(&name) else { return ffi::SQLITE_IOERR_DELETE_NOENT };
-    match database.delete(&name) {
+    let (app, name) = unsafe { (app(vfs), name_of(name)) };
+    let name = name.as_deref().unwrap_or("");
+    let Some(database) = app.databases.find(name) else { return ffi::SQLITE_IOERR_DELETE_NOENT };
+    match database.delete(name) {
         Ok(true) => ffi::SQLITE_OK,
         Ok(false) => ffi::SQLITE_IOERR_DELETE_NOENT,
         Err(error) => code_of(Err(error), ffi::SQLITE_IOERR_DELETE),
@@ -389,14 +396,20 @@ unsafe extern "C" fn x_access(
     out: *mut c_int,
 ) -> c_int {
     // SAFETY: as SQLite calls it.
-    let (app, name) = unsafe { (app(vfs), name_of(name).unwrap_or_default()) };
+    let (app, name) = unsafe { (app(vfs), name_of(name)) };
+    let name = name.as_deref().unwrap_or("");
+    if app.databases.fast_journal_absent(name) {
+        // SAFETY: as SQLite calls it: `out` is its int.
+        unsafe { *out = 0 };
+        return ffi::SQLITE_OK;
+    }
     // A file of no database open is not there: no database keeps any file but its own, and its
     // journals, in memory, while open.
-    let exists = app.databases.find(&name).map_or(Ok(false), |database| {
+    let exists = app.databases.find(name).map_or(Ok(false), |database| {
         if flags == ffi::SQLITE_ACCESS_READWRITE && database.is_read_only() {
             return Ok(false);
         }
-        database.exists(&name)
+        database.exists(name)
     });
     match exists {
         Ok(exists) => {
@@ -495,28 +508,30 @@ unsafe extern "C" fn x_read(
     len: c_int,
     offset: ffi::sqlite3_int64,
 ) -> c_int {
-    // SAFETY: as SQLite calls it, `buf` holds `len` bytes, its own, which no other thread touches
-    // meanwhile, and which may be uninitialized, as a page its cache just allocated: zeroed first,
-    // as a slice's bytes must be initialized (TASK-444.4).
-    let buf = unsafe {
-        std::ptr::write_bytes(buf as *mut u8, 0, len as usize);
-        std::slice::from_raw_parts_mut(buf as *mut u8, len as usize)
-    };
-    // SAFETY: as SQLite calls it: a file x_open opened.
+    let len = len as usize;
+    let dst = buf as *mut u8;
+    // SAFETY: as SQLite calls it: `file` is one `x_open` opened, and `dst` holds `len` writable
+    // bytes owned by SQLite disjoint from our DAX window and memory files.
     let read = match unsafe { open(file) } {
-        Open::Database { database, .. } => database.read(offset as u64, buf),
+        Open::Database { database, .. } => {
+            // SAFETY: SQLite passes `dst` valid for `len` writable bytes disjoint from our window.
+            unsafe { database.read_raw(offset as u64, dst, len) }
+        }
         Open::Memory(data) => {
             let data = data.lock().unwrap();
             let start = (offset as usize).min(data.len());
-            let read = (data.len() - start).min(buf.len());
-            buf[..read].copy_from_slice(&data[start..start + read]);
+            let read = (data.len() - start).min(len);
+            // SAFETY: `dst` holds `len >= read` writable bytes disjoint from `data`.
+            unsafe { std::ptr::copy_nonoverlapping(data.as_ptr().add(start), dst, read) };
             Ok(read)
         }
     };
     match read {
-        Ok(read) if read == buf.len() => ffi::SQLITE_OK,
+        Ok(read) if read == len => ffi::SQLITE_OK,
         Ok(read) => {
-            buf[read..].fill(0);
+            // SAFETY: `dst` holds `len` writable bytes; SQLite requires short reads to zero-fill
+            // the unread tail `[read..len]`.
+            unsafe { std::ptr::write_bytes(dst.add(read), 0, len - read) };
             ffi::SQLITE_IOERR_SHORT_READ
         }
         Err(error) => code_of(Err(error), ffi::SQLITE_IOERR_READ),
@@ -536,11 +551,16 @@ unsafe extern "C" fn x_write(
         Open::Database { database, .. } => database.write(offset as u64, data),
         Open::Memory(file) => {
             let mut file = file.lock().unwrap();
-            let end = offset as usize + data.len();
-            if file.len() < end {
-                file.resize(end, 0);
+            let off = offset as usize;
+            let end = off + data.len();
+            if off == file.len() {
+                file.extend_from_slice(data);
+            } else {
+                if file.len() < end {
+                    file.resize(end, 0);
+                }
+                file[off..end].copy_from_slice(data);
             }
-            file[offset as usize..end].copy_from_slice(data);
             Ok(())
         }
     };
@@ -651,7 +671,7 @@ unsafe extern "C" fn x_file_control(
 unsafe extern "C" fn x_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: as SQLite calls it.
     match unsafe { open(file) } {
-        Open::Database { database, .. } => database.device().block_size() as c_int,
+        Open::Database { database, .. } => database.block_size() as c_int,
         Open::Memory(_) => 512,
     }
 }

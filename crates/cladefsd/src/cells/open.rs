@@ -37,32 +37,8 @@ pub(crate) async fn new_managed_cell(
     tenant: u64,
 ) -> Result<(PathBuf, CellId), Errno> {
     let cell = new_cell(daemon, tenant).await?;
-    let disk = Arc::clone(disk);
-    let path = blocking(move || {
-        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
-        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
-    })
-    .await?;
-    Ok((path, cell))
-}
-
-/// cladefs: like [`new_managed_cell`], allocating the child ID from `bucket` (e.g. a live source
-/// cell's own routed bucket, TASK-165.6) and preserving typed [`CellError`] errnos such as
-/// `EACCES`/`ENOTSUP` instead of collapsing them to `EIO` (board 16541, review 897 #5265, #5266).
-pub(super) async fn new_managed_cell_in(
-    bucket: &Arc<bucket_cell::object_bucket::RoutedBucket>,
-    disk: &Arc<crate::disks::ManagedDisk>,
-    tenant: u64,
-) -> Result<(PathBuf, CellId), CellError> {
-    let cell = cladefs_core::host_cell::new_cell(&**bucket, tenant).await.map_err(|err| {
-        error_of(format_args!("allocating a new cell of tenant {tenant}"), err.into())
-    })?;
-    let disk = Arc::clone(disk);
-    let path = blocking_detailed(move || {
-        drop(crate::disks::DiskPool::ensure_tenant_dir(&disk, cell.tenant)?);
-        Ok(crate::disks::DiskPool::cell_path(&disk, cell))
-    })
-    .await?;
+    drop(crate::disks::DiskPool::ensure_tenant_dir(disk, cell.tenant).await?);
+    let path = crate::disks::DiskPool::cell_path(disk, cell);
     Ok((path, cell))
 }
 
@@ -79,8 +55,7 @@ pub(crate) async fn find_managed_cell(
     pool: &Arc<crate::disks::DiskPool>,
     cell: CellId,
 ) -> Result<Option<PathBuf>, Errno> {
-    let pool = Arc::clone(pool);
-    blocking(move || pool.find_cell(cell)).await
+    pool.find_cell(cell).await
 }
 
 #[cfg(madsim)]
@@ -285,12 +260,12 @@ pub(super) async fn attached<T>(
 /// How `daemon`'s cell at `path` keeps itself in its bucket for a brand-new import/staging path.
 pub(super) fn keeping_for(
     daemon: &Daemon,
-    path: &Path,
+    _path: &Path,
 ) -> Result<local_cell::upload::Options, Errno> {
     let token = daemon_token_on(daemon)?;
     let (cache, interval) = (part_cache(daemon)?, upload_interval_on(daemon));
     let held = Some(crate::memory::held_parts_on(daemon).clone());
-    let volume = daemon.wal_for_path(path).cloned();
+    let peer_wal = daemon.peer_wal_client();
     Ok(local_cell::upload::Options {
         cache,
         held,
@@ -298,8 +273,8 @@ pub(super) fn keeping_for(
         token,
         interval,
         upload_closed: upload_closed(),
-        volume,
-        wal_detach_idle: daemon.wal_detach_idle(),
+        inline_cleanup: daemon.inline_cleanup(),
+        peer_wal,
         ..Default::default()
     })
 }
@@ -620,14 +595,9 @@ pub(crate) async fn take_disk_cell_open(
     Ok(made)
 }
 
-/// cladefs: makes `minted`, a new cell whose ID its bucket's allocator just gave
-/// ([`new_managed_cell`]), in its canonical directory `path` on `daemon`, which must not exist
-/// (`EEXIST`), of `capacity` bytes, placed at `token` if given, of `kind`, with the upload
-/// interval and `fsync` level asked for (board 16305, doc-33 "Cells made off the bucket path",
-/// board 16717): made on the host, its head created by its opening, in the background at the
-/// Ordered level, and closed behind, the daemon's drain waiting for it, so that making it waits
-/// for no bucket. Its next opening here waits for that close, and goes on from its taking with no
-/// take.
+/// Creates the minted cell `minted` in its canonical directory `path` on `daemon` (which must not
+/// exist, `EEXIST`), synchronously creating its claimed bucket head before making the local
+/// directory live and returning. Its next opening here reuses the cached taking with no take.
 pub(crate) async fn create_minted_with_fsync(
     daemon: &Arc<Daemon>,
     path: PathBuf,
@@ -661,11 +631,7 @@ pub(crate) async fn create_minted_with_fsync(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(cell_dir_key(&path), interval);
     }
-    let cleanup = daemon.cleanup_work.track();
-    drop(daemon.spawn(async move {
-        let _cleanup = cleanup;
-        closing.await;
-    }));
+    closing.await;
     Ok(made)
 }
 

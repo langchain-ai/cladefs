@@ -149,11 +149,11 @@ compile_error!(
 // cladefs: and its `testing`, tests' panics holding a lock shared beyond one cell: each such lock,
 // as it is taken, then takes one process-wide lock to see whether a test asked
 // (shared::testing::panic_if_asked). cladefs's tests' dev-dependency turns it on, and so, in its
-// package, cladefs's examples had it, until they were cladefs-examples' (TASK-320).
+// package, cladefs's examples had it, until they were cladefs_examples' (TASK-320).
 #[cfg(all(feature = "testing", not(debug_assertions)))]
 compile_error!(
     "local_cell's `testing` in a release build, which measures with it: build cladefs's examples \
-     as cladefs-examples' (`-p cladefs-examples`), a package alone (`-p PACKAGE`), not across the \
+     as cladefs_examples' (`-p cladefs_examples`), a package alone (`-p PACKAGE`), not across the \
      workspace, whose dev-dependencies turn it on (TASK-320)"
 );
 
@@ -177,8 +177,7 @@ mod kept;
 pub mod wal_volume;
 pub use deferral::{Deferring, defer_durability_on};
 mod making;
-// cladefs: an unborn cell's making record, which its next boot resumes its making from (board
-// 18522).
+// cladefs: retired read-only decoder for the frozen `unborn making` format family (board 18522).
 pub mod making_record;
 pub use making::Making;
 mod layout;
@@ -190,6 +189,7 @@ pub use metered::{Metered, MeteredFile};
 pub mod footprint;
 mod on_disk;
 pub mod pages;
+pub mod peer_wal;
 pub mod pool;
 pub mod posix_wal;
 mod raw;
@@ -197,8 +197,6 @@ mod relocations;
 mod seals;
 mod segments;
 pub mod shared;
-#[cfg(test)]
-mod sim;
 mod state;
 mod sync;
 pub use sync::wait_here;
@@ -240,26 +238,25 @@ pub use framing::{
 #[cfg(not(madsim))]
 pub use host::create_host_with;
 pub use host::{
-    CommitDeleteOutcome, DELETE_BUCKET_INTENT, DeleteBucketIntent, DeletedKind, EmptyDirRemoval,
-    ExpectedTombstone, GivenUpUnborn, Host, LiveCellMeta, LockedLiveDir, PinnedDir,
-    RemovedAfterSyncError, SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership,
-    UploadHostStats, commit_delete_host, create_cell_dir, create_cell_dir_inode,
-    create_host_at_version_on, create_host_ephemeral_on, create_host_on,
-    create_host_owned_head_with_on, create_host_owned_with_on, create_host_with_on, delete_host_on,
-    delete_live_host_on, deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell,
-    host_deleted_bucket_cell, host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral,
-    host_kind, host_local_checkpoint_on, host_token, host_version, left_unmade_on,
+    DeletedKind, EmptyDirRemoval, ExpectedTombstone, Host, LiveCellMeta, RemovedAfterSyncError,
+    SEGMENT_FRAMING_DURATION_BOUNDS_SECS, TombstonedDir, UnmadeOwnership, UploadHostStats,
+    commit_delete_host, create_cell_dir, create_cell_dir_inode, create_host_at_version_on,
+    create_host_ephemeral_on, create_host_on, create_host_owned_head_with_on,
+    create_host_owned_with_on, create_host_with_on, delete_host_on, delete_live_host_on,
+    deleting_host, discard_created_unmade_dir_on, host_bucket, host_cell, host_deleted_bucket_cell,
+    host_deleted_ephemeral_cell, host_dir_inode, host_ephemeral, host_kind,
+    host_local_checkpoint_on, host_token, host_version, left_unmade_on,
     left_unmade_with_ownership_on, local_removed_despite_error, made_host_on,
-    mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, move_making_dir_on,
-    place, place_host_local_on, place_host_on, place_open_cell,
-    preserve_created_unmade_with_store_on, promote_host_dir_on, read_delete_bucket_intent,
-    read_promote_prepared_token_on, remove_cell_dir_on, remove_dir_all_on,
-    remove_empty_cell_dir_on, remove_local_checkpoint_host, remove_unmade_local_only_force_on,
-    remove_unmade_local_only_on, remove_verified_unmade_dir_on, unmade_host_on,
-    unmade_marked_host_on, unmade_ownership_host, write_delete_bucket_intent,
+    mark_promote_prepared_on, mark_promoting_on, mark_unmade_owned_head_on, place,
+    place_host_local_on, place_host_local_with_hint_on, place_host_on, place_open_cell,
+    preserve_created_unmade_with_store_on, promote_host_dir_on, read_promote_prepared_token_on,
+    remove_cell_dir_on, remove_dir_all_on, remove_empty_cell_dir_on, remove_local_checkpoint_host,
+    remove_unmade_local_only_force_on, remove_unmade_local_only_on, remove_verified_unmade_dir_on,
+    unmade_host_on, unmade_marked_host_on, unmade_ownership_host,
 };
 pub use layout::{
     DESCRIPTION, DESCRIPTION_HEADER, Description, FORMAT, Format, LOCAL_CHECKPOINT, Place,
+    disposable_on_handover,
 };
 pub use mem::{Io, MemDir, MemDisk, MemDiskFile, MemFile};
 pub use on_disk::{CLEAR_LOG_MAGIC, ClearFile, OnDisk, on_disk};

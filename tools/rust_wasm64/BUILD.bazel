@@ -1,0 +1,46 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# Rust for fused guests (//tools/bazel:rust_wasm64.bzl): the target wasm64-unknown-linux-musl,
+# Rust's std for it, and libc as the guests use it.
+
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("//tools/bazel:rust_wasm64.bzl", "rust_wasm64_library", "rust_wasm64_std")
+
+package(default_visibility = ["//visibility:public"])
+
+filegroup(
+    name = "target_json",
+    srcs = ["wasm64-unknown-linux-musl.json"],
+)
+
+sh_binary(
+    name = "partial_link",
+    srcs = ["partial_link.sh"],
+)
+
+rust_wasm64_std(
+    name = "std",
+    patches = glob(["patches/*.patch"]),
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)
+
+# The libc std itself uses (rust-src's vendored copy, with the same patches), for the guests.
+filegroup(
+    name = "libc_src",
+    srcs = [":std"],
+    output_group = "libc_src",
+    tags = ["manual"],
+)
+
+rust_wasm64_library(
+    name = "libc",
+    crate_features = ["std"],
+    crate_root_path = "src/lib.rs",
+    edition = "2021",
+    src_tree = ":libc_src",
+    tags = ["manual"],
+    target_compatible_with = ["@platforms//os:linux"],
+)

@@ -22,7 +22,7 @@ use super::rounds::{BLOCK, CELL, Model, OPTIONS, Uploading, workload_uploading};
 use bucket_cell::bucket::{ByteRange, Error as BucketError, Meta, Object, PutMode, Version};
 use bucket_cell::collector;
 use bucket_cell::fetch::{Budget, Limits};
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use futures::FutureExt as _;
 use local_cell::upload::{self, Runtime, Uploader};
 use local_cell::{BucketData, Description, LocalCell, MemDir, Recovering};
@@ -53,20 +53,30 @@ const URL: &str = "memory:///kept";
 /// reaches it: since its last crash, a copy of what the bucket held then ([`Host::crash`]).
 struct Host {
     runtime: HostRuntime,
-    bucket: RefCell<Arc<RoutedBucket>>,
+    bucket: RefCell<Arc<ObjectBucket>>,
     memory: RefCell<Arc<InMemory>>,
+    /// Whether its writers delete their cell's dead objects themselves
+    /// (`upload::Options::inline_cleanup`), as a host does unless told not to, or leave them all
+    /// to the collector's passes.
+    inline_cleanup: bool,
 }
 
 impl Host {
+    /// A host as one is by default: its writers clean up after themselves.
     fn new() -> Self {
+        Self::cleaning(upload::Options::default().inline_cleanup)
+    }
+
+    /// A host whose writers delete their cell's dead objects themselves, if `inline_cleanup`.
+    fn cleaning(inline_cleanup: bool) -> Self {
         let runtime = HostRuntime::new();
         let memory = Arc::new(InMemory::new());
-        let bucket = Arc::new(ObjectBucket::new(memory.clone(), "").unrouted());
-        Self { runtime, bucket: RefCell::new(bucket), memory: RefCell::new(memory) }
+        let bucket = Arc::new(ObjectBucket::new(memory.clone(), ""));
+        Self { runtime, bucket: RefCell::new(bucket), memory: RefCell::new(memory), inline_cleanup }
     }
 
     /// The bucket, as the host reaches it now.
-    fn bucket(&self) -> Arc<RoutedBucket> {
+    fn bucket(&self) -> Arc<ObjectBucket> {
         self.bucket.borrow().clone()
     }
 
@@ -74,11 +84,11 @@ impl Host {
     /// not, but its writes landed so far. Its cells and uploaders, which go on until dropped,
     /// write to what it reached before; what opens on it from now on reaches a copy of that, as
     /// it is at one instant ([`InMemory::fork`], under its lock). Copied key by key, the uploader
-    /// going on, a segment put after the listing and the head swapped before it was read left a
-    /// copy whose head named a segment it lacked (TASK-432).
+    /// going on, a segment put after the listing and a state written before it was read left a
+    /// copy whose state named a segment it lacked (TASK-432).
     fn crash(&self) {
         let copy = Arc::new(self.memory.borrow().fork());
-        *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), "").unrouted());
+        *self.bucket.borrow_mut() = Arc::new(ObjectBucket::new(copy.clone(), ""));
         *self.memory.borrow_mut() = copy;
     }
 
@@ -104,6 +114,7 @@ impl Host {
             interval,
             checkpoint_every: CHECKPOINT_EVERY,
             relocate: false,
+            inline_cleanup: self.inline_cleanup,
             ..upload::Options::default()
         };
         upload::open(recovering, OPTIONS, self.bucket(), (holder, options), &runtime).await
@@ -148,7 +159,7 @@ struct Wake {
 /// which never complete, as a dead host's do not. A failing request would be no cut: a pass
 /// retries what fails for ever.
 struct Cut {
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     after_deletion: bool,
     left: AtomicU64,
     progress: tokio::sync::watch::Sender<PassProgress>,
@@ -238,6 +249,10 @@ impl bucket_cell::Bucket for Cut {
 
     fn ratchet(&self) -> &bucket_cell::gates::Ratchet {
         self.bucket.ratchet()
+    }
+
+    fn ratchet_shared(&self) -> std::sync::Arc<bucket_cell::gates::Ratchet> {
+        self.bucket.ratchet_shared()
     }
 }
 
@@ -535,12 +550,21 @@ const HOUR: Duration = Duration::from_secs(3600);
 /// What a round of the kept rounds found: whether its uploader had acknowledged a commit of the
 /// workload's when it crashed, whether the cell opened from its disk held commits the bucket
 /// lacked, whether its collector was cut in a pass, and whether its passes deleted objects before
-/// the crash.
+/// the crash; and whether its writer cleaned up after itself ([`inline_cleanup`]).
 pub struct Found {
     pub acknowledged: bool,
     pub ahead: bool,
     pub cut: bool,
     pub deleted: bool,
+    pub inline_cleanup: bool,
+}
+
+/// Whether round `round`'s writer deletes its cell's dead objects itself, as a host's does by
+/// default, the collector's passes a backstop finding little to delete; or leaves them to the
+/// passes, which then delete as the host crashes (TASK-291.2). Every other round each way, so
+/// that the rounds crash both (board 19164).
+pub fn inline_cleanup(round: u64) -> bool {
+    round % 2 == 1
 }
 
 /// Round `round` of the kept rounds (see the module's docs).
@@ -551,7 +575,7 @@ pub async fn kept(round: u64) -> Found {
 /// cladefs: round `round` of the kept rounds, its crash keeping garbage or torn sectors of what
 /// its disk never synced, at times, if `torn` (TASK-680).
 pub async fn kept_crashing(round: u64, torn: bool) -> Found {
-    let host = Host::new();
+    let host = Host::cleaning(inline_cleanup(round));
     let mut rng = StdRng::seed_from_u64(round);
     let interval = Duration::from_millis(rng.random_range(1..=20));
     let crashed = crashed(&host, round, &mut rng, interval, torn).await;
@@ -588,6 +612,7 @@ pub async fn kept_crashing(round: u64, torn: bool) -> Found {
         ahead: reopened > epoch,
         cut: *cut,
         deleted: *collected > 0,
+        inline_cleanup: host.inline_cleanup,
     }
 }
 
@@ -645,4 +670,184 @@ pub async fn cut(round: u64) -> u64 {
         holder += 2;
     }
     unreachable!()
+}
+
+/// Board 19208: When an earlier opening's acknowledged `segments/<cell>/<n>` was unlinked without
+/// syncing `SEGMENTS` (via `leave_async` or `wal::recover`), and a subsequent open starts with
+/// empty directories (e.g. after a cancelled/aborted `LocalCell::recover` unlinked empty
+/// `open-segments/` or acknowledged `segments/`), `wal::recover` resets `next = 0` and reuses
+/// segment number `0`. `Segments::open` must sync `SEGMENTS`, `OPEN_SEGMENTS`, and `LOGS` before
+/// any commit can land in segment `0`, so a power loss never resurrects the old acknowledged
+/// `segments/<cell>/0` beside the new `open-segments/<cell>/0` + `logs/<cell>/0`.
+pub async fn reused_segment_number_after_unsynced_unlink_survives_power_loss() {
+    use extent_device::ExtentId;
+
+    for resurrect_first in [false, true] {
+        let host = Host::new();
+        let dir = MemDir::new();
+        LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+        bucket_cell::lifecycle::create(&*host.bucket(), CELL, 1).await.unwrap();
+        let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+        let (cell, uploader) = host.open(recovering, 1, Duration::from_millis(5)).await.unwrap();
+        cell.made().unwrap();
+
+        let ext1 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
+        let data1 = vec![0x11u8; BLOCK];
+        cell.write(ext1, 0, &data1).await.unwrap();
+        cell.commit(Some(b"r1")).await.unwrap();
+        let ep1 = cell.last_commit().unwrap();
+        uploader.uploaded(ep1).await.unwrap();
+        // Clean stop drives `acknowledge_pending` (`StartFile::write` + `leave_async`, which
+        // unlinks `segments/<cell>/0` without syncing `SEGMENTS`).
+        uploader.stop().await;
+        cell.close().await.unwrap();
+        drop(uploader);
+        drop(cell);
+
+        // Variant A (`resurrect_first == false`): `leave_async` left `segments/<cell>/0` unlinked
+        // unsynced in `dir`. An aborted `LocalCell::recover` unlinks empty `open-segments/<cell>/1`
+        // and drops before `Segments::open`, leaving all three directories empty in memory.
+        // Variant B (`resurrect_first == true`): a power loss resurrects `segments/<cell>/0`; an
+        // aborted `LocalCell::recover` unlinks the acknowledged `segments/<cell>/0` unsynced and
+        // drops before `Segments::open` (the exact seed 20261220001332 sequence).
+        let dir = if resurrect_first {
+            // Find a crash seed that resurrects the unsynced unlink of `segments/<cell>/0`.
+            (0..64)
+                .map(|seed| dir.crash(seed))
+                .find(|crashed| {
+                    crashed.files().iter().any(|(path, _)| path.starts_with("segments/"))
+                })
+                .expect("expected a crash seed that resurrects unsynced-unlinked segments/0")
+        } else {
+            dir
+        };
+
+        // Aborted recovery (e.g. cancelled drainer / failed take): runs `wal::recover` and drops
+        // `Recovering` before `Segments::open` creates a new open segment.
+        let aborted = LocalCell::recover(dir.clone()).unwrap();
+        drop(aborted);
+
+        // Next open sees empty `segments/`, `open-segments/`, `logs/` -> reuses segment `0`.
+        let recovering = LocalCell::recover(dir.clone()).unwrap();
+        let (cell, uploader) = host.open(recovering, 2, HOUR).await.unwrap();
+        let ext2 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
+        let data2 = vec![0x22u8; BLOCK];
+        cell.write(ext2, 0, &data2).await.unwrap();
+        cell.commit(Some(b"r2")).await.unwrap();
+        let ep2 = cell.last_commit().unwrap();
+        assert_eq!(ep2, ep1 + 1);
+
+        // Sudden power loss BEFORE dropping `uploader`/`cell` so the live uploader's `Drop`
+        // cannot frame or upload segment `0` into the post-crash snapshot (`kept::crashed`).
+        let snapshots: Vec<MemDir> = (0..16).map(|seed| dir.crash(seed)).collect();
+        host.crash();
+        drop(uploader);
+        drop(cell);
+        for (seed, crashed) in snapshots.into_iter().enumerate() {
+            let stale_framed: Vec<_> = crashed
+                .files()
+                .into_iter()
+                .filter(|(path, _)| path.starts_with("segments/"))
+                .map(|(path, _)| path)
+                .collect();
+            assert!(
+                stale_framed.is_empty(),
+                "resurrect_first={resurrect_first} seed={seed}: stale framed segment resurrected \
+                 after Segments::open: {stale_framed:?}"
+            );
+            let recovering = LocalCell::recover(crashed).unwrap();
+            let (reopened, uploader) = host.open(recovering, 3 + seed as u64, HOUR).await.unwrap();
+            assert_eq!(
+                reopened.last_commit().unwrap(),
+                ep2,
+                "resurrect_first={resurrect_first} seed={seed}: lost durable commit {ep2}"
+            );
+            let model = host.contents(&reopened).await;
+            assert_eq!(model.extents.get(&ext1), Some(&data1));
+            assert_eq!(model.extents.get(&ext2), Some(&data2));
+            assert_eq!(model.root, b"r2");
+            host.crash();
+            drop(uploader);
+            drop(reopened);
+        }
+    }
+}
+
+/// Board 19208 defense-in-depth: if a pre-fix binary crashed and resurrected an older
+/// acknowledged `segments/<cell>/0` (`<= start`) alongside a reused `open-segments/<cell>/0` and
+/// `logs/<cell>/0` holding durable commits past `start`, `wal::recover` must prefer the newer
+/// segment log instead of discarding the durable commits.
+pub async fn stale_acknowledged_framed_segment_does_not_shadow_newer_log() {
+    use extent_device::ExtentId;
+    use local_cell::{Dir as _, File as _};
+
+    let host = Host::new();
+    let dir = MemDir::new();
+    LocalCell::make(&dir, DESCRIPTION, Some(URL), None).unwrap();
+    bucket_cell::lifecycle::create(&*host.bucket(), CELL, 1).await.unwrap();
+    let recovering = LocalCell::recover_unmade(dir.clone()).unwrap();
+    let (cell, uploader) = host.open(recovering, 1, Duration::from_millis(5)).await.unwrap();
+    cell.made().unwrap();
+
+    let ext1 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
+    let data1 = vec![0x33u8; BLOCK];
+    cell.write(ext1, 0, &data1).await.unwrap();
+    cell.commit(Some(b"r1")).await.unwrap();
+    let ep1 = cell.last_commit().unwrap();
+    uploader.uploaded(ep1).await.unwrap();
+    uploader.stop().await;
+    cell.close().await.unwrap();
+    drop(uploader);
+    drop(cell);
+
+    // Capture the exact authenticated, acknowledged `segments/<cell>/0` bytes from a crash that
+    // resurrects `leave_async`'s unsynced unlink.
+    let (stale_path, stale_bytes) = (0..64)
+        .find_map(|seed| {
+            dir.crash(seed).files().into_iter().find(|(path, _)| path.starts_with("segments/"))
+        })
+        .expect("expected a crash seed that resurrects acknowledged segments/0");
+
+    // Aborted recovery resets `next = 0`, then reopen commits `ext2` durably into segment `0`.
+    drop(LocalCell::recover(dir.clone()).unwrap());
+    let recovering = LocalCell::recover(dir.clone()).unwrap();
+    let (cell, uploader) = host.open(recovering, 2, HOUR).await.unwrap();
+    let ext2 = ExtentId::new(CELL.id, cell.info().unwrap().next_sequence);
+    let data2 = vec![0x44u8; BLOCK];
+    cell.write(ext2, 0, &data2).await.unwrap();
+    cell.commit(Some(b"r2")).await.unwrap();
+    let ep2 = cell.last_commit().unwrap();
+    assert_eq!(ep2, ep1 + 1);
+
+    // Crash BEFORE dropping `uploader`/`cell` so `ext2` is NOT uploaded to the bucket.
+    let crashed = dir.crash(0);
+    host.crash();
+    drop(uploader);
+    drop(cell);
+
+    // Simulate a pre-fix crash that resurrected the older acknowledged `segments/<cell>/0`
+    // alongside the newer `open-segments/<cell>/0` and `logs/<cell>/0`.
+    // Tolerate `NotFound` after `Segments::open` prevents automatic resurrection.
+    let _ = crashed.remove(&stale_path);
+    let stale_file = crashed.create(&stale_path, true).unwrap();
+    stale_file.write_at(&stale_bytes, 0).unwrap();
+    stale_file.sync().unwrap();
+    drop(stale_file);
+    let seg_dir = stale_path.rsplit_once('/').unwrap().0;
+    crashed.sync_dir(seg_dir).unwrap();
+
+    let recovering = LocalCell::recover(crashed).unwrap();
+    let (reopened, uploader) = host.open(recovering, 3, HOUR).await.unwrap();
+    assert_eq!(
+        reopened.last_commit().unwrap(),
+        ep2,
+        "durable commit {ep2} was shadowed by stale segment"
+    );
+    let model = host.contents(&reopened).await;
+    assert_eq!(model.extents.get(&ext1), Some(&data1));
+    assert_eq!(model.extents.get(&ext2), Some(&data2));
+    assert_eq!(model.root, b"r2");
+    host.crash();
+    drop(uploader);
+    drop(reopened);
 }

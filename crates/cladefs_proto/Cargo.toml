@@ -1,4 +1,4 @@
-# Generated gRPC and protobuf stubs for cladefsd, peer, and mount services.
+# Generated gRPC and protobuf stubs for cladefsd and peer services.
 [package]
 name = "cladefs_proto"
 version = "0.1.0"

@@ -24,11 +24,17 @@ pub(super) struct HoldersState {
     pub(super) closed_overflow: bool,
 }
 
-pub(super) struct Holders(pub(super) SharedLock<Mutex<HoldersState>>);
+pub(super) struct Holders(
+    pub(super) SharedLock<Mutex<HoldersState>>,
+    /// Monotonic generation bumped under the lock whenever a live holder is added or adopted, so a
+    /// `NoExtent` page-in can detect a sibling holder registering concurrently and retry instead
+    /// of poisoning waiters with `ENOENT` (board 19043).
+    AtomicU64,
+);
 
 impl Default for Holders {
     fn default() -> Self {
-        Self(SharedLock::new("cached extent holders", Mutex::default()))
+        Self(SharedLock::new("cached extent holders", Mutex::default()), AtomicU64::new(0))
     }
 }
 
@@ -208,6 +214,7 @@ impl Holders {
         if !state.list.iter().any(|holder| holder.local.ptr_key() == source_key) {
             let (local, fetcher) = (source.downgrade(), fetcher.map(Arc::downgrade));
             state.list.push(Holder { cell, local, fetcher, swap_hold: None });
+            self.1.fetch_add(1, Ordering::Release);
         }
     }
 
@@ -253,7 +260,11 @@ impl Holders {
         let mut merged: Vec<Holder> = Vec::with_capacity(total);
         let mut closed_buf: Vec<Holder> = Vec::new();
         let existing = std::mem::take(&mut state.list);
-        for holder in existing.into_iter().chain(incoming_lists.into_iter().flatten()) {
+        let existing_len = existing.len();
+        let mut adopted_new_live = false;
+        for (idx, holder) in
+            existing.into_iter().chain(incoming_lists.into_iter().flatten()).enumerate()
+        {
             if let Some(swap) = &holder.swap_hold {
                 if swap.strong_count() == 0 {
                     continue;
@@ -264,6 +275,9 @@ impl Holders {
             } else if holder.local.strong_count() > 0 {
                 retained_live_local_cells.insert(holder.cell);
                 if seen_locals.insert(holder.local.ptr_key()) {
+                    if idx >= existing_len {
+                        adopted_new_live = true;
+                    }
                     merged.push(holder);
                 }
             } else if seen_closed_cells.insert(holder.cell) {
@@ -278,7 +292,15 @@ impl Holders {
         } else {
             merged.extend(closed_buf);
         }
+        if adopted_new_live {
+            self.1.fetch_add(1, Ordering::Release);
+        }
         state.list = merged;
+    }
+
+    /// Current monotonic generation of live holder registrations (board 19043).
+    pub(super) fn generation(&self) -> u64 {
+        self.1.load(Ordering::Acquire)
     }
 
     /// Those open still, in the order they asked, with their object storage.

@@ -41,7 +41,7 @@
 //!
 //! With `CLADEFSD_GRPC` naming a path, the daemon serves its control API there too, gRPC over a
 //! Unix socket (`cladefs::cladefsd::control`;
-//! `crates/cladefs/proto/cladefs/cladefsd/v1/cladefsd.proto`), through which the host's VM manager
+//! `crates/cladefs_proto/proto/cladefs/cladefsd/v1/cladefsd.proto`), through which the host's VM manager
 //! makes, forks, syncs and deletes cells, and grants tenants VM sockets of their own: whoever
 //! connects may do all of it, so that it is the daemon's user's alone, mode 0600, as SOCKET is,
 //! whatever the umask (TASK-159): the VM manager runs as that user, or as root. The tenants'

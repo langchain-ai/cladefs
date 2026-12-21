@@ -19,7 +19,6 @@ pub fn disk_entry(path: PathBuf) -> DiskEntryConfig {
         cache_cap: None,
         dirty_budget: None,
         placement: PlacementSpec::ReadWrite,
-        durable: false,
     }
 }
 

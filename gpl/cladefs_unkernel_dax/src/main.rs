@@ -16,8 +16,8 @@
 //!   [--read-only]
 //!   [--mem MIB]
 //!   [--dax-private-mib MIB]
+//!   [--cpus N]
 //!   [--cmdline STR]
-//!   [--initrd-fd FD]
 //!   [--vsock-fd FD]
 //!   [--dax-read-fd FD]
 //!   [--unconfined]
@@ -43,7 +43,7 @@ fn main() {
     use cladefs_gofer::external_dax::{
         DEFAULT_DAX_PRIVATE_MIB, ExternalDaxDisk, serve_dax_read_fd,
     };
-    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+    use std::io::{Read as _, Write as _};
     use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd, RawFd};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -113,8 +113,8 @@ fn main() {
         let mut read_only_cell = false;
         let mut mem_mib: u64 = 256;
         let mut dax_private_mib: u64 = DEFAULT_DAX_PRIVATE_MIB;
+        let mut cpus: u32 = 1;
         let mut cmdline: Option<String> = None;
-        let mut initrd_fd: Option<RawFd> = None;
         let mut vsock_fd: Option<RawFd> = None;
         let mut dax_read_fd: Option<RawFd> = None;
 
@@ -153,10 +153,13 @@ fn main() {
                 "--cmdline" => {
                     cmdline = Some(args.next().context("missing value for --cmdline")?);
                 }
-                "--initrd-fd" => {
-                    let v = args.next().context("missing value for --initrd-fd")?;
-                    initrd_fd =
-                        Some(v.parse().with_context(|| format!("invalid --initrd-fd {v:?}"))?);
+                "--cpus" => {
+                    let v = args.next().context("missing value for --cpus")?;
+                    cpus = v
+                        .parse()
+                        .ok()
+                        .filter(|n| (1..=32).contains(n))
+                        .with_context(|| format!("invalid --cpus {v:?} (1 to 32)"))?;
                 }
                 "--vsock-fd" => {
                     let v = args.next().context("missing value for --vsock-fd")?;
@@ -195,17 +198,6 @@ fn main() {
             libc::signal(libc::SIGINT, on_term_signal as *const () as libc::sighandler_t);
         }
 
-        let initrd_bytes = if let Some(fd_num) = initrd_fd {
-            let owned = take_inherited_fd(fd_num, "--initrd-fd")?;
-            let mut f = std::fs::File::from(owned);
-            f.seek(SeekFrom::Start(0)).context("seeking --initrd-fd to 0")?;
-            let mut data = Vec::new();
-            f.read_to_end(&mut data).context("reading --initrd-fd")?;
-            Some(data)
-        } else {
-            None
-        };
-
         let raw_vsock_fd = match vsock_fd {
             Some(fd_num) => Some(take_inherited_fd(fd_num, "--vsock-fd")?),
             None => None,
@@ -219,13 +211,40 @@ fn main() {
         let mut dax_read_thread = None;
         let mut stop_faults = None;
         let dax_dev: Box<dyn DaxDevice> = if let Some(sock_path) = vm_socket {
-            let cell_text = cell_str.context("--cell TENANT/ID is required with --vm-socket")?;
-            let cell: CellId = cell_text
-                .parse()
-                .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
-            let mut disk = ExternalDaxDisk::open(&sock_path, cell, read_only)
-                .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?;
-            disk.set_read_only_cell(read_only_cell);
+            let cell_text =
+                cell_str.context("--cell TENANT/ID[@VERSION] is required with --vm-socket")?;
+            let (cell, version) = match cell_text.rsplit_once('@') {
+                Some((cell_part, ver_part)) => {
+                    let cell: CellId = cell_part
+                        .parse()
+                        .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
+                    ensure!(
+                        !ver_part.is_empty() && ver_part.bytes().all(|b| b.is_ascii_digit()),
+                        "invalid --cell version in {cell_text:?}"
+                    );
+                    let version: u64 = ver_part
+                        .parse()
+                        .with_context(|| format!("invalid --cell version in {cell_text:?}"))?;
+                    ensure!(version != 0, "invalid --cell version 0 in {cell_text:?}");
+                    ensure!(read_only, "--cell TENANT/ID@VERSION requires --read-only");
+                    (cell, Some(version))
+                }
+                None => {
+                    let cell: CellId = cell_text
+                        .parse()
+                        .map_err(|e| anyhow::anyhow!("invalid --cell {cell_text:?}: {e}"))?;
+                    (cell, None)
+                }
+            };
+            let mut disk = match version {
+                Some(version) => ExternalDaxDisk::open_version(&sock_path, cell, version)
+                    .with_context(|| {
+                        format!("opening version {cell}@{version} on {}", sock_path.display())
+                    })?,
+                None => ExternalDaxDisk::open(&sock_path, cell, read_only)
+                    .with_context(|| format!("opening cell {cell} on {}", sock_path.display()))?,
+            };
+            disk.set_read_only_cell(read_only_cell || version.is_some());
             disk.set_max_private_bytes(dax_private_mib.saturating_mul(1024 * 1024));
             stop_faults = Some(disk.fault_stopper());
             if let Some(read_fd) = dax_read_owned {
@@ -261,7 +280,7 @@ fn main() {
         let mut cfg = W2cLibConfig::new();
         cfg.memory_mib = mem_mib.max(64);
         cfg.cmdline = cmdline;
-        cfg.initrd = initrd_bytes;
+        cfg.cpus = cpus;
         cfg.dax.push(dax_dev);
         cfg.vsock = raw_vsock_fd.is_none();
         cfg.raw_vsock_fd = raw_vsock_fd;

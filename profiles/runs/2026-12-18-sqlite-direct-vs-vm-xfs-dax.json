@@ -1,0 +1,1331 @@
+{
+  "schema_version": 2,
+  "id": "2026-12-18-sqlite-direct-vs-vm-xfs-dax",
+  "recorded_at": "2026-12-18T17:10:00Z",
+  "kind": "benchmark",
+  "title": "SQLite through libsqlite_cladefs_ext.so on the host vs SQLite in a Firecracker VM on XFS DAX, one daemon",
+  "tags": [
+    "sqlite",
+    "dax",
+    "firecracker",
+    "xfs",
+    "extension"
+  ],
+  "source": {
+    "commit": "8508a4115a574bf606de3696e672612a97ca4b9d",
+    "branch": "t3/benchmark-sqlite-firecracker-xfs",
+    "dirty": false,
+    "baseline_id": null
+  },
+  "environment": {
+    "host": "vultr-ord-b92f",
+    "arch": "x86_64",
+    "os": "Linux",
+    "kernel": "6.18.62+ (hotbed workspace VM)",
+    "cpu_model": "AMD EPYC",
+    "cpus": 32,
+    "filesystem": "cladefsd disk root and file bucket on the hotbed workspace disk; guest XFS dax=always on F_DISK",
+    "isolated_bench": false,
+    "build_config": "scripts/test-e2e.sh artifacts (release musl cladefsd, Firecracker real seccomp); extension bazel build //crates/sqlite_cladefs_ext"
+  },
+  "command": "CLADEFS_E2E_REPEATS=3 CLADEFS_E2E_PREBUILT=$A SQLITE_CLADEFS_EXT=$A/libsqlite_cladefs_ext.so scripts/test-e2e.sh sqlite-xfs-dax-disk",
+  "cases": [
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-exclusive/batch",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "OFF",
+        "mmap": false,
+        "locking_exclusive": true,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 8.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            9.0,
+            8.0,
+            8.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 115521.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            116385.0,
+            115521.0,
+            114877.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 172163.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            183507.0,
+            172163.0,
+            152915.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-exclusive/bulk",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "OFF",
+        "mmap": false,
+        "locking_exclusive": true,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 458716.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            458716.0,
+            492611.0,
+            436681.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-exclusive/commit",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "OFF",
+        "mmap": false,
+        "locking_exclusive": true,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 4098.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            4115.0,
+            4098.0,
+            3861.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 222.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            217.0,
+            222.0,
+            232.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 866.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            866.0,
+            808.0,
+            881.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-exclusive/read",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "OFF",
+        "mmap": false,
+        "locking_exclusive": true,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 48780.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            50050.0,
+            48780.0,
+            35236.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-exclusive/scan (rows)",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "OFF",
+        "mmap": false,
+        "locking_exclusive": true,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1764706.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            1796407.0,
+            1442308.0,
+            1764706.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-exclusive/update",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "OFF",
+        "mmap": false,
+        "locking_exclusive": true,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1848.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            1848.0,
+            1821.0,
+            1916.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 461.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            461.0,
+            466.0,
+            442.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 4429.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4429.0,
+            4499.0,
+            4217.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-mmap/batch",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": true,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 8.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            8.0,
+            8.0,
+            8.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 123441.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            123441.0,
+            126294.0,
+            120185.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 190265.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            190265.0,
+            181204.0,
+            194373.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-mmap/bulk",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": true,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 452489.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            452489.0,
+            454545.0,
+            432900.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-mmap/commit",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": true,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 2782.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            2782.0,
+            2782.0,
+            2874.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 326.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            328.0,
+            326.0,
+            315.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 981.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            981.0,
+            981.0,
+            975.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-mmap/read",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": true,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 27886.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            27716.0,
+            27886.0,
+            27886.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-mmap/scan (rows)",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": true,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 3571429.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            3529412.0,
+            3571429.0,
+            3571429.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct-mmap/update",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": true,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1499.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            1527.0,
+            1499.0,
+            1493.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 584.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            561.0,
+            584.0,
+            589.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 5372.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4927.0,
+            5372.0,
+            5488.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct/batch",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 8.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            7.0,
+            8.0,
+            8.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 125565.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            135336.0,
+            125565.0,
+            121973.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 189494.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            223160.0,
+            174581.0,
+            189494.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct/bulk",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 421941.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            298507.0,
+            423729.0,
+            421941.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct/commit",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 2747.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            2372.0,
+            2762.0,
+            2747.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 326.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            390.0,
+            325.0,
+            326.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 1079.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1193.0,
+            1029.0,
+            1079.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct/read",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 40816.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            42955.0,
+            40816.0,
+            40290.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct/scan (rows)",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 3896104.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            3947368.0,
+            3370787.0,
+            3896104.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "direct/update",
+      "parameters": {
+        "path": "extension",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1514.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            1013.0,
+            1514.0,
+            1542.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 554.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            627.0,
+            547.0,
+            554.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 5512.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            7414.0,
+            5512.0,
+            5239.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-delete-full/batch",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 49.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            50.0,
+            39.0,
+            49.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 19312.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            19302.0,
+            24154.0,
+            19312.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 26894.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            26894.0,
+            125740.0,
+            26526.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-delete-full/bulk",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 478469.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            483092.0,
+            400000.0,
+            478469.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-delete-full/commit",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1805.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            1938.0,
+            1656.0,
+            1805.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 501.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            485.0,
+            568.0,
+            501.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 1413.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1293.0,
+            1690.0,
+            1413.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-delete-full/read",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 87719.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            98039.0,
+            86505.0,
+            87719.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-delete-full/scan (rows)",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 4838710.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            4918033.0,
+            4838710.0,
+            4411765.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-delete-full/update",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "DELETE",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 1919.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            1963.0,
+            1848.0,
+            1919.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 485.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            480.0,
+            504.0,
+            485.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 1392.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            1315.0,
+            1392.0,
+            1403.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-full/batch",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 64.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            64.0,
+            50.0,
+            101.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 6829.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            6663.0,
+            6829.0,
+            6971.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 135931.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            144361.0,
+            135931.0,
+            19034.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-full/bulk",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 390625.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            384615.0,
+            390625.0,
+            398406.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-full/commit",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 7547.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            8065.0,
+            7547.0,
+            6645.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 131.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            114.0,
+            131.0,
+            159.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 272.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            238.0,
+            272.0,
+            321.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-full/read",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 157233.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            157233.0,
+            151515.0,
+            170648.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-full/scan (rows)",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 4918033.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            5000000.0,
+            4918033.0,
+            4838710.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-full/update",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "FULL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 9901.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            9901.0,
+            10050.0,
+            9569.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 92.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            92.0,
+            79.0,
+            93.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 207.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            207.0,
+            211.0,
+            188.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-normal/batch",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "NORMAL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 68.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            68.0,
+            54.0,
+            107.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 5112.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            4619.0,
+            5305.0,
+            5112.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 99691.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            113357.0,
+            99691.0,
+            20793.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-normal/bulk",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "NORMAL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 403226.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            403226.0,
+            375940.0,
+            404858.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-normal/commit",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "NORMAL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 31746.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            32258.0,
+            30769.0,
+            31746.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 23.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            23.0,
+            20.0,
+            25.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 89.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            89.0,
+            95.0,
+            87.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-normal/read",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "NORMAL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 158730.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            158730.0,
+            128205.0,
+            162338.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-normal/scan (rows)",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "NORMAL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 4838710.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            4761905.0,
+            4918033.0,
+            4838710.0
+          ]
+        }
+      ]
+    },
+    {
+      "suite": "sqlite-xfs-dax-disk",
+      "name": "vm-wal-normal/update",
+      "parameters": {
+        "path": "firecracker-xfs-dax",
+        "journal_mode": "WAL",
+        "synchronous": "NORMAL",
+        "mmap": false,
+        "locking_exclusive": false,
+        "scale": 1
+      },
+      "metrics": [
+        {
+          "name": "throughput",
+          "value": 43478.0,
+          "unit": "ops/s",
+          "direction": "higher_is_better",
+          "samples": [
+            51282.0,
+            40000.0,
+            43478.0
+          ]
+        },
+        {
+          "name": "latency_p50",
+          "value": 18.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            13.0,
+            18.0,
+            18.0
+          ]
+        },
+        {
+          "name": "latency_p99",
+          "value": 59.0,
+          "unit": "us",
+          "direction": "lower_is_better",
+          "samples": [
+            35.0,
+            72.0,
+            59.0
+          ]
+        }
+      ]
+    }
+  ],
+  "notes": "Three repeats, values the median. Not isolated (a hotbed node without measurement CPUs); every configuration ran back to back in one case, so they compare with each other. Direct side: the extension in the case host process on SQLite cells (journals in memory, WAL refused). VM: 2 vCPUs, 1 GiB, a 4 GiB disk cell. Batch (500 random UPDATEs a transaction) is 6x slower direct than vm-delete-full; random point reads 2x slower; mmap reads slower than copied reads."
+}

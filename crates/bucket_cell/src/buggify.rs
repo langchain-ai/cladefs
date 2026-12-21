@@ -49,11 +49,20 @@ pub fn fires(file: &'static str, line: u32, p: f64) -> bool {
     RUN.with(|run| {
         let mut run = run.borrow_mut();
         let Some(run) = run.as_mut() else { return false };
-        let on = *run.sites.entry((file, line)).or_insert_with(|| {
+        let seed = run.seed;
+        let (on, asked, _fired) = run.sites.entry((file, line)).or_insert_with(|| {
             // One in four, as `hash(seed, file, line)` says.
-            mix(run.seed ^ mix(fnv(file) ^ u64::from(line))).is_multiple_of(4)
+            let enabled = mix(seed ^ mix(fnv(file) ^ u64::from(line))).is_multiple_of(4);
+            (enabled, 0, 0)
         });
-        on && (run.next() as f64 / u64::MAX as f64) < p
+        *asked = asked.saturating_add(1);
+        let enabled = *on;
+        let hit = enabled && (run.next() as f64 / u64::MAX as f64) < p;
+        if hit {
+            let entry = run.sites.get_mut(&(file, line)).expect("inserted above");
+            entry.2 = entry.2.saturating_add(1);
+        }
+        hit
     })
 }
 
@@ -80,27 +89,86 @@ pub fn below(bound: u64) -> u64 {
     RUN.with(|run| run.borrow_mut().as_mut().map_or(0, |run| run.next() % bound.max(1)))
 }
 
-/// Counts a named coverage probe in `/dev/rewind-cov` when built with `--config=rewind-sancov`;
-/// zero-cost no-op otherwise.
-#[cfg(not(all(rewind_cov, target_os = "linux")))]
+/// Counts a named coverage probe in `/dev/rewind-cov` (RewindVM) or in-process `fuzz_engine`
+/// state feedback (MadSim/tests); zero-cost no-op in production builds.
+#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn probe(_name: &str) {}
 
 /// Counts a named coverage probe in `/dev/rewind-cov` (zero VM exits).
-#[cfg(all(rewind_cov, target_os = "linux"))]
+#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn probe(name: &str) {
     rewind_cov_impl::probe(name);
 }
 
-/// Records the maximum `u64` value seen at a continuous progress probe in `/dev/rewind-cov`.
-#[cfg(not(all(rewind_cov, target_os = "linux")))]
+/// Counts a named coverage probe for MadSim/test exploration feedback.
+#[cfg(any(test, feature = "testing"))]
+pub fn probe(name: &str) {
+    PROBES.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(count) = p.counts.get_mut(name) {
+            *count = count.saturating_add(1);
+        } else if p.counts.len() < 256 {
+            p.counts.insert(name.to_owned(), 1);
+        }
+    });
+}
+
+/// Records the maximum `u64` value seen at a continuous progress probe (Antithesis
+/// `guidance::maximize` / Falsum `MaxFrontier`); zero-cost no-op in production builds.
+#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
 #[inline(always)]
 pub fn probe_max(_name: &str, _value: u64) {}
 
 /// Records the maximum `u64` value seen at a continuous progress probe in `/dev/rewind-cov`.
-#[cfg(all(rewind_cov, target_os = "linux"))]
+#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
 pub fn probe_max(name: &str, value: u64) {
     rewind_cov_impl::probe_max(name, value);
+}
+
+/// Records the maximum `u64` value seen at a continuous progress probe for MadSim/test exploration.
+#[cfg(any(test, feature = "testing"))]
+pub fn probe_max(name: &str, value: u64) {
+    if value == 0 {
+        return;
+    }
+    PROBES.with(|p| {
+        let mut p = p.borrow_mut();
+        if let Some(peak) = p.max_values.get_mut(name) {
+            if value > *peak {
+                *peak = value;
+            }
+        } else if p.max_values.len() < 128 {
+            p.max_values.insert(name.to_owned(), value);
+        }
+    });
+}
+
+/// Records an Antithesis-style `sometimes!(cond, id)` reachability goal; zero-cost no-op in
+/// production builds.
+#[cfg(not(any(test, feature = "testing", all(rewind_cov, target_os = "linux"))))]
+#[inline(always)]
+pub fn sometimes(_id: &'static str, _cond: bool) {}
+
+/// Records an Antithesis-style `sometimes!(cond, id)` reachability goal under RewindVM.
+#[cfg(all(rewind_cov, target_os = "linux", not(any(test, feature = "testing"))))]
+pub fn sometimes(id: &'static str, cond: bool) {
+    if cond {
+        rewind_cov_impl::probe(id);
+    }
+}
+
+/// Records an Antithesis-style `sometimes!(cond, id)` reachability goal for MadSim/test fuzzing.
+#[cfg(any(test, feature = "testing"))]
+pub fn sometimes(id: &'static str, cond: bool) {
+    PROBES.with(|p| {
+        let mut p = p.borrow_mut();
+        let entry = p.sometimes.entry(id).or_insert((false, false));
+        entry.0 = true;
+        if cond {
+            entry.1 = true;
+        }
+    });
 }
 
 /// Reports a hard property violation to RewindVM's `/dev/rewind` device (and logs it).
@@ -226,14 +294,42 @@ pub fn violations() -> Vec<String> {
 
 #[cfg(any(test, feature = "testing"))]
 thread_local! {
+    // per thread: drained after each simulation step/run.
     static VIOLATIONS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    // per thread: drained into `fuzz_engine::StateTrace` after each simulation step/run.
+    static PROBES: std::cell::RefCell<ProbeStore> = std::cell::RefCell::new(ProbeStore::default());
+}
+
+#[cfg(any(test, feature = "testing"))]
+#[derive(Default)]
+struct ProbeStore {
+    counts: std::collections::BTreeMap<String, u64>,
+    max_values: std::collections::BTreeMap<String, u64>,
+    sometimes: std::collections::BTreeMap<&'static str, (bool, bool)>,
+}
+
+/// Drains all `probe`, `probe_max`, and `sometimes` observations recorded on this thread since
+/// the last drain (for feeding into `fuzz_engine::StateTrace`).
+#[cfg(any(test, feature = "testing"))]
+pub fn drain_guidance() -> (Vec<(String, u64)>, Vec<(String, u64)>, Vec<(&'static str, bool, bool)>)
+{
+    PROBES.with(|p| {
+        let mut p = p.borrow_mut();
+        let counts = std::mem::take(&mut p.counts).into_iter().collect();
+        let max_values = std::mem::take(&mut p.max_values).into_iter().collect();
+        let sometimes = std::mem::take(&mut p.sometimes)
+            .into_iter()
+            .map(|(id, (r, pass))| (id, r, pass))
+            .collect();
+        (counts, max_values, sometimes)
+    })
 }
 
 #[cfg(any(test, feature = "testing"))]
 struct Run {
     seed: u64,
-    /// The sites asked about, and whether this run switched each on.
-    sites: std::collections::BTreeMap<(&'static str, u32), bool>,
+    /// The sites asked about: `(enabled_for_run, asked_count, fired_count)`.
+    sites: std::collections::BTreeMap<(&'static str, u32), (bool, u64, u64)>,
     state: u64,
 }
 
@@ -277,7 +373,22 @@ pub fn sites() -> Vec<String> {
     RUN.with(|run| match &*run.borrow() {
         None => vec!["buggify off".to_owned()],
         Some(run) => (run.sites.iter())
-            .map(|((file, line), on)| format!("{file}:{line} {}", if *on { "on" } else { "off" }))
+            .map(|((file, line), (on, _, _))| {
+                format!("{file}:{line} {}", if *on { "on" } else { "off" })
+            })
+            .collect(),
+    })
+}
+
+/// Per-site `(asked, fired)` counts for the current thread's simulation run.
+#[cfg(any(test, feature = "testing"))]
+pub fn site_counts() -> Vec<((&'static str, u32), u64, u64)> {
+    RUN.with(|run| match &*run.borrow() {
+        None => Vec::new(),
+        Some(run) => run
+            .sites
+            .iter()
+            .map(|(&(file, line), &(_, asked, fired))| ((file, line), asked, fired))
             .collect(),
     })
 }

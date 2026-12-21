@@ -7,12 +7,12 @@
 //!
 //! A `memory:///NAME` URL names a store of the process that opens it, a new one each time it is
 //! opened: two hosts in one simulation, each opening its bucket by the URL as production does
-//! (`CLADEFSD_BUCKET`, or an entry of the registry of buckets, [`crate::object_bucket::Registered`]),
+//! (`CLADEFSD_BUCKET`, [`crate::object_bucket::BucketOptions`]),
 //! would reach two stores, sharing nothing. So a simulation says what store a URL names
 //! ([`serve`]) before its hosts boot, as a cloud serves a bucket before its hosts do: every
 //! opening of that URL in the simulation then reaches that one store, through every layer a
 //! bucket's requests go through otherwise. What a simulation serves is its to degrade
-//! ([`crate::faults::Seeded`]), a cloud region's link each.
+//! ([`crate::faults::Seeded`]).
 //!
 //! A URL no simulation serves names a new store, as outside madsim.
 

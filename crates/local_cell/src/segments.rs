@@ -222,6 +222,11 @@ struct Segment<F> {
     /// the cell for the host's cache of objects once no extent's data is in it here (TASK-165.8),
     /// if the object there is its framed file, not stamped anew after a takeover (TASK-165.9).
     acknowledged: Option<Option<String>>,
+    /// Whether this bucket-backed segment was framed as `Encryption::Sectors` without running
+    /// compression sampling (under v21 `sector_in_place` backlog mode, or recovered from disk as
+    /// `Encryption::Sectors` on a bucket-backed cell; board 19224), so `upload::gather` must check
+    /// compressibility before uploading it verbatim via the dense fast path.
+    unchecked_sectors: bool,
 }
 
 impl<F> Segment<F> {
@@ -242,6 +247,7 @@ impl<F> Segment<F> {
             written_back: 0,
             ahead,
             acknowledged: None,
+            unchecked_sectors: false,
         }
     }
 
@@ -452,11 +458,14 @@ impl<F: File> Segments<F> {
                     "ephemeral segment {path} is not sector-encrypted"
                 );
             }
+            let unchecked_sectors = !ephemeral
+                && matches!(parts.frame.encryption, extent_frame::Encryption::Sectors { .. });
             let segment = Segment {
                 len: parts.frame.data_len,
                 size: parts.frame.size(),
                 ahead: None,
                 acknowledged: acked.then_some(None),
+                unchecked_sectors,
                 ..Segment::new(Phase::Closed, live)
             };
             segments.insert(id, segment);
@@ -488,7 +497,20 @@ impl<F: File> Segments<F> {
         let salt = new_salt(lifetime, open);
         let (dek, key) = keys.try_encrypting()?;
         let (phase, encryption) = create_open(dir, open, (&dek, key))?;
-        dir.sync_dir(&cell_dir(OPEN_SEGMENTS, cell))?;
+        // Make all prior directory removals/renames in `segments/`, `open-segments/`, and `logs/`
+        // durable alongside the new open segment before this opening can write or commit (board
+        // 19208): `wal::recover` derives `next` from the filenames visible in those directories,
+        // so after earlier unsynced unlinks (`leave_async`, `remove_leaving`, `remove_raw`,
+        // `wal::recover`) empty them in memory, `next` can reuse a previous segment number.
+        // Without syncing `SEGMENTS` and `LOGS` here, a power loss can resurrect an older
+        // acknowledged `segments/<cell>/<n>` or `logs/<cell>/<n>` beside this opening's files for
+        // the same number, causing `wal::recover` to discard durable commits.
+        let mut syncs = Syncs::<F>::default();
+        for kind in [SEGMENTS, OPEN_SEGMENTS, LOGS] {
+            syncs.dir(cell_dir(kind, cell));
+        }
+        syncs.sync_dirs(dir)?;
+        dir.barrier()?;
         segments.insert(open, Segment::new_in(phase, ephemeral, salt, encryption));
         // cladefs: a kept one no extent is in, reaping lets go of (TASK-698.2).
         let empty = segments.iter().filter(|(_, segment)| segment.is_empty());
@@ -524,6 +546,13 @@ impl<F: File> Segments<F> {
             punched: BTreeSet::new(),
             punches: Vec::new(),
         })
+    }
+
+    /// Whether segment `number` was framed as `Encryption::Sectors` without compression sampling
+    /// (v21 `sector_in_place` backlog framing or crash-recovered `Encryption::Sectors` segment on
+    /// a bucket-backed cell; board 19224).
+    pub fn is_unchecked_sectors(&self, number: SegmentId) -> bool {
+        self.tracked.get(&number).is_some_and(|s| s.unchecked_sectors)
     }
 
     /// Toggles in-place `Encryption::Sectors` framing for newly closed segments on v21
@@ -1224,6 +1253,7 @@ impl<F: File> Segments<F> {
             last: epoch,
             written: None,
         };
+        segment.unchecked_sectors = !self.ephemeral && self.sector_in_place;
         debug_assert!(
             segment.live > 0 || footer.contents.runs().next().is_none(),
             "{number:?} names runs, holding none"
@@ -2580,7 +2610,7 @@ pub(crate) fn create_log_file<D: Dir>(
     spare: Option<SegmentId>,
 ) -> Result<Arc<D::File>, Error> {
     let path = log_path(segment);
-    let format = crate::layout::format_for_dir(dir);
+    let format = crate::layout::format_for_dir(dir)?;
     let headed = |log: D::File| -> io::Result<D::File> {
         write_header(&log, salt, segment, encryption, format)?;
         Ok(log)
@@ -2665,7 +2695,10 @@ pub(crate) fn segment_footer(bytes: &[u8]) -> Result<Option<Footer>, Error> {
     if bytes.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Footer::decode(bytes, bucket_cell::layout::FORMAT).context("a segment's footer")?))
+    Ok(Some(
+        Footer::decode(bytes, bucket_cell::layout::DATA_FOOTER_FORMAT)
+            .context("a segment's footer")?,
+    ))
 }
 
 /// cladefs: the segments this process's cells closed, and the nanoseconds closing them took.

@@ -172,7 +172,7 @@ attribute is ever computed. The request path adds one more load per request, in
 ## Cost while recorded
 
 A sampled trace's request, commit, page-in and bucket request each pay for a real span.
-`span-bench` (`crates/cladefs-examples/examples/span-bench.rs`) times a bucket request's span
+`span-bench` (`crates/cladefs_examples/examples/span-bench.rs`) times a bucket request's span
 with tracing off and with every span sampled and its export discarded. The earlier in-memory
 recorder had the following costs on the x86-64 test host in a release build on 2026-11-19:
 
@@ -189,7 +189,7 @@ sampling: a span of a trace not sampled records nothing, and the daemon's CPU is
 off.
 
 ```sh
-cargo run --release -p cladefs-examples --example span-bench
+cargo run --release -p cladefs_examples --example span-bench
 ```
 
 ## Tests

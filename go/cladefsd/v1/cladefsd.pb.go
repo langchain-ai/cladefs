@@ -390,426 +390,6 @@ func (ImportFilesystem) EnumDescriptor() ([]byte, []int) {
 	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{4}
 }
 
-// A version of a Kind::Disk cell to mount as a read-only block device.
-type MountDiskRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The cell's tenant (0 for the default tenant).
-	Tenant uint64 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
-	// The cell's ID.
-	Cell uint64 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
-	// The version (must be non-zero).
-	Version       uint64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MountDiskRequest) Reset() {
-	*x = MountDiskRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[0]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MountDiskRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MountDiskRequest) ProtoMessage() {}
-
-func (x *MountDiskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[0]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MountDiskRequest.ProtoReflect.Descriptor instead.
-func (*MountDiskRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{0}
-}
-
-func (x *MountDiskRequest) GetTenant() uint64 {
-	if x != nil {
-		return x.Tenant
-	}
-	return 0
-}
-
-func (x *MountDiskRequest) GetCell() uint64 {
-	if x != nil {
-		return x.Cell
-	}
-	return 0
-}
-
-func (x *MountDiskRequest) GetVersion() uint64 {
-	if x != nil {
-		return x.Version
-	}
-	return 0
-}
-
-// A version mounted as a read-only block device.
-type MountDiskResponse struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// Its block device's path: `/dev/ublkbN`.
-	Device string `protobuf:"bytes,1,opt,name=device,proto3" json:"device,omitempty"`
-	// Its size in bytes: the version's disk image's.
-	Size          uint64 `protobuf:"varint,2,opt,name=size,proto3" json:"size,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MountDiskResponse) Reset() {
-	*x = MountDiskResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[1]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MountDiskResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MountDiskResponse) ProtoMessage() {}
-
-func (x *MountDiskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[1]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MountDiskResponse.ProtoReflect.Descriptor instead.
-func (*MountDiskResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{1}
-}
-
-func (x *MountDiskResponse) GetDevice() string {
-	if x != nil {
-		return x.Device
-	}
-	return ""
-}
-
-func (x *MountDiskResponse) GetSize() uint64 {
-	if x != nil {
-		return x.Size
-	}
-	return 0
-}
-
-// A mounted disk to detach.
-type UnmountDiskRequest struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The cell's tenant (0 for the default tenant).
-	Tenant uint64 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
-	// The cell's ID.
-	Cell uint64 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
-	// The version mounted.
-	Version uint64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
-	// Detaches it even while something claims its block device (a filesystem mounted on it).
-	Force         bool `protobuf:"varint,4,opt,name=force,proto3" json:"force,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *UnmountDiskRequest) Reset() {
-	*x = UnmountDiskRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[2]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *UnmountDiskRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*UnmountDiskRequest) ProtoMessage() {}
-
-func (x *UnmountDiskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[2]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use UnmountDiskRequest.ProtoReflect.Descriptor instead.
-func (*UnmountDiskRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{2}
-}
-
-func (x *UnmountDiskRequest) GetTenant() uint64 {
-	if x != nil {
-		return x.Tenant
-	}
-	return 0
-}
-
-func (x *UnmountDiskRequest) GetCell() uint64 {
-	if x != nil {
-		return x.Cell
-	}
-	return 0
-}
-
-func (x *UnmountDiskRequest) GetVersion() uint64 {
-	if x != nil {
-		return x.Version
-	}
-	return 0
-}
-
-func (x *UnmountDiskRequest) GetForce() bool {
-	if x != nil {
-		return x.Force
-	}
-	return false
-}
-
-// A mounted disk detached.
-type UnmountDiskResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *UnmountDiskResponse) Reset() {
-	*x = UnmountDiskResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[3]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *UnmountDiskResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*UnmountDiskResponse) ProtoMessage() {}
-
-func (x *UnmountDiskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[3]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use UnmountDiskResponse.ProtoReflect.Descriptor instead.
-func (*UnmountDiskResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{3}
-}
-
-// Asks for the mounted disks.
-type ListMountedDisksRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListMountedDisksRequest) Reset() {
-	*x = ListMountedDisksRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[4]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListMountedDisksRequest) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListMountedDisksRequest) ProtoMessage() {}
-
-func (x *ListMountedDisksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[4]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListMountedDisksRequest.ProtoReflect.Descriptor instead.
-func (*ListMountedDisksRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{4}
-}
-
-// The mounted disks, by tenant, cell and version.
-type ListMountedDisksResponse struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Disks         []*MountedDisk         `protobuf:"bytes,1,rep,name=disks,proto3" json:"disks,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *ListMountedDisksResponse) Reset() {
-	*x = ListMountedDisksResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[5]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *ListMountedDisksResponse) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*ListMountedDisksResponse) ProtoMessage() {}
-
-func (x *ListMountedDisksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[5]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use ListMountedDisksResponse.ProtoReflect.Descriptor instead.
-func (*ListMountedDisksResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{5}
-}
-
-func (x *ListMountedDisksResponse) GetDisks() []*MountedDisk {
-	if x != nil {
-		return x.Disks
-	}
-	return nil
-}
-
-// A mounted disk (MountDisk), and what it served since it was mounted.
-type MountedDisk struct {
-	state protoimpl.MessageState `protogen:"open.v1"`
-	// The cell's tenant.
-	Tenant uint64 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
-	// The cell's ID.
-	Cell uint64 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
-	// The version mounted.
-	Version uint64 `protobuf:"varint,3,opt,name=version,proto3" json:"version,omitempty"`
-	// Its block device's path: `/dev/ublkbN`.
-	Device string `protobuf:"bytes,4,opt,name=device,proto3" json:"device,omitempty"`
-	// Its size in bytes.
-	Size uint64 `protobuf:"varint,5,opt,name=size,proto3" json:"size,omitempty"`
-	// Read requests served.
-	Reads uint64 `protobuf:"varint,6,opt,name=reads,proto3" json:"reads,omitempty"`
-	// Bytes those read.
-	BytesRead uint64 `protobuf:"varint,7,opt,name=bytes_read,json=bytesRead,proto3" json:"bytes_read,omitempty"`
-	// Requests failed: reads the version failed, and requests other than reads (writes refused).
-	Errors        uint64 `protobuf:"varint,8,opt,name=errors,proto3" json:"errors,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
-}
-
-func (x *MountedDisk) Reset() {
-	*x = MountedDisk{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[6]
-	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-	ms.StoreMessageInfo(mi)
-}
-
-func (x *MountedDisk) String() string {
-	return protoimpl.X.MessageStringOf(x)
-}
-
-func (*MountedDisk) ProtoMessage() {}
-
-func (x *MountedDisk) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[6]
-	if x != nil {
-		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
-		if ms.LoadMessageInfo() == nil {
-			ms.StoreMessageInfo(mi)
-		}
-		return ms
-	}
-	return mi.MessageOf(x)
-}
-
-// Deprecated: Use MountedDisk.ProtoReflect.Descriptor instead.
-func (*MountedDisk) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{6}
-}
-
-func (x *MountedDisk) GetTenant() uint64 {
-	if x != nil {
-		return x.Tenant
-	}
-	return 0
-}
-
-func (x *MountedDisk) GetCell() uint64 {
-	if x != nil {
-		return x.Cell
-	}
-	return 0
-}
-
-func (x *MountedDisk) GetVersion() uint64 {
-	if x != nil {
-		return x.Version
-	}
-	return 0
-}
-
-func (x *MountedDisk) GetDevice() string {
-	if x != nil {
-		return x.Device
-	}
-	return ""
-}
-
-func (x *MountedDisk) GetSize() uint64 {
-	if x != nil {
-		return x.Size
-	}
-	return 0
-}
-
-func (x *MountedDisk) GetReads() uint64 {
-	if x != nil {
-		return x.Reads
-	}
-	return 0
-}
-
-func (x *MountedDisk) GetBytesRead() uint64 {
-	if x != nil {
-		return x.BytesRead
-	}
-	return 0
-}
-
-func (x *MountedDisk) GetErrors() uint64 {
-	if x != nil {
-		return x.Errors
-	}
-	return 0
-}
-
 // A Kind::Disk cell or version to export remotely over 9P2000.L (board 16073).
 type Serve9PRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
@@ -829,7 +409,7 @@ type Serve9PRequest struct {
 
 func (x *Serve9PRequest) Reset() {
 	*x = Serve9PRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[7]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[0]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -841,7 +421,7 @@ func (x *Serve9PRequest) String() string {
 func (*Serve9PRequest) ProtoMessage() {}
 
 func (x *Serve9PRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[7]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[0]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -854,7 +434,7 @@ func (x *Serve9PRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Serve9PRequest.ProtoReflect.Descriptor instead.
 func (*Serve9PRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{7}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{0}
 }
 
 func (x *Serve9PRequest) GetTenant() uint64 {
@@ -907,7 +487,7 @@ type Serve9PResponse struct {
 
 func (x *Serve9PResponse) Reset() {
 	*x = Serve9PResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[8]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[1]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -919,7 +499,7 @@ func (x *Serve9PResponse) String() string {
 func (*Serve9PResponse) ProtoMessage() {}
 
 func (x *Serve9PResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[8]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[1]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -932,7 +512,7 @@ func (x *Serve9PResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Serve9PResponse.ProtoReflect.Descriptor instead.
 func (*Serve9PResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{8}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{1}
 }
 
 func (x *Serve9PResponse) GetAddress() string {
@@ -973,7 +553,7 @@ type Stop9PRequest struct {
 
 func (x *Stop9PRequest) Reset() {
 	*x = Stop9PRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[9]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[2]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -985,7 +565,7 @@ func (x *Stop9PRequest) String() string {
 func (*Stop9PRequest) ProtoMessage() {}
 
 func (x *Stop9PRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[9]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[2]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -998,7 +578,7 @@ func (x *Stop9PRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Stop9PRequest.ProtoReflect.Descriptor instead.
 func (*Stop9PRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{9}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{2}
 }
 
 func (x *Stop9PRequest) GetTenant() uint64 {
@@ -1038,7 +618,7 @@ type Stop9PResponse struct {
 
 func (x *Stop9PResponse) Reset() {
 	*x = Stop9PResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[10]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[3]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1050,7 +630,7 @@ func (x *Stop9PResponse) String() string {
 func (*Stop9PResponse) ProtoMessage() {}
 
 func (x *Stop9PResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[10]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[3]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1063,7 +643,7 @@ func (x *Stop9PResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Stop9PResponse.ProtoReflect.Descriptor instead.
 func (*Stop9PResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{10}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{3}
 }
 
 // Asks for all active 9P2000.L exports.
@@ -1075,7 +655,7 @@ type List9PExportsRequest struct {
 
 func (x *List9PExportsRequest) Reset() {
 	*x = List9PExportsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[11]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[4]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1087,7 +667,7 @@ func (x *List9PExportsRequest) String() string {
 func (*List9PExportsRequest) ProtoMessage() {}
 
 func (x *List9PExportsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[11]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[4]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1100,7 +680,7 @@ func (x *List9PExportsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use List9PExportsRequest.ProtoReflect.Descriptor instead.
 func (*List9PExportsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{11}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{4}
 }
 
 // Active 9P2000.L exports.
@@ -1113,7 +693,7 @@ type List9PExportsResponse struct {
 
 func (x *List9PExportsResponse) Reset() {
 	*x = List9PExportsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[12]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[5]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1125,7 +705,7 @@ func (x *List9PExportsResponse) String() string {
 func (*List9PExportsResponse) ProtoMessage() {}
 
 func (x *List9PExportsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[12]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[5]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1138,7 +718,7 @@ func (x *List9PExportsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use List9PExportsResponse.ProtoReflect.Descriptor instead.
 func (*List9PExportsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{12}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{5}
 }
 
 func (x *List9PExportsResponse) GetExports() []*Export9P {
@@ -1177,7 +757,7 @@ type Export9P struct {
 
 func (x *Export9P) Reset() {
 	*x = Export9P{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[13]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[6]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1189,7 +769,7 @@ func (x *Export9P) String() string {
 func (*Export9P) ProtoMessage() {}
 
 func (x *Export9P) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[13]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[6]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1202,7 +782,7 @@ func (x *Export9P) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Export9P.ProtoReflect.Descriptor instead.
 func (*Export9P) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{13}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{6}
 }
 
 func (x *Export9P) GetTenant() uint64 {
@@ -1294,7 +874,7 @@ type ServeNfsRequest struct {
 
 func (x *ServeNfsRequest) Reset() {
 	*x = ServeNfsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[14]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[7]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1306,7 +886,7 @@ func (x *ServeNfsRequest) String() string {
 func (*ServeNfsRequest) ProtoMessage() {}
 
 func (x *ServeNfsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[14]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[7]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1319,7 +899,7 @@ func (x *ServeNfsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeNfsRequest.ProtoReflect.Descriptor instead.
 func (*ServeNfsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{14}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{7}
 }
 
 func (x *ServeNfsRequest) GetTenant() uint64 {
@@ -1372,7 +952,7 @@ type ServeNfsResponse struct {
 
 func (x *ServeNfsResponse) Reset() {
 	*x = ServeNfsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[15]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[8]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1384,7 +964,7 @@ func (x *ServeNfsResponse) String() string {
 func (*ServeNfsResponse) ProtoMessage() {}
 
 func (x *ServeNfsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[15]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[8]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1397,7 +977,7 @@ func (x *ServeNfsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeNfsResponse.ProtoReflect.Descriptor instead.
 func (*ServeNfsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{15}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{8}
 }
 
 func (x *ServeNfsResponse) GetAddress() string {
@@ -1438,7 +1018,7 @@ type StopNfsRequest struct {
 
 func (x *StopNfsRequest) Reset() {
 	*x = StopNfsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[16]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[9]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1450,7 +1030,7 @@ func (x *StopNfsRequest) String() string {
 func (*StopNfsRequest) ProtoMessage() {}
 
 func (x *StopNfsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[16]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[9]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1463,7 +1043,7 @@ func (x *StopNfsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopNfsRequest.ProtoReflect.Descriptor instead.
 func (*StopNfsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{16}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{9}
 }
 
 func (x *StopNfsRequest) GetTenant() uint64 {
@@ -1503,7 +1083,7 @@ type StopNfsResponse struct {
 
 func (x *StopNfsResponse) Reset() {
 	*x = StopNfsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[17]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[10]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1515,7 +1095,7 @@ func (x *StopNfsResponse) String() string {
 func (*StopNfsResponse) ProtoMessage() {}
 
 func (x *StopNfsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[17]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[10]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1528,7 +1108,7 @@ func (x *StopNfsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StopNfsResponse.ProtoReflect.Descriptor instead.
 func (*StopNfsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{17}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{10}
 }
 
 // Asks for all active NFSv4 exports.
@@ -1540,7 +1120,7 @@ type ListNfsExportsRequest struct {
 
 func (x *ListNfsExportsRequest) Reset() {
 	*x = ListNfsExportsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[18]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1552,7 +1132,7 @@ func (x *ListNfsExportsRequest) String() string {
 func (*ListNfsExportsRequest) ProtoMessage() {}
 
 func (x *ListNfsExportsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[18]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1565,7 +1145,7 @@ func (x *ListNfsExportsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNfsExportsRequest.ProtoReflect.Descriptor instead.
 func (*ListNfsExportsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{18}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{11}
 }
 
 // Active NFSv4 exports.
@@ -1578,7 +1158,7 @@ type ListNfsExportsResponse struct {
 
 func (x *ListNfsExportsResponse) Reset() {
 	*x = ListNfsExportsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[19]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1590,7 +1170,7 @@ func (x *ListNfsExportsResponse) String() string {
 func (*ListNfsExportsResponse) ProtoMessage() {}
 
 func (x *ListNfsExportsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[19]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1603,7 +1183,7 @@ func (x *ListNfsExportsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListNfsExportsResponse.ProtoReflect.Descriptor instead.
 func (*ListNfsExportsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{19}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ListNfsExportsResponse) GetExports() []*ExportNfs {
@@ -1642,7 +1222,7 @@ type ExportNfs struct {
 
 func (x *ExportNfs) Reset() {
 	*x = ExportNfs{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[20]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1654,7 +1234,7 @@ func (x *ExportNfs) String() string {
 func (*ExportNfs) ProtoMessage() {}
 
 func (x *ExportNfs) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[20]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1667,7 +1247,7 @@ func (x *ExportNfs) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ExportNfs.ProtoReflect.Descriptor instead.
 func (*ExportNfs) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{20}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *ExportNfs) GetTenant() uint64 {
@@ -1756,7 +1336,7 @@ type MigrateEphemeralCellRequest struct {
 
 func (x *MigrateEphemeralCellRequest) Reset() {
 	*x = MigrateEphemeralCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[21]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1768,7 +1348,7 @@ func (x *MigrateEphemeralCellRequest) String() string {
 func (*MigrateEphemeralCellRequest) ProtoMessage() {}
 
 func (x *MigrateEphemeralCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[21]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1781,7 +1361,7 @@ func (x *MigrateEphemeralCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigrateEphemeralCellRequest.ProtoReflect.Descriptor instead.
 func (*MigrateEphemeralCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{21}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *MigrateEphemeralCellRequest) GetPeer() string {
@@ -1816,7 +1396,7 @@ type MigrateEphemeralCellResponse struct {
 
 func (x *MigrateEphemeralCellResponse) Reset() {
 	*x = MigrateEphemeralCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[22]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1828,7 +1408,7 @@ func (x *MigrateEphemeralCellResponse) String() string {
 func (*MigrateEphemeralCellResponse) ProtoMessage() {}
 
 func (x *MigrateEphemeralCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[22]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1841,7 +1421,7 @@ func (x *MigrateEphemeralCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MigrateEphemeralCellResponse.ProtoReflect.Descriptor instead.
 func (*MigrateEphemeralCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{22}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *MigrateEphemeralCellResponse) GetMigration() uint64 {
@@ -1864,7 +1444,7 @@ type HandOverEphemeralCellRequest struct {
 
 func (x *HandOverEphemeralCellRequest) Reset() {
 	*x = HandOverEphemeralCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[23]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1876,7 +1456,7 @@ func (x *HandOverEphemeralCellRequest) String() string {
 func (*HandOverEphemeralCellRequest) ProtoMessage() {}
 
 func (x *HandOverEphemeralCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[23]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1889,7 +1469,7 @@ func (x *HandOverEphemeralCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandOverEphemeralCellRequest.ProtoReflect.Descriptor instead.
 func (*HandOverEphemeralCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{23}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *HandOverEphemeralCellRequest) GetTenant() uint64 {
@@ -1915,7 +1495,7 @@ type HandOverEphemeralCellResponse struct {
 
 func (x *HandOverEphemeralCellResponse) Reset() {
 	*x = HandOverEphemeralCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[24]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1927,7 +1507,7 @@ func (x *HandOverEphemeralCellResponse) String() string {
 func (*HandOverEphemeralCellResponse) ProtoMessage() {}
 
 func (x *HandOverEphemeralCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[24]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1940,7 +1520,7 @@ func (x *HandOverEphemeralCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use HandOverEphemeralCellResponse.ProtoReflect.Descriptor instead.
 func (*HandOverEphemeralCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{24}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{17}
 }
 
 // An ephemeral migration to end.
@@ -1956,7 +1536,7 @@ type AbortEphemeralMigrationRequest struct {
 
 func (x *AbortEphemeralMigrationRequest) Reset() {
 	*x = AbortEphemeralMigrationRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[25]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1968,7 +1548,7 @@ func (x *AbortEphemeralMigrationRequest) String() string {
 func (*AbortEphemeralMigrationRequest) ProtoMessage() {}
 
 func (x *AbortEphemeralMigrationRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[25]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1981,7 +1561,7 @@ func (x *AbortEphemeralMigrationRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortEphemeralMigrationRequest.ProtoReflect.Descriptor instead.
 func (*AbortEphemeralMigrationRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{25}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *AbortEphemeralMigrationRequest) GetTenant() uint64 {
@@ -2007,7 +1587,7 @@ type AbortEphemeralMigrationResponse struct {
 
 func (x *AbortEphemeralMigrationResponse) Reset() {
 	*x = AbortEphemeralMigrationResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[26]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[19]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2019,7 +1599,7 @@ func (x *AbortEphemeralMigrationResponse) String() string {
 func (*AbortEphemeralMigrationResponse) ProtoMessage() {}
 
 func (x *AbortEphemeralMigrationResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[26]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[19]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2032,7 +1612,7 @@ func (x *AbortEphemeralMigrationResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortEphemeralMigrationResponse.ProtoReflect.Descriptor instead.
 func (*AbortEphemeralMigrationResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{26}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{19}
 }
 
 // Asks for all managed disks and their governance state.
@@ -2044,7 +1624,7 @@ type ListDisksRequest struct {
 
 func (x *ListDisksRequest) Reset() {
 	*x = ListDisksRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[27]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[20]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2056,7 +1636,7 @@ func (x *ListDisksRequest) String() string {
 func (*ListDisksRequest) ProtoMessage() {}
 
 func (x *ListDisksRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[27]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[20]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2069,7 +1649,7 @@ func (x *ListDisksRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDisksRequest.ProtoReflect.Descriptor instead.
 func (*ListDisksRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{27}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{20}
 }
 
 // All managed disks and their live governance state.
@@ -2083,7 +1663,7 @@ type ListDisksResponse struct {
 
 func (x *ListDisksResponse) Reset() {
 	*x = ListDisksResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[28]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[21]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2095,7 +1675,7 @@ func (x *ListDisksResponse) String() string {
 func (*ListDisksResponse) ProtoMessage() {}
 
 func (x *ListDisksResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[28]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[21]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2108,7 +1688,7 @@ func (x *ListDisksResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListDisksResponse.ProtoReflect.Descriptor instead.
 func (*ListDisksResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{28}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{21}
 }
 
 func (x *ListDisksResponse) GetDisks() []*DiskInfo {
@@ -2165,7 +1745,7 @@ type DiskInfo struct {
 
 func (x *DiskInfo) Reset() {
 	*x = DiskInfo{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[29]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[22]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2177,7 +1757,7 @@ func (x *DiskInfo) String() string {
 func (*DiskInfo) ProtoMessage() {}
 
 func (x *DiskInfo) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[29]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[22]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2190,7 +1770,7 @@ func (x *DiskInfo) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DiskInfo.ProtoReflect.Descriptor instead.
 func (*DiskInfo) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{29}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{22}
 }
 
 func (x *DiskInfo) GetId() string {
@@ -2357,7 +1937,7 @@ type SetDiskGovernanceRequest struct {
 
 func (x *SetDiskGovernanceRequest) Reset() {
 	*x = SetDiskGovernanceRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[30]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[23]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2369,7 +1949,7 @@ func (x *SetDiskGovernanceRequest) String() string {
 func (*SetDiskGovernanceRequest) ProtoMessage() {}
 
 func (x *SetDiskGovernanceRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[30]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[23]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2382,7 +1962,7 @@ func (x *SetDiskGovernanceRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDiskGovernanceRequest.ProtoReflect.Descriptor instead.
 func (*SetDiskGovernanceRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{30}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{23}
 }
 
 func (x *SetDiskGovernanceRequest) GetId() string {
@@ -2471,7 +2051,7 @@ type SetDiskGovernanceResponse struct {
 
 func (x *SetDiskGovernanceResponse) Reset() {
 	*x = SetDiskGovernanceResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[31]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[24]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2483,7 +2063,7 @@ func (x *SetDiskGovernanceResponse) String() string {
 func (*SetDiskGovernanceResponse) ProtoMessage() {}
 
 func (x *SetDiskGovernanceResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[31]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[24]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2496,7 +2076,7 @@ func (x *SetDiskGovernanceResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDiskGovernanceResponse.ProtoReflect.Descriptor instead.
 func (*SetDiskGovernanceResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{31}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{24}
 }
 
 // Waits for an incoming ephemeral migration hand-over of `(tenant, cell)` on this target daemon.
@@ -2517,7 +2097,7 @@ type WaitEphemeralHandOverRequest struct {
 
 func (x *WaitEphemeralHandOverRequest) Reset() {
 	*x = WaitEphemeralHandOverRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[32]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[25]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2529,7 +2109,7 @@ func (x *WaitEphemeralHandOverRequest) String() string {
 func (*WaitEphemeralHandOverRequest) ProtoMessage() {}
 
 func (x *WaitEphemeralHandOverRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[32]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[25]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2542,7 +2122,7 @@ func (x *WaitEphemeralHandOverRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WaitEphemeralHandOverRequest.ProtoReflect.Descriptor instead.
 func (*WaitEphemeralHandOverRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{32}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{25}
 }
 
 func (x *WaitEphemeralHandOverRequest) GetTenant() uint64 {
@@ -2582,7 +2162,7 @@ type WaitEphemeralHandOverResponse struct {
 
 func (x *WaitEphemeralHandOverResponse) Reset() {
 	*x = WaitEphemeralHandOverResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[33]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[26]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2594,7 +2174,7 @@ func (x *WaitEphemeralHandOverResponse) String() string {
 func (*WaitEphemeralHandOverResponse) ProtoMessage() {}
 
 func (x *WaitEphemeralHandOverResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[33]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[26]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2607,7 +2187,7 @@ func (x *WaitEphemeralHandOverResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WaitEphemeralHandOverResponse.ProtoReflect.Descriptor instead.
 func (*WaitEphemeralHandOverResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{33}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{26}
 }
 
 func (x *WaitEphemeralHandOverResponse) GetMigration() uint64 {
@@ -2644,7 +2224,7 @@ type DecommissionHostRequest struct {
 
 func (x *DecommissionHostRequest) Reset() {
 	*x = DecommissionHostRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[34]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[27]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2656,7 +2236,7 @@ func (x *DecommissionHostRequest) String() string {
 func (*DecommissionHostRequest) ProtoMessage() {}
 
 func (x *DecommissionHostRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[34]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[27]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2669,7 +2249,7 @@ func (x *DecommissionHostRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecommissionHostRequest.ProtoReflect.Descriptor instead.
 func (*DecommissionHostRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{34}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{27}
 }
 
 func (x *DecommissionHostRequest) GetIncarnation() uint64 {
@@ -2699,7 +2279,7 @@ type DecommissionHostResponse struct {
 
 func (x *DecommissionHostResponse) Reset() {
 	*x = DecommissionHostResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[35]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[28]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2711,7 +2291,7 @@ func (x *DecommissionHostResponse) String() string {
 func (*DecommissionHostResponse) ProtoMessage() {}
 
 func (x *DecommissionHostResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[35]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[28]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2724,7 +2304,7 @@ func (x *DecommissionHostResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DecommissionHostResponse.ProtoReflect.Descriptor instead.
 func (*DecommissionHostResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{35}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{28}
 }
 
 func (x *DecommissionHostResponse) GetRetired() uint64 {
@@ -2750,7 +2330,7 @@ type ListEphemeralHostsRequest struct {
 
 func (x *ListEphemeralHostsRequest) Reset() {
 	*x = ListEphemeralHostsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[36]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[29]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2762,7 +2342,7 @@ func (x *ListEphemeralHostsRequest) String() string {
 func (*ListEphemeralHostsRequest) ProtoMessage() {}
 
 func (x *ListEphemeralHostsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[36]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[29]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2775,7 +2355,7 @@ func (x *ListEphemeralHostsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEphemeralHostsRequest.ProtoReflect.Descriptor instead.
 func (*ListEphemeralHostsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{36}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{29}
 }
 
 // The incarnations of hosts with ephemeral cells' references in the buckets, in order.
@@ -2789,7 +2369,7 @@ type ListEphemeralHostsResponse struct {
 
 func (x *ListEphemeralHostsResponse) Reset() {
 	*x = ListEphemeralHostsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[37]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[30]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2801,7 +2381,7 @@ func (x *ListEphemeralHostsResponse) String() string {
 func (*ListEphemeralHostsResponse) ProtoMessage() {}
 
 func (x *ListEphemeralHostsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[37]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[30]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2814,7 +2394,7 @@ func (x *ListEphemeralHostsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListEphemeralHostsResponse.ProtoReflect.Descriptor instead.
 func (*ListEphemeralHostsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{37}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{30}
 }
 
 func (x *ListEphemeralHostsResponse) GetHosts() []*EphemeralHost {
@@ -2839,7 +2419,7 @@ type EphemeralHost struct {
 
 func (x *EphemeralHost) Reset() {
 	*x = EphemeralHost{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[38]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[31]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2851,7 +2431,7 @@ func (x *EphemeralHost) String() string {
 func (*EphemeralHost) ProtoMessage() {}
 
 func (x *EphemeralHost) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[38]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[31]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2864,7 +2444,7 @@ func (x *EphemeralHost) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use EphemeralHost.ProtoReflect.Descriptor instead.
 func (*EphemeralHost) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{38}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{31}
 }
 
 func (x *EphemeralHost) GetIncarnation() uint64 {
@@ -2926,7 +2506,7 @@ type CreateCellRequest struct {
 
 func (x *CreateCellRequest) Reset() {
 	*x = CreateCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[39]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[32]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -2938,7 +2518,7 @@ func (x *CreateCellRequest) String() string {
 func (*CreateCellRequest) ProtoMessage() {}
 
 func (x *CreateCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[39]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[32]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -2951,7 +2531,7 @@ func (x *CreateCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCellRequest.ProtoReflect.Descriptor instead.
 func (*CreateCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{39}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{32}
 }
 
 func (x *CreateCellRequest) GetCapacity() uint64 {
@@ -3030,7 +2610,7 @@ type CreateCellResponse struct {
 
 func (x *CreateCellResponse) Reset() {
 	*x = CreateCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[40]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[33]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3042,7 +2622,7 @@ func (x *CreateCellResponse) String() string {
 func (*CreateCellResponse) ProtoMessage() {}
 
 func (x *CreateCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[40]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[33]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3055,7 +2635,7 @@ func (x *CreateCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use CreateCellResponse.ProtoReflect.Descriptor instead.
 func (*CreateCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{40}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{33}
 }
 
 func (x *CreateCellResponse) GetTenant() uint64 {
@@ -3102,7 +2682,7 @@ type ImportImageRequest struct {
 
 func (x *ImportImageRequest) Reset() {
 	*x = ImportImageRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[41]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[34]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3114,7 +2694,7 @@ func (x *ImportImageRequest) String() string {
 func (*ImportImageRequest) ProtoMessage() {}
 
 func (x *ImportImageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[41]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[34]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3127,7 +2707,7 @@ func (x *ImportImageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportImageRequest.ProtoReflect.Descriptor instead.
 func (*ImportImageRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{41}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{34}
 }
 
 func (x *ImportImageRequest) GetCapacity() uint64 {
@@ -3194,7 +2774,7 @@ type ImportImageResponse struct {
 
 func (x *ImportImageResponse) Reset() {
 	*x = ImportImageResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[42]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[35]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3206,7 +2786,7 @@ func (x *ImportImageResponse) String() string {
 func (*ImportImageResponse) ProtoMessage() {}
 
 func (x *ImportImageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[42]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[35]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3219,7 +2799,7 @@ func (x *ImportImageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportImageResponse.ProtoReflect.Descriptor instead.
 func (*ImportImageResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{42}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{35}
 }
 
 func (x *ImportImageResponse) GetTenant() uint64 {
@@ -3262,7 +2842,7 @@ type ImportMemoryRequest struct {
 
 func (x *ImportMemoryRequest) Reset() {
 	*x = ImportMemoryRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[43]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[36]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3274,7 +2854,7 @@ func (x *ImportMemoryRequest) String() string {
 func (*ImportMemoryRequest) ProtoMessage() {}
 
 func (x *ImportMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[43]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[36]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3287,7 +2867,7 @@ func (x *ImportMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ImportMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{43}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{36}
 }
 
 func (x *ImportMemoryRequest) GetFile() string {
@@ -3333,7 +2913,7 @@ type ImportMemoryResponse struct {
 
 func (x *ImportMemoryResponse) Reset() {
 	*x = ImportMemoryResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[44]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[37]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3345,7 +2925,7 @@ func (x *ImportMemoryResponse) String() string {
 func (*ImportMemoryResponse) ProtoMessage() {}
 
 func (x *ImportMemoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[44]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[37]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3358,7 +2938,7 @@ func (x *ImportMemoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ImportMemoryResponse.ProtoReflect.Descriptor instead.
 func (*ImportMemoryResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{44}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{37}
 }
 
 func (x *ImportMemoryResponse) GetTenant() uint64 {
@@ -3382,11 +2962,11 @@ func (x *ImportMemoryResponse) GetVersion() uint64 {
 	return 0
 }
 
-// Forks a cell (or a version of a cell). The daemon chooses the managed JBOD disk automatically.
+// Forks an immutable version of a cell. The daemon chooses the managed JBOD disk automatically.
 type ForkCellRequest struct {
 	state protoimpl.MessageState `protogen:"open.v1"`
-	// If not 0, the version to fork of `(tenant, cell)` on this host or any other; if 0, forks the
-	// local cell `(tenant, cell)` directly.
+	// Required non-zero immutable version ID of `(tenant, cell)` to fork on this host or any other.
+	// Passing 0 is refused with INVALID_ARGUMENT (EINVAL).
 	Version uint64 `protobuf:"varint,6,opt,name=version,proto3" json:"version,omitempty"`
 	// The source cell's tenant.
 	Tenant uint64 `protobuf:"varint,7,opt,name=tenant,proto3" json:"tenant,omitempty"`
@@ -3424,7 +3004,7 @@ type ForkCellRequest struct {
 
 func (x *ForkCellRequest) Reset() {
 	*x = ForkCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[45]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[38]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3436,7 +3016,7 @@ func (x *ForkCellRequest) String() string {
 func (*ForkCellRequest) ProtoMessage() {}
 
 func (x *ForkCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[45]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[38]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3449,7 +3029,7 @@ func (x *ForkCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForkCellRequest.ProtoReflect.Descriptor instead.
 func (*ForkCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{45}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{38}
 }
 
 func (x *ForkCellRequest) GetVersion() uint64 {
@@ -3542,7 +3122,7 @@ type WarmVersionRequest struct {
 
 func (x *WarmVersionRequest) Reset() {
 	*x = WarmVersionRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[46]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[39]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3554,7 +3134,7 @@ func (x *WarmVersionRequest) String() string {
 func (*WarmVersionRequest) ProtoMessage() {}
 
 func (x *WarmVersionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[46]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[39]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3567,7 +3147,7 @@ func (x *WarmVersionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WarmVersionRequest.ProtoReflect.Descriptor instead.
 func (*WarmVersionRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{46}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{39}
 }
 
 func (x *WarmVersionRequest) GetTenant() uint64 {
@@ -3610,7 +3190,7 @@ type WarmVersionResponse struct {
 
 func (x *WarmVersionResponse) Reset() {
 	*x = WarmVersionResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[47]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[40]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3622,7 +3202,7 @@ func (x *WarmVersionResponse) String() string {
 func (*WarmVersionResponse) ProtoMessage() {}
 
 func (x *WarmVersionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[47]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[40]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3635,7 +3215,7 @@ func (x *WarmVersionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use WarmVersionResponse.ProtoReflect.Descriptor instead.
 func (*WarmVersionResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{47}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{40}
 }
 
 func (x *WarmVersionResponse) GetScheduled() bool {
@@ -3674,7 +3254,7 @@ type ServeMemoryRequest struct {
 
 func (x *ServeMemoryRequest) Reset() {
 	*x = ServeMemoryRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[48]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[41]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3686,7 +3266,7 @@ func (x *ServeMemoryRequest) String() string {
 func (*ServeMemoryRequest) ProtoMessage() {}
 
 func (x *ServeMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[48]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[41]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3699,7 +3279,7 @@ func (x *ServeMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ServeMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{48}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{41}
 }
 
 func (x *ServeMemoryRequest) GetTenant() uint64 {
@@ -3767,7 +3347,7 @@ type ServeMemoryResponse struct {
 
 func (x *ServeMemoryResponse) Reset() {
 	*x = ServeMemoryResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[49]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[42]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3779,7 +3359,7 @@ func (x *ServeMemoryResponse) String() string {
 func (*ServeMemoryResponse) ProtoMessage() {}
 
 func (x *ServeMemoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[49]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[42]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3792,7 +3372,7 @@ func (x *ServeMemoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeMemoryResponse.ProtoReflect.Descriptor instead.
 func (*ServeMemoryResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{49}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{42}
 }
 
 // The fork made.
@@ -3808,7 +3388,7 @@ type ForkCellResponse struct {
 
 func (x *ForkCellResponse) Reset() {
 	*x = ForkCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[50]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[43]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3820,7 +3400,7 @@ func (x *ForkCellResponse) String() string {
 func (*ForkCellResponse) ProtoMessage() {}
 
 func (x *ForkCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[50]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[43]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3833,7 +3413,7 @@ func (x *ForkCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForkCellResponse.ProtoReflect.Descriptor instead.
 func (*ForkCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{50}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{43}
 }
 
 func (x *ForkCellResponse) GetTenant() uint64 {
@@ -3863,7 +3443,7 @@ type DeleteCellRequest struct {
 
 func (x *DeleteCellRequest) Reset() {
 	*x = DeleteCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[51]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[44]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3875,7 +3455,7 @@ func (x *DeleteCellRequest) String() string {
 func (*DeleteCellRequest) ProtoMessage() {}
 
 func (x *DeleteCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[51]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[44]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3888,7 +3468,7 @@ func (x *DeleteCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCellRequest.ProtoReflect.Descriptor instead.
 func (*DeleteCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{51}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{44}
 }
 
 func (x *DeleteCellRequest) GetTenant() uint64 {
@@ -3914,7 +3494,7 @@ type DeleteCellResponse struct {
 
 func (x *DeleteCellResponse) Reset() {
 	*x = DeleteCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[52]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[45]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3926,7 +3506,7 @@ func (x *DeleteCellResponse) String() string {
 func (*DeleteCellResponse) ProtoMessage() {}
 
 func (x *DeleteCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[52]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[45]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3939,7 +3519,7 @@ func (x *DeleteCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DeleteCellResponse.ProtoReflect.Descriptor instead.
 func (*DeleteCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{52}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{45}
 }
 
 // Deletes this host's copy of a cell.
@@ -3955,7 +3535,7 @@ type DropCellRequest struct {
 
 func (x *DropCellRequest) Reset() {
 	*x = DropCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[53]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[46]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -3967,7 +3547,7 @@ func (x *DropCellRequest) String() string {
 func (*DropCellRequest) ProtoMessage() {}
 
 func (x *DropCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[53]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[46]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -3980,7 +3560,7 @@ func (x *DropCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DropCellRequest.ProtoReflect.Descriptor instead.
 func (*DropCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{53}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{46}
 }
 
 func (x *DropCellRequest) GetTenant() uint64 {
@@ -4006,7 +3586,7 @@ type DropCellResponse struct {
 
 func (x *DropCellResponse) Reset() {
 	*x = DropCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[54]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[47]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4018,7 +3598,7 @@ func (x *DropCellResponse) String() string {
 func (*DropCellResponse) ProtoMessage() {}
 
 func (x *DropCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[54]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[47]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4031,7 +3611,7 @@ func (x *DropCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DropCellResponse.ProtoReflect.Descriptor instead.
 func (*DropCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{54}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{47}
 }
 
 // Sets a cell's capacity.
@@ -4049,7 +3629,7 @@ type ResizeCellRequest struct {
 
 func (x *ResizeCellRequest) Reset() {
 	*x = ResizeCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[55]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[48]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4061,7 +3641,7 @@ func (x *ResizeCellRequest) String() string {
 func (*ResizeCellRequest) ProtoMessage() {}
 
 func (x *ResizeCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[55]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[48]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4074,7 +3654,7 @@ func (x *ResizeCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizeCellRequest.ProtoReflect.Descriptor instead.
 func (*ResizeCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{55}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{48}
 }
 
 func (x *ResizeCellRequest) GetCapacity() uint64 {
@@ -4107,7 +3687,7 @@ type ResizeCellResponse struct {
 
 func (x *ResizeCellResponse) Reset() {
 	*x = ResizeCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[56]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[49]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4119,7 +3699,7 @@ func (x *ResizeCellResponse) String() string {
 func (*ResizeCellResponse) ProtoMessage() {}
 
 func (x *ResizeCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[56]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[49]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4132,7 +3712,7 @@ func (x *ResizeCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResizeCellResponse.ProtoReflect.Descriptor instead.
 func (*ResizeCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{56}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{49}
 }
 
 // Places a cell.
@@ -4150,7 +3730,7 @@ type PlaceCellRequest struct {
 
 func (x *PlaceCellRequest) Reset() {
 	*x = PlaceCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[57]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[50]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4162,7 +3742,7 @@ func (x *PlaceCellRequest) String() string {
 func (*PlaceCellRequest) ProtoMessage() {}
 
 func (x *PlaceCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[57]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[50]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4175,7 +3755,7 @@ func (x *PlaceCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlaceCellRequest.ProtoReflect.Descriptor instead.
 func (*PlaceCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{57}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{50}
 }
 
 func (x *PlaceCellRequest) GetToken() uint64 {
@@ -4208,7 +3788,7 @@ type PlaceCellResponse struct {
 
 func (x *PlaceCellResponse) Reset() {
 	*x = PlaceCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[58]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[51]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4220,7 +3800,7 @@ func (x *PlaceCellResponse) String() string {
 func (*PlaceCellResponse) ProtoMessage() {}
 
 func (x *PlaceCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[58]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[51]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4233,7 +3813,7 @@ func (x *PlaceCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PlaceCellResponse.ProtoReflect.Descriptor instead.
 func (*PlaceCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{58}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{51}
 }
 
 // Makes a version of a cell.
@@ -4252,7 +3832,7 @@ type MakeVersionRequest struct {
 
 func (x *MakeVersionRequest) Reset() {
 	*x = MakeVersionRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[59]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[52]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4264,7 +3844,7 @@ func (x *MakeVersionRequest) String() string {
 func (*MakeVersionRequest) ProtoMessage() {}
 
 func (x *MakeVersionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[59]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[52]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4277,7 +3857,7 @@ func (x *MakeVersionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MakeVersionRequest.ProtoReflect.Descriptor instead.
 func (*MakeVersionRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{59}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{52}
 }
 
 func (x *MakeVersionRequest) GetKeepLast() uint32 {
@@ -4312,7 +3892,7 @@ type MakeVersionResponse struct {
 
 func (x *MakeVersionResponse) Reset() {
 	*x = MakeVersionResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[60]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[53]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4324,7 +3904,7 @@ func (x *MakeVersionResponse) String() string {
 func (*MakeVersionResponse) ProtoMessage() {}
 
 func (x *MakeVersionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[60]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[53]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4337,7 +3917,7 @@ func (x *MakeVersionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MakeVersionResponse.ProtoReflect.Descriptor instead.
 func (*MakeVersionResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{60}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{53}
 }
 
 func (x *MakeVersionResponse) GetVersion() uint64 {
@@ -4360,7 +3940,7 @@ type ListVersionsRequest struct {
 
 func (x *ListVersionsRequest) Reset() {
 	*x = ListVersionsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[61]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[54]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4372,7 +3952,7 @@ func (x *ListVersionsRequest) String() string {
 func (*ListVersionsRequest) ProtoMessage() {}
 
 func (x *ListVersionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[61]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[54]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4385,7 +3965,7 @@ func (x *ListVersionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListVersionsRequest.ProtoReflect.Descriptor instead.
 func (*ListVersionsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{61}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{54}
 }
 
 func (x *ListVersionsRequest) GetTenant() uint64 {
@@ -4417,7 +3997,7 @@ type Version struct {
 
 func (x *Version) Reset() {
 	*x = Version{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[62]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[55]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4429,7 +4009,7 @@ func (x *Version) String() string {
 func (*Version) ProtoMessage() {}
 
 func (x *Version) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[62]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[55]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4442,7 +4022,7 @@ func (x *Version) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Version.ProtoReflect.Descriptor instead.
 func (*Version) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{62}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{55}
 }
 
 func (x *Version) GetId() uint64 {
@@ -4478,7 +4058,7 @@ type ListVersionsResponse struct {
 
 func (x *ListVersionsResponse) Reset() {
 	*x = ListVersionsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[63]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[56]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4490,7 +4070,7 @@ func (x *ListVersionsResponse) String() string {
 func (*ListVersionsResponse) ProtoMessage() {}
 
 func (x *ListVersionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[63]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[56]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4503,7 +4083,7 @@ func (x *ListVersionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListVersionsResponse.ProtoReflect.Descriptor instead.
 func (*ListVersionsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{63}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{56}
 }
 
 func (x *ListVersionsResponse) GetVersions() []*Version {
@@ -4528,7 +4108,7 @@ type DropVersionsRequest struct {
 
 func (x *DropVersionsRequest) Reset() {
 	*x = DropVersionsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[64]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[57]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4540,7 +4120,7 @@ func (x *DropVersionsRequest) String() string {
 func (*DropVersionsRequest) ProtoMessage() {}
 
 func (x *DropVersionsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[64]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[57]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4553,7 +4133,7 @@ func (x *DropVersionsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DropVersionsRequest.ProtoReflect.Descriptor instead.
 func (*DropVersionsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{64}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{57}
 }
 
 func (x *DropVersionsRequest) GetVersions() []uint64 {
@@ -4586,7 +4166,7 @@ type DropVersionsResponse struct {
 
 func (x *DropVersionsResponse) Reset() {
 	*x = DropVersionsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[65]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[58]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4598,7 +4178,7 @@ func (x *DropVersionsResponse) String() string {
 func (*DropVersionsResponse) ProtoMessage() {}
 
 func (x *DropVersionsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[65]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[58]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4611,7 +4191,7 @@ func (x *DropVersionsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DropVersionsResponse.ProtoReflect.Descriptor instead.
 func (*DropVersionsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{65}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{58}
 }
 
 // Shares a version, or no longer.
@@ -4631,7 +4211,7 @@ type ShareVersionRequest struct {
 
 func (x *ShareVersionRequest) Reset() {
 	*x = ShareVersionRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[66]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[59]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4643,7 +4223,7 @@ func (x *ShareVersionRequest) String() string {
 func (*ShareVersionRequest) ProtoMessage() {}
 
 func (x *ShareVersionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[66]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[59]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4656,7 +4236,7 @@ func (x *ShareVersionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShareVersionRequest.ProtoReflect.Descriptor instead.
 func (*ShareVersionRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{66}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{59}
 }
 
 func (x *ShareVersionRequest) GetVersion() uint64 {
@@ -4696,7 +4276,7 @@ type ShareVersionResponse struct {
 
 func (x *ShareVersionResponse) Reset() {
 	*x = ShareVersionResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[67]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[60]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4708,7 +4288,7 @@ func (x *ShareVersionResponse) String() string {
 func (*ShareVersionResponse) ProtoMessage() {}
 
 func (x *ShareVersionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[67]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[60]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4721,7 +4301,7 @@ func (x *ShareVersionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShareVersionResponse.ProtoReflect.Descriptor instead.
 func (*ShareVersionResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{67}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{60}
 }
 
 // Makes a cell a public base.
@@ -4737,7 +4317,7 @@ type MakePublicRequest struct {
 
 func (x *MakePublicRequest) Reset() {
 	*x = MakePublicRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[68]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[61]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4749,7 +4329,7 @@ func (x *MakePublicRequest) String() string {
 func (*MakePublicRequest) ProtoMessage() {}
 
 func (x *MakePublicRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[68]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[61]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4762,7 +4342,7 @@ func (x *MakePublicRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MakePublicRequest.ProtoReflect.Descriptor instead.
 func (*MakePublicRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{68}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{61}
 }
 
 func (x *MakePublicRequest) GetTenant() uint64 {
@@ -4788,7 +4368,7 @@ type MakePublicResponse struct {
 
 func (x *MakePublicResponse) Reset() {
 	*x = MakePublicResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[69]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[62]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4800,7 +4380,7 @@ func (x *MakePublicResponse) String() string {
 func (*MakePublicResponse) ProtoMessage() {}
 
 func (x *MakePublicResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[69]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[62]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4813,7 +4393,7 @@ func (x *MakePublicResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MakePublicResponse.ProtoReflect.Descriptor instead.
 func (*MakePublicResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{69}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{62}
 }
 
 // Waits for a cell's commits to be in object storage.
@@ -4829,7 +4409,7 @@ type SyncCellRequest struct {
 
 func (x *SyncCellRequest) Reset() {
 	*x = SyncCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[70]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[63]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4841,7 +4421,7 @@ func (x *SyncCellRequest) String() string {
 func (*SyncCellRequest) ProtoMessage() {}
 
 func (x *SyncCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[70]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[63]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4854,7 +4434,7 @@ func (x *SyncCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncCellRequest.ProtoReflect.Descriptor instead.
 func (*SyncCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{70}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{63}
 }
 
 func (x *SyncCellRequest) GetTenant() uint64 {
@@ -4880,7 +4460,7 @@ type SyncCellResponse struct {
 
 func (x *SyncCellResponse) Reset() {
 	*x = SyncCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[71]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[64]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4892,7 +4472,7 @@ func (x *SyncCellResponse) String() string {
 func (*SyncCellResponse) ProtoMessage() {}
 
 func (x *SyncCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[71]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[64]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4905,7 +4485,7 @@ func (x *SyncCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SyncCellResponse.ProtoReflect.Descriptor instead.
 func (*SyncCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{71}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{64}
 }
 
 // Asks what a cell is, and holds.
@@ -4921,7 +4501,7 @@ type StatCellRequest struct {
 
 func (x *StatCellRequest) Reset() {
 	*x = StatCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[72]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[65]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -4933,7 +4513,7 @@ func (x *StatCellRequest) String() string {
 func (*StatCellRequest) ProtoMessage() {}
 
 func (x *StatCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[72]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[65]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -4946,7 +4526,7 @@ func (x *StatCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatCellRequest.ProtoReflect.Descriptor instead.
 func (*StatCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{72}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{65}
 }
 
 func (x *StatCellRequest) GetTenant() uint64 {
@@ -5045,7 +4625,7 @@ type StatCellResponse struct {
 
 func (x *StatCellResponse) Reset() {
 	*x = StatCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[73]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[66]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5057,7 +4637,7 @@ func (x *StatCellResponse) String() string {
 func (*StatCellResponse) ProtoMessage() {}
 
 func (x *StatCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[73]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[66]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5070,7 +4650,7 @@ func (x *StatCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StatCellResponse.ProtoReflect.Descriptor instead.
 func (*StatCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{73}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{66}
 }
 
 func (x *StatCellResponse) GetCapacity() uint64 {
@@ -5271,7 +4851,7 @@ type ListCellsRequest struct {
 
 func (x *ListCellsRequest) Reset() {
 	*x = ListCellsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[74]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[67]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5283,7 +4863,7 @@ func (x *ListCellsRequest) String() string {
 func (*ListCellsRequest) ProtoMessage() {}
 
 func (x *ListCellsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[74]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[67]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5296,7 +4876,7 @@ func (x *ListCellsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCellsRequest.ProtoReflect.Descriptor instead.
 func (*ListCellsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{74}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{67}
 }
 
 // The cells the daemon serves, in no order.
@@ -5310,7 +4890,7 @@ type ListCellsResponse struct {
 
 func (x *ListCellsResponse) Reset() {
 	*x = ListCellsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[75]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[68]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5322,7 +4902,7 @@ func (x *ListCellsResponse) String() string {
 func (*ListCellsResponse) ProtoMessage() {}
 
 func (x *ListCellsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[75]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[68]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5335,7 +4915,7 @@ func (x *ListCellsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListCellsResponse.ProtoReflect.Descriptor instead.
 func (*ListCellsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{75}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{68}
 }
 
 func (x *ListCellsResponse) GetStores() []*ListedCell {
@@ -5362,7 +4942,7 @@ type ListedCell struct {
 
 func (x *ListedCell) Reset() {
 	*x = ListedCell{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[76]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[69]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5374,7 +4954,7 @@ func (x *ListedCell) String() string {
 func (*ListedCell) ProtoMessage() {}
 
 func (x *ListedCell) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[76]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[69]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5387,7 +4967,7 @@ func (x *ListedCell) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ListedCell.ProtoReflect.Descriptor instead.
 func (*ListedCell) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{76}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{69}
 }
 
 func (x *ListedCell) GetStat() *StatCellResponse {
@@ -5427,7 +5007,7 @@ type GetCountersRequest struct {
 
 func (x *GetCountersRequest) Reset() {
 	*x = GetCountersRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[77]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[70]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5439,7 +5019,7 @@ func (x *GetCountersRequest) String() string {
 func (*GetCountersRequest) ProtoMessage() {}
 
 func (x *GetCountersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[77]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[70]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5452,7 +5032,7 @@ func (x *GetCountersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCountersRequest.ProtoReflect.Descriptor instead.
 func (*GetCountersRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{77}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{70}
 }
 
 // What the daemon did since it started: counters, which only grow, so that a measurement is the
@@ -5506,7 +5086,7 @@ type GetCountersResponse struct {
 
 func (x *GetCountersResponse) Reset() {
 	*x = GetCountersResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[78]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[71]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5518,7 +5098,7 @@ func (x *GetCountersResponse) String() string {
 func (*GetCountersResponse) ProtoMessage() {}
 
 func (x *GetCountersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[78]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[71]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5531,7 +5111,7 @@ func (x *GetCountersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCountersResponse.ProtoReflect.Descriptor instead.
 func (*GetCountersResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{78}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{71}
 }
 
 func (x *GetCountersResponse) GetMaps() uint64 {
@@ -5686,7 +5266,7 @@ type GetStatsRequest struct {
 
 func (x *GetStatsRequest) Reset() {
 	*x = GetStatsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[79]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[72]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5698,7 +5278,7 @@ func (x *GetStatsRequest) String() string {
 func (*GetStatsRequest) ProtoMessage() {}
 
 func (x *GetStatsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[79]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[72]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5711,7 +5291,7 @@ func (x *GetStatsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStatsRequest.ProtoReflect.Descriptor instead.
 func (*GetStatsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{79}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{72}
 }
 
 func (x *GetStatsRequest) GetWaitMs() uint32 {
@@ -5774,7 +5354,7 @@ type GetStatsResponse struct {
 
 func (x *GetStatsResponse) Reset() {
 	*x = GetStatsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[80]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[73]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5786,7 +5366,7 @@ func (x *GetStatsResponse) String() string {
 func (*GetStatsResponse) ProtoMessage() {}
 
 func (x *GetStatsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[80]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[73]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5799,7 +5379,7 @@ func (x *GetStatsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetStatsResponse.ProtoReflect.Descriptor instead.
 func (*GetStatsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{80}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{73}
 }
 
 func (x *GetStatsResponse) GetTakenUnixNs() uint64 {
@@ -5892,7 +5472,7 @@ type VmStats struct {
 
 func (x *VmStats) Reset() {
 	*x = VmStats{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[81]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[74]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -5904,7 +5484,7 @@ func (x *VmStats) String() string {
 func (*VmStats) ProtoMessage() {}
 
 func (x *VmStats) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[81]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[74]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -5917,7 +5497,7 @@ func (x *VmStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VmStats.ProtoReflect.Descriptor instead.
 func (*VmStats) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{81}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{74}
 }
 
 func (x *VmStats) GetConnection() uint64 {
@@ -6005,7 +5585,7 @@ type GuestStats struct {
 
 func (x *GuestStats) Reset() {
 	*x = GuestStats{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[82]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[75]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6017,7 +5597,7 @@ func (x *GuestStats) String() string {
 func (*GuestStats) ProtoMessage() {}
 
 func (x *GuestStats) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[82]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[75]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6030,7 +5610,7 @@ func (x *GuestStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GuestStats.ProtoReflect.Descriptor instead.
 func (*GuestStats) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{82}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{75}
 }
 
 func (x *GuestStats) GetBuild() string {
@@ -6065,7 +5645,7 @@ type Histogram struct {
 
 func (x *Histogram) Reset() {
 	*x = Histogram{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[83]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[76]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6077,7 +5657,7 @@ func (x *Histogram) String() string {
 func (*Histogram) ProtoMessage() {}
 
 func (x *Histogram) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[83]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[76]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6090,7 +5670,7 @@ func (x *Histogram) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Histogram.ProtoReflect.Descriptor instead.
 func (*Histogram) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{83}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{76}
 }
 
 func (x *Histogram) GetBuckets() []uint64 {
@@ -6120,7 +5700,7 @@ type ObjectStorageStats struct {
 
 func (x *ObjectStorageStats) Reset() {
 	*x = ObjectStorageStats{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[84]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[77]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6132,7 +5712,7 @@ func (x *ObjectStorageStats) String() string {
 func (*ObjectStorageStats) ProtoMessage() {}
 
 func (x *ObjectStorageStats) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[84]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[77]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6145,7 +5725,7 @@ func (x *ObjectStorageStats) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ObjectStorageStats.ProtoReflect.Descriptor instead.
 func (*ObjectStorageStats) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{84}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{77}
 }
 
 func (x *ObjectStorageStats) GetRequests() map[string]uint64 {
@@ -6195,7 +5775,7 @@ type GrantRequest struct {
 
 func (x *GrantRequest) Reset() {
 	*x = GrantRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[85]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[78]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6207,7 +5787,7 @@ func (x *GrantRequest) String() string {
 func (*GrantRequest) ProtoMessage() {}
 
 func (x *GrantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[85]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[78]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6220,7 +5800,7 @@ func (x *GrantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrantRequest.ProtoReflect.Descriptor instead.
 func (*GrantRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{85}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{78}
 }
 
 func (x *GrantRequest) GetTenant() uint64 {
@@ -6255,7 +5835,7 @@ type GrantResponse struct {
 
 func (x *GrantResponse) Reset() {
 	*x = GrantResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[86]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[79]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6267,7 +5847,7 @@ func (x *GrantResponse) String() string {
 func (*GrantResponse) ProtoMessage() {}
 
 func (x *GrantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[86]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[79]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6280,7 +5860,7 @@ func (x *GrantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GrantResponse.ProtoReflect.Descriptor instead.
 func (*GrantResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{86}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{79}
 }
 
 func (x *GrantResponse) GetSocket() string {
@@ -6301,7 +5881,7 @@ type RevokeRequest struct {
 
 func (x *RevokeRequest) Reset() {
 	*x = RevokeRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[87]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[80]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6313,7 +5893,7 @@ func (x *RevokeRequest) String() string {
 func (*RevokeRequest) ProtoMessage() {}
 
 func (x *RevokeRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[87]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[80]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6326,7 +5906,7 @@ func (x *RevokeRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeRequest.ProtoReflect.Descriptor instead.
 func (*RevokeRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{87}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{80}
 }
 
 func (x *RevokeRequest) GetTenant() uint64 {
@@ -6345,7 +5925,7 @@ type RevokeResponse struct {
 
 func (x *RevokeResponse) Reset() {
 	*x = RevokeResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[88]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[81]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6357,7 +5937,7 @@ func (x *RevokeResponse) String() string {
 func (*RevokeResponse) ProtoMessage() {}
 
 func (x *RevokeResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[88]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[81]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6370,7 +5950,7 @@ func (x *RevokeResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use RevokeResponse.ProtoReflect.Descriptor instead.
 func (*RevokeResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{88}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{81}
 }
 
 // Limits the memory of a tenant, or of every tenant.
@@ -6390,7 +5970,7 @@ type SetMemoryLimitRequest struct {
 
 func (x *SetMemoryLimitRequest) Reset() {
 	*x = SetMemoryLimitRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[89]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[82]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6402,7 +5982,7 @@ func (x *SetMemoryLimitRequest) String() string {
 func (*SetMemoryLimitRequest) ProtoMessage() {}
 
 func (x *SetMemoryLimitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[89]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[82]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6415,7 +5995,7 @@ func (x *SetMemoryLimitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetMemoryLimitRequest.ProtoReflect.Descriptor instead.
 func (*SetMemoryLimitRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{89}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{82}
 }
 
 func (x *SetMemoryLimitRequest) GetTenant() uint64 {
@@ -6441,7 +6021,7 @@ type SetMemoryLimitResponse struct {
 
 func (x *SetMemoryLimitResponse) Reset() {
 	*x = SetMemoryLimitResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[83]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6453,7 +6033,7 @@ func (x *SetMemoryLimitResponse) String() string {
 func (*SetMemoryLimitResponse) ProtoMessage() {}
 
 func (x *SetMemoryLimitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[83]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6466,7 +6046,7 @@ func (x *SetMemoryLimitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetMemoryLimitResponse.ProtoReflect.Descriptor instead.
 func (*SetMemoryLimitResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{90}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{83}
 }
 
 // Weighs a tenant's memory.
@@ -6483,7 +6063,7 @@ type SetMemoryWeightRequest struct {
 
 func (x *SetMemoryWeightRequest) Reset() {
 	*x = SetMemoryWeightRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[91]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[84]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6495,7 +6075,7 @@ func (x *SetMemoryWeightRequest) String() string {
 func (*SetMemoryWeightRequest) ProtoMessage() {}
 
 func (x *SetMemoryWeightRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[91]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[84]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6508,7 +6088,7 @@ func (x *SetMemoryWeightRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetMemoryWeightRequest.ProtoReflect.Descriptor instead.
 func (*SetMemoryWeightRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{91}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{84}
 }
 
 func (x *SetMemoryWeightRequest) GetTenant() uint64 {
@@ -6534,7 +6114,7 @@ type SetMemoryWeightResponse struct {
 
 func (x *SetMemoryWeightResponse) Reset() {
 	*x = SetMemoryWeightResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[92]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[85]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6546,7 +6126,7 @@ func (x *SetMemoryWeightResponse) String() string {
 func (*SetMemoryWeightResponse) ProtoMessage() {}
 
 func (x *SetMemoryWeightResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[92]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[85]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6559,7 +6139,7 @@ func (x *SetMemoryWeightResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetMemoryWeightResponse.ProtoReflect.Descriptor instead.
 func (*SetMemoryWeightResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{92}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{85}
 }
 
 // Sets the bytes in flight of a tenant's connections.
@@ -6578,7 +6158,7 @@ type SetTenantInFlightRequest struct {
 
 func (x *SetTenantInFlightRequest) Reset() {
 	*x = SetTenantInFlightRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[93]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[86]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6590,7 +6170,7 @@ func (x *SetTenantInFlightRequest) String() string {
 func (*SetTenantInFlightRequest) ProtoMessage() {}
 
 func (x *SetTenantInFlightRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[93]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[86]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6603,7 +6183,7 @@ func (x *SetTenantInFlightRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetTenantInFlightRequest.ProtoReflect.Descriptor instead.
 func (*SetTenantInFlightRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{93}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{86}
 }
 
 func (x *SetTenantInFlightRequest) GetTenant() uint64 {
@@ -6629,7 +6209,7 @@ type SetTenantInFlightResponse struct {
 
 func (x *SetTenantInFlightResponse) Reset() {
 	*x = SetTenantInFlightResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[94]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[87]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6641,7 +6221,7 @@ func (x *SetTenantInFlightResponse) String() string {
 func (*SetTenantInFlightResponse) ProtoMessage() {}
 
 func (x *SetTenantInFlightResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[94]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[87]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6654,7 +6234,7 @@ func (x *SetTenantInFlightResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetTenantInFlightResponse.ProtoReflect.Descriptor instead.
 func (*SetTenantInFlightResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{94}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{87}
 }
 
 // Evicts pages toward a target.
@@ -6670,7 +6250,7 @@ type ShrinkMemoryRequest struct {
 
 func (x *ShrinkMemoryRequest) Reset() {
 	*x = ShrinkMemoryRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[95]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[88]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6682,7 +6262,7 @@ func (x *ShrinkMemoryRequest) String() string {
 func (*ShrinkMemoryRequest) ProtoMessage() {}
 
 func (x *ShrinkMemoryRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[95]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[88]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6695,7 +6275,7 @@ func (x *ShrinkMemoryRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShrinkMemoryRequest.ProtoReflect.Descriptor instead.
 func (*ShrinkMemoryRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{95}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{88}
 }
 
 func (x *ShrinkMemoryRequest) GetTenant() uint64 {
@@ -6723,7 +6303,7 @@ type ShrinkMemoryResponse struct {
 
 func (x *ShrinkMemoryResponse) Reset() {
 	*x = ShrinkMemoryResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[96]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[89]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6735,7 +6315,7 @@ func (x *ShrinkMemoryResponse) String() string {
 func (*ShrinkMemoryResponse) ProtoMessage() {}
 
 func (x *ShrinkMemoryResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[96]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[89]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6748,7 +6328,7 @@ func (x *ShrinkMemoryResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShrinkMemoryResponse.ProtoReflect.Descriptor instead.
 func (*ShrinkMemoryResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{96}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{89}
 }
 
 func (x *ShrinkMemoryResponse) GetBytes() uint64 {
@@ -6773,7 +6353,7 @@ type SetDiskLimitRequest struct {
 
 func (x *SetDiskLimitRequest) Reset() {
 	*x = SetDiskLimitRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6785,7 +6365,7 @@ func (x *SetDiskLimitRequest) String() string {
 func (*SetDiskLimitRequest) ProtoMessage() {}
 
 func (x *SetDiskLimitRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6798,7 +6378,7 @@ func (x *SetDiskLimitRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDiskLimitRequest.ProtoReflect.Descriptor instead.
 func (*SetDiskLimitRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{97}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{90}
 }
 
 func (x *SetDiskLimitRequest) GetTenant() uint64 {
@@ -6824,7 +6404,7 @@ type SetDiskLimitResponse struct {
 
 func (x *SetDiskLimitResponse) Reset() {
 	*x = SetDiskLimitResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[91]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6836,7 +6416,7 @@ func (x *SetDiskLimitResponse) String() string {
 func (*SetDiskLimitResponse) ProtoMessage() {}
 
 func (x *SetDiskLimitResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[91]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6849,7 +6429,7 @@ func (x *SetDiskLimitResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDiskLimitResponse.ProtoReflect.Descriptor instead.
 func (*SetDiskLimitResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{98}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{91}
 }
 
 // Weighs a tenant's disk.
@@ -6866,7 +6446,7 @@ type SetDiskWeightRequest struct {
 
 func (x *SetDiskWeightRequest) Reset() {
 	*x = SetDiskWeightRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[99]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[92]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6878,7 +6458,7 @@ func (x *SetDiskWeightRequest) String() string {
 func (*SetDiskWeightRequest) ProtoMessage() {}
 
 func (x *SetDiskWeightRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[99]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[92]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6891,7 +6471,7 @@ func (x *SetDiskWeightRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDiskWeightRequest.ProtoReflect.Descriptor instead.
 func (*SetDiskWeightRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{99}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{92}
 }
 
 func (x *SetDiskWeightRequest) GetTenant() uint64 {
@@ -6917,7 +6497,7 @@ type SetDiskWeightResponse struct {
 
 func (x *SetDiskWeightResponse) Reset() {
 	*x = SetDiskWeightResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[100]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[93]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6929,7 +6509,7 @@ func (x *SetDiskWeightResponse) String() string {
 func (*SetDiskWeightResponse) ProtoMessage() {}
 
 func (x *SetDiskWeightResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[100]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[93]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6942,7 +6522,7 @@ func (x *SetDiskWeightResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetDiskWeightResponse.ProtoReflect.Descriptor instead.
 func (*SetDiskWeightResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{100}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{93}
 }
 
 // A peer daemon's TCP endpoint and peer site (`[peers].site`).
@@ -6952,14 +6532,17 @@ type PeerEndpoint struct {
 	Address string `protobuf:"bytes,1,opt,name=address,proto3" json:"address,omitempty"`
 	// Locality / datacenter / private-network site identifier matching `[peers].site` (e.g.
 	// `"home-lan"`, `"vultr-cdg"`). Empty for the default unscoped site.
-	Site          string `protobuf:"bytes,2,opt,name=site,proto3" json:"site,omitempty"`
+	Site string `protobuf:"bytes,2,opt,name=site,proto3" json:"site,omitempty"`
+	// Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`) matching
+	// `[peers].zone`. Peer WAL prefers a backup peer in a distinct zone when available.
+	Zone          string `protobuf:"bytes,3,opt,name=zone,proto3" json:"zone,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
 
 func (x *PeerEndpoint) Reset() {
 	*x = PeerEndpoint{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[101]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[94]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -6971,7 +6554,7 @@ func (x *PeerEndpoint) String() string {
 func (*PeerEndpoint) ProtoMessage() {}
 
 func (x *PeerEndpoint) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[101]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[94]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -6984,7 +6567,7 @@ func (x *PeerEndpoint) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PeerEndpoint.ProtoReflect.Descriptor instead.
 func (*PeerEndpoint) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{101}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{94}
 }
 
 func (x *PeerEndpoint) GetAddress() string {
@@ -6997,6 +6580,13 @@ func (x *PeerEndpoint) GetAddress() string {
 func (x *PeerEndpoint) GetSite() string {
 	if x != nil {
 		return x.Site
+	}
+	return ""
+}
+
+func (x *PeerEndpoint) GetZone() string {
+	if x != nil {
+		return x.Zone
 	}
 	return ""
 }
@@ -7024,7 +6614,7 @@ type SetPeersRequest struct {
 
 func (x *SetPeersRequest) Reset() {
 	*x = SetPeersRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[102]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[95]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7036,7 +6626,7 @@ func (x *SetPeersRequest) String() string {
 func (*SetPeersRequest) ProtoMessage() {}
 
 func (x *SetPeersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[102]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[95]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7049,7 +6639,7 @@ func (x *SetPeersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetPeersRequest.ProtoReflect.Descriptor instead.
 func (*SetPeersRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{102}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{95}
 }
 
 func (x *SetPeersRequest) GetAddresses() []string {
@@ -7089,7 +6679,7 @@ type SetScopedPeersRequest struct {
 
 func (x *SetScopedPeersRequest) Reset() {
 	*x = SetScopedPeersRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[103]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[96]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7101,7 +6691,7 @@ func (x *SetScopedPeersRequest) String() string {
 func (*SetScopedPeersRequest) ProtoMessage() {}
 
 func (x *SetScopedPeersRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[103]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[96]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7114,7 +6704,7 @@ func (x *SetScopedPeersRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetScopedPeersRequest.ProtoReflect.Descriptor instead.
 func (*SetScopedPeersRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{103}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{96}
 }
 
 func (x *SetScopedPeersRequest) GetPeers() []*PeerEndpoint {
@@ -7133,7 +6723,7 @@ type SetPeersResponse struct {
 
 func (x *SetPeersResponse) Reset() {
 	*x = SetPeersResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[104]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7145,7 +6735,7 @@ func (x *SetPeersResponse) String() string {
 func (*SetPeersResponse) ProtoMessage() {}
 
 func (x *SetPeersResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[104]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7158,7 +6748,7 @@ func (x *SetPeersResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SetPeersResponse.ProtoReflect.Descriptor instead.
 func (*SetPeersResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{104}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{97}
 }
 
 // Asks what a tenant's disk takes.
@@ -7172,7 +6762,7 @@ type GetTenantDiskRequest struct {
 
 func (x *GetTenantDiskRequest) Reset() {
 	*x = GetTenantDiskRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[105]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7184,7 +6774,7 @@ func (x *GetTenantDiskRequest) String() string {
 func (*GetTenantDiskRequest) ProtoMessage() {}
 
 func (x *GetTenantDiskRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[105]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7197,7 +6787,7 @@ func (x *GetTenantDiskRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTenantDiskRequest.ProtoReflect.Descriptor instead.
 func (*GetTenantDiskRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{105}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{98}
 }
 
 func (x *GetTenantDiskRequest) GetTenant() uint64 {
@@ -7224,7 +6814,7 @@ type GetTenantDiskResponse struct {
 
 func (x *GetTenantDiskResponse) Reset() {
 	*x = GetTenantDiskResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[106]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[99]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7236,7 +6826,7 @@ func (x *GetTenantDiskResponse) String() string {
 func (*GetTenantDiskResponse) ProtoMessage() {}
 
 func (x *GetTenantDiskResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[106]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[99]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7249,7 +6839,7 @@ func (x *GetTenantDiskResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetTenantDiskResponse.ProtoReflect.Descriptor instead.
 func (*GetTenantDiskResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{106}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{99}
 }
 
 func (x *GetTenantDiskResponse) GetBytes() uint64 {
@@ -7286,7 +6876,7 @@ type ShredCellRequest struct {
 
 func (x *ShredCellRequest) Reset() {
 	*x = ShredCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[107]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[100]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7298,7 +6888,7 @@ func (x *ShredCellRequest) String() string {
 func (*ShredCellRequest) ProtoMessage() {}
 
 func (x *ShredCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[107]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[100]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7311,7 +6901,7 @@ func (x *ShredCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShredCellRequest.ProtoReflect.Descriptor instead.
 func (*ShredCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{107}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{100}
 }
 
 func (x *ShredCellRequest) GetTenant() uint64 {
@@ -7342,7 +6932,7 @@ type ShredCellResponse struct {
 
 func (x *ShredCellResponse) Reset() {
 	*x = ShredCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[108]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[101]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7354,7 +6944,7 @@ func (x *ShredCellResponse) String() string {
 func (*ShredCellResponse) ProtoMessage() {}
 
 func (x *ShredCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[108]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[101]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7367,7 +6957,7 @@ func (x *ShredCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShredCellResponse.ProtoReflect.Descriptor instead.
 func (*ShredCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{108}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{101}
 }
 
 func (x *ShredCellResponse) GetKeksRemoved() uint32 {
@@ -7397,7 +6987,7 @@ type ForgetTenantKeysRequest struct {
 
 func (x *ForgetTenantKeysRequest) Reset() {
 	*x = ForgetTenantKeysRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[109]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[102]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7409,7 +6999,7 @@ func (x *ForgetTenantKeysRequest) String() string {
 func (*ForgetTenantKeysRequest) ProtoMessage() {}
 
 func (x *ForgetTenantKeysRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[109]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[102]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7422,7 +7012,7 @@ func (x *ForgetTenantKeysRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForgetTenantKeysRequest.ProtoReflect.Descriptor instead.
 func (*ForgetTenantKeysRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{109}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{102}
 }
 
 func (x *ForgetTenantKeysRequest) GetTenant() uint64 {
@@ -7450,7 +7040,7 @@ type ForgetTenantKeysResponse struct {
 
 func (x *ForgetTenantKeysResponse) Reset() {
 	*x = ForgetTenantKeysResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[110]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[103]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7462,7 +7052,7 @@ func (x *ForgetTenantKeysResponse) String() string {
 func (*ForgetTenantKeysResponse) ProtoMessage() {}
 
 func (x *ForgetTenantKeysResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[110]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[103]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7475,7 +7065,7 @@ func (x *ForgetTenantKeysResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ForgetTenantKeysResponse.ProtoReflect.Descriptor instead.
 func (*ForgetTenantKeysResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{110}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{103}
 }
 
 func (x *ForgetTenantKeysResponse) GetForgotten() *Forgotten {
@@ -7496,7 +7086,7 @@ type ShredTenantRequest struct {
 
 func (x *ShredTenantRequest) Reset() {
 	*x = ShredTenantRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[111]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[104]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7508,7 +7098,7 @@ func (x *ShredTenantRequest) String() string {
 func (*ShredTenantRequest) ProtoMessage() {}
 
 func (x *ShredTenantRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[111]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[104]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7521,7 +7111,7 @@ func (x *ShredTenantRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShredTenantRequest.ProtoReflect.Descriptor instead.
 func (*ShredTenantRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{111}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{104}
 }
 
 func (x *ShredTenantRequest) GetTenant() uint64 {
@@ -7544,7 +7134,7 @@ type ShredTenantResponse struct {
 
 func (x *ShredTenantResponse) Reset() {
 	*x = ShredTenantResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[112]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[105]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7556,7 +7146,7 @@ func (x *ShredTenantResponse) String() string {
 func (*ShredTenantResponse) ProtoMessage() {}
 
 func (x *ShredTenantResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[112]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[105]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7569,7 +7159,7 @@ func (x *ShredTenantResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ShredTenantResponse.ProtoReflect.Descriptor instead.
 func (*ShredTenantResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{112}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{105}
 }
 
 func (x *ShredTenantResponse) GetShreddedNow() bool {
@@ -7595,7 +7185,7 @@ type ReloadKmsRequest struct {
 
 func (x *ReloadKmsRequest) Reset() {
 	*x = ReloadKmsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[113]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[106]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7607,7 +7197,7 @@ func (x *ReloadKmsRequest) String() string {
 func (*ReloadKmsRequest) ProtoMessage() {}
 
 func (x *ReloadKmsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[113]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[106]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7620,7 +7210,7 @@ func (x *ReloadKmsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReloadKmsRequest.ProtoReflect.Descriptor instead.
 func (*ReloadKmsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{113}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{106}
 }
 
 // What a reload of the daemon's KMS configuration changed.
@@ -7637,7 +7227,7 @@ type ReloadKmsResponse struct {
 
 func (x *ReloadKmsResponse) Reset() {
 	*x = ReloadKmsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[114]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[107]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7649,7 +7239,7 @@ func (x *ReloadKmsResponse) String() string {
 func (*ReloadKmsResponse) ProtoMessage() {}
 
 func (x *ReloadKmsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[114]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[107]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7662,7 +7252,7 @@ func (x *ReloadKmsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ReloadKmsResponse.ProtoReflect.Descriptor instead.
 func (*ReloadKmsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{114}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{107}
 }
 
 func (x *ReloadKmsResponse) GetRenamed() []uint64 {
@@ -7695,7 +7285,7 @@ type MasterKeysReloaded struct {
 
 func (x *MasterKeysReloaded) Reset() {
 	*x = MasterKeysReloaded{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[115]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[108]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7707,7 +7297,7 @@ func (x *MasterKeysReloaded) String() string {
 func (*MasterKeysReloaded) ProtoMessage() {}
 
 func (x *MasterKeysReloaded) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[115]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[108]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7720,7 +7310,7 @@ func (x *MasterKeysReloaded) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use MasterKeysReloaded.ProtoReflect.Descriptor instead.
 func (*MasterKeysReloaded) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{115}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{108}
 }
 
 func (x *MasterKeysReloaded) GetBucket() uint32 {
@@ -7763,7 +7353,7 @@ type Forgotten struct {
 
 func (x *Forgotten) Reset() {
 	*x = Forgotten{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[116]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[109]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7775,7 +7365,7 @@ func (x *Forgotten) String() string {
 func (*Forgotten) ProtoMessage() {}
 
 func (x *Forgotten) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[116]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[109]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7788,7 +7378,7 @@ func (x *Forgotten) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use Forgotten.ProtoReflect.Descriptor instead.
 func (*Forgotten) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{116}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{109}
 }
 
 func (x *Forgotten) GetStores() uint32 {
@@ -7841,7 +7431,7 @@ type PrepareEphemeralPromotionRequest struct {
 
 func (x *PrepareEphemeralPromotionRequest) Reset() {
 	*x = PrepareEphemeralPromotionRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[117]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[110]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7853,7 +7443,7 @@ func (x *PrepareEphemeralPromotionRequest) String() string {
 func (*PrepareEphemeralPromotionRequest) ProtoMessage() {}
 
 func (x *PrepareEphemeralPromotionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[117]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[110]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7866,7 +7456,7 @@ func (x *PrepareEphemeralPromotionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PrepareEphemeralPromotionRequest.ProtoReflect.Descriptor instead.
 func (*PrepareEphemeralPromotionRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{117}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{110}
 }
 
 func (x *PrepareEphemeralPromotionRequest) GetTenant() uint64 {
@@ -7903,7 +7493,7 @@ type PrepareEphemeralPromotionResponse struct {
 
 func (x *PrepareEphemeralPromotionResponse) Reset() {
 	*x = PrepareEphemeralPromotionResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[118]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[111]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7915,7 +7505,7 @@ func (x *PrepareEphemeralPromotionResponse) String() string {
 func (*PrepareEphemeralPromotionResponse) ProtoMessage() {}
 
 func (x *PrepareEphemeralPromotionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[118]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[111]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7928,7 +7518,7 @@ func (x *PrepareEphemeralPromotionResponse) ProtoReflect() protoreflect.Message 
 
 // Deprecated: Use PrepareEphemeralPromotionResponse.ProtoReflect.Descriptor instead.
 func (*PrepareEphemeralPromotionResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{118}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{111}
 }
 
 func (x *PrepareEphemeralPromotionResponse) GetTenant() uint64 {
@@ -7960,7 +7550,7 @@ type PromoteEphemeralCellRequest struct {
 
 func (x *PromoteEphemeralCellRequest) Reset() {
 	*x = PromoteEphemeralCellRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[119]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[112]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -7972,7 +7562,7 @@ func (x *PromoteEphemeralCellRequest) String() string {
 func (*PromoteEphemeralCellRequest) ProtoMessage() {}
 
 func (x *PromoteEphemeralCellRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[119]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[112]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -7985,7 +7575,7 @@ func (x *PromoteEphemeralCellRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PromoteEphemeralCellRequest.ProtoReflect.Descriptor instead.
 func (*PromoteEphemeralCellRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{119}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{112}
 }
 
 func (x *PromoteEphemeralCellRequest) GetTenant() uint64 {
@@ -8028,7 +7618,7 @@ type PromoteEphemeralCellResponse struct {
 
 func (x *PromoteEphemeralCellResponse) Reset() {
 	*x = PromoteEphemeralCellResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[120]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[113]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8040,7 +7630,7 @@ func (x *PromoteEphemeralCellResponse) String() string {
 func (*PromoteEphemeralCellResponse) ProtoMessage() {}
 
 func (x *PromoteEphemeralCellResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[120]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[113]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8053,7 +7643,7 @@ func (x *PromoteEphemeralCellResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use PromoteEphemeralCellResponse.ProtoReflect.Descriptor instead.
 func (*PromoteEphemeralCellResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{120}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{113}
 }
 
 func (x *PromoteEphemeralCellResponse) GetTenant() uint64 {
@@ -8104,7 +7694,7 @@ type AbortEphemeralPromotionRequest struct {
 
 func (x *AbortEphemeralPromotionRequest) Reset() {
 	*x = AbortEphemeralPromotionRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[121]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[114]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8116,7 +7706,7 @@ func (x *AbortEphemeralPromotionRequest) String() string {
 func (*AbortEphemeralPromotionRequest) ProtoMessage() {}
 
 func (x *AbortEphemeralPromotionRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[121]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[114]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8129,7 +7719,7 @@ func (x *AbortEphemeralPromotionRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortEphemeralPromotionRequest.ProtoReflect.Descriptor instead.
 func (*AbortEphemeralPromotionRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{121}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{114}
 }
 
 func (x *AbortEphemeralPromotionRequest) GetTenant() uint64 {
@@ -8155,7 +7745,7 @@ type AbortEphemeralPromotionResponse struct {
 
 func (x *AbortEphemeralPromotionResponse) Reset() {
 	*x = AbortEphemeralPromotionResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[122]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[115]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8167,7 +7757,7 @@ func (x *AbortEphemeralPromotionResponse) String() string {
 func (*AbortEphemeralPromotionResponse) ProtoMessage() {}
 
 func (x *AbortEphemeralPromotionResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[122]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[115]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8180,7 +7770,7 @@ func (x *AbortEphemeralPromotionResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use AbortEphemeralPromotionResponse.ProtoReflect.Descriptor instead.
 func (*AbortEphemeralPromotionResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{122}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{115}
 }
 
 // One managed cell authorized on a per-VM cell-scoped Unix socket (ServeVmCells).
@@ -8206,7 +7796,7 @@ type VmCellGrant struct {
 
 func (x *VmCellGrant) Reset() {
 	*x = VmCellGrant{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[123]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[116]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8218,7 +7808,7 @@ func (x *VmCellGrant) String() string {
 func (*VmCellGrant) ProtoMessage() {}
 
 func (x *VmCellGrant) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[123]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[116]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8231,7 +7821,7 @@ func (x *VmCellGrant) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VmCellGrant.ProtoReflect.Descriptor instead.
 func (*VmCellGrant) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{123}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{116}
 }
 
 func (x *VmCellGrant) GetTenant() uint64 {
@@ -8290,7 +7880,7 @@ type ServeVmCellsRequest struct {
 
 func (x *ServeVmCellsRequest) Reset() {
 	*x = ServeVmCellsRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[124]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[117]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8302,7 +7892,7 @@ func (x *ServeVmCellsRequest) String() string {
 func (*ServeVmCellsRequest) ProtoMessage() {}
 
 func (x *ServeVmCellsRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[124]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[117]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8315,7 +7905,7 @@ func (x *ServeVmCellsRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeVmCellsRequest.ProtoReflect.Descriptor instead.
 func (*ServeVmCellsRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{124}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{117}
 }
 
 func (x *ServeVmCellsRequest) GetCells() []*VmCellGrant {
@@ -8363,7 +7953,7 @@ type ServeVmCellsResponse struct {
 
 func (x *ServeVmCellsResponse) Reset() {
 	*x = ServeVmCellsResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[125]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[118]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8375,7 +7965,7 @@ func (x *ServeVmCellsResponse) String() string {
 func (*ServeVmCellsResponse) ProtoMessage() {}
 
 func (x *ServeVmCellsResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[125]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[118]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8388,7 +7978,7 @@ func (x *ServeVmCellsResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ServeVmCellsResponse.ProtoReflect.Descriptor instead.
 func (*ServeVmCellsResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{125}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{118}
 }
 
 // Identifies an attached F_DISK DAX disk cell to verify against its live VM DAX window.
@@ -8407,7 +7997,7 @@ type VerifyDiskDaxRequest struct {
 
 func (x *VerifyDiskDaxRequest) Reset() {
 	*x = VerifyDiskDaxRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[126]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[119]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8419,7 +8009,7 @@ func (x *VerifyDiskDaxRequest) String() string {
 func (*VerifyDiskDaxRequest) ProtoMessage() {}
 
 func (x *VerifyDiskDaxRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[126]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[119]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8432,7 +8022,7 @@ func (x *VerifyDiskDaxRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyDiskDaxRequest.ProtoReflect.Descriptor instead.
 func (*VerifyDiskDaxRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{126}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{119}
 }
 
 func (x *VerifyDiskDaxRequest) GetTenant() uint64 {
@@ -8475,7 +8065,7 @@ type DaxMismatchSample struct {
 
 func (x *DaxMismatchSample) Reset() {
 	*x = DaxMismatchSample{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[127]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[120]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8487,7 +8077,7 @@ func (x *DaxMismatchSample) String() string {
 func (*DaxMismatchSample) ProtoMessage() {}
 
 func (x *DaxMismatchSample) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[127]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[120]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8500,7 +8090,7 @@ func (x *DaxMismatchSample) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use DaxMismatchSample.ProtoReflect.Descriptor instead.
 func (*DaxMismatchSample) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{127}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{120}
 }
 
 func (x *DaxMismatchSample) GetDiskOffset() uint64 {
@@ -8558,7 +8148,7 @@ type VerifyDiskDaxResponse struct {
 
 func (x *VerifyDiskDaxResponse) Reset() {
 	*x = VerifyDiskDaxResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[128]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[121]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8570,7 +8160,7 @@ func (x *VerifyDiskDaxResponse) String() string {
 func (*VerifyDiskDaxResponse) ProtoMessage() {}
 
 func (x *VerifyDiskDaxResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[128]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[121]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8583,7 +8173,7 @@ func (x *VerifyDiskDaxResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use VerifyDiskDaxResponse.ProtoReflect.Descriptor instead.
 func (*VerifyDiskDaxResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{128}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{121}
 }
 
 func (x *VerifyDiskDaxResponse) GetDiskSize() uint64 {
@@ -8634,7 +8224,7 @@ type GetCellDiskUsageRequest struct {
 
 func (x *GetCellDiskUsageRequest) Reset() {
 	*x = GetCellDiskUsageRequest{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[129]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[122]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8646,7 +8236,7 @@ func (x *GetCellDiskUsageRequest) String() string {
 func (*GetCellDiskUsageRequest) ProtoMessage() {}
 
 func (x *GetCellDiskUsageRequest) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[129]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[122]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8659,7 +8249,7 @@ func (x *GetCellDiskUsageRequest) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCellDiskUsageRequest.ProtoReflect.Descriptor instead.
 func (*GetCellDiskUsageRequest) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{129}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{122}
 }
 
 func (x *GetCellDiskUsageRequest) GetTenant() uint64 {
@@ -8687,7 +8277,7 @@ type GetCellDiskUsageResponse struct {
 
 func (x *GetCellDiskUsageResponse) Reset() {
 	*x = GetCellDiskUsageResponse{}
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[130]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[123]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -8699,7 +8289,7 @@ func (x *GetCellDiskUsageResponse) String() string {
 func (*GetCellDiskUsageResponse) ProtoMessage() {}
 
 func (x *GetCellDiskUsageResponse) ProtoReflect() protoreflect.Message {
-	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[130]
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[123]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -8712,7 +8302,7 @@ func (x *GetCellDiskUsageResponse) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use GetCellDiskUsageResponse.ProtoReflect.Descriptor instead.
 func (*GetCellDiskUsageResponse) Descriptor() ([]byte, []int) {
-	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{130}
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{123}
 }
 
 func (x *GetCellDiskUsageResponse) GetChargedBytes() uint64 {
@@ -8722,37 +8312,1453 @@ func (x *GetCellDiskUsageResponse) GetChargedBytes() uint64 {
 	return 0
 }
 
+// The source memory cell currently served by ServeMemory.
+type StartMemoryPostCopyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Tenant        uint64                 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Cell          uint64                 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartMemoryPostCopyRequest) Reset() {
+	*x = StartMemoryPostCopyRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[124]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartMemoryPostCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartMemoryPostCopyRequest) ProtoMessage() {}
+
+func (x *StartMemoryPostCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[124]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartMemoryPostCopyRequest.ProtoReflect.Descriptor instead.
+func (*StartMemoryPostCopyRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{124}
+}
+
+func (x *StartMemoryPostCopyRequest) GetTenant() uint64 {
+	if x != nil {
+		return x.Tenant
+	}
+	return 0
+}
+
+func (x *StartMemoryPostCopyRequest) GetCell() uint64 {
+	if x != nil {
+		return x.Cell
+	}
+	return 0
+}
+
+type StartMemoryPostCopyResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Private, short-lived capability for this serving of RAM. Keep out of logs.
+	Transfer      []byte `protobuf:"bytes,1,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartMemoryPostCopyResponse) Reset() {
+	*x = StartMemoryPostCopyResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[125]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartMemoryPostCopyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartMemoryPostCopyResponse) ProtoMessage() {}
+
+func (x *StartMemoryPostCopyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[125]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartMemoryPostCopyResponse.ProtoReflect.Descriptor instead.
+func (*StartMemoryPostCopyResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{125}
+}
+
+func (x *StartMemoryPostCopyResponse) GetTransfer() []byte {
+	if x != nil {
+		return x.Transfer
+	}
+	return nil
+}
+
+type ServePostCopyMemoryRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// A fresh memory cell on the target, without diff files.
+	Target *ServeMemoryRequest `protobuf:"bytes,1,opt,name=target,proto3" json:"target,omitempty"`
+	// Source peer address (HOST:PORT) in the same site.
+	Peer          string `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"`
+	Transfer      []byte `protobuf:"bytes,3,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ServePostCopyMemoryRequest) Reset() {
+	*x = ServePostCopyMemoryRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[126]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ServePostCopyMemoryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ServePostCopyMemoryRequest) ProtoMessage() {}
+
+func (x *ServePostCopyMemoryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[126]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ServePostCopyMemoryRequest.ProtoReflect.Descriptor instead.
+func (*ServePostCopyMemoryRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{126}
+}
+
+func (x *ServePostCopyMemoryRequest) GetTarget() *ServeMemoryRequest {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+func (x *ServePostCopyMemoryRequest) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+func (x *ServePostCopyMemoryRequest) GetTransfer() []byte {
+	if x != nil {
+		return x.Transfer
+	}
+	return nil
+}
+
+type WaitMemoryPostCopyRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The destination memory cell and the transfer it is receiving.
+	Tenant        uint64 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Cell          uint64 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
+	Transfer      []byte `protobuf:"bytes,3,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WaitMemoryPostCopyRequest) Reset() {
+	*x = WaitMemoryPostCopyRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[127]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaitMemoryPostCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaitMemoryPostCopyRequest) ProtoMessage() {}
+
+func (x *WaitMemoryPostCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[127]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaitMemoryPostCopyRequest.ProtoReflect.Descriptor instead.
+func (*WaitMemoryPostCopyRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{127}
+}
+
+func (x *WaitMemoryPostCopyRequest) GetTenant() uint64 {
+	if x != nil {
+		return x.Tenant
+	}
+	return 0
+}
+
+func (x *WaitMemoryPostCopyRequest) GetCell() uint64 {
+	if x != nil {
+		return x.Cell
+	}
+	return 0
+}
+
+func (x *WaitMemoryPostCopyRequest) GetTransfer() []byte {
+	if x != nil {
+		return x.Transfer
+	}
+	return nil
+}
+
+type WaitMemoryPostCopyResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Only released after all RAM has been installed. Private to the manager.
+	Receiver      []byte `protobuf:"bytes,1,opt,name=receiver,proto3" json:"receiver,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *WaitMemoryPostCopyResponse) Reset() {
+	*x = WaitMemoryPostCopyResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[128]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *WaitMemoryPostCopyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*WaitMemoryPostCopyResponse) ProtoMessage() {}
+
+func (x *WaitMemoryPostCopyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[128]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use WaitMemoryPostCopyResponse.ProtoReflect.Descriptor instead.
+func (*WaitMemoryPostCopyResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{128}
+}
+
+func (x *WaitMemoryPostCopyResponse) GetReceiver() []byte {
+	if x != nil {
+		return x.Receiver
+	}
+	return nil
+}
+
+// Persist this exact plan in the VM manager before issuing the first call.
+// Use a fresh random secret per attempt, even on retry after an abort.
+type CellHandover struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Secret []byte                 `protobuf:"bytes,1,opt,name=secret,proto3" json:"secret,omitempty"` // 32 random bytes, never log
+	Tenant uint64                 `protobuf:"varint,2,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Cells  []*HandoverCell        `protobuf:"bytes,3,rep,name=cells,proto3" json:"cells,omitempty"` // 1..64, strictly increasing IDs
+	// One VM's source memory cell, in this tenant. Its RAM ticket must
+	// match at StartCellHandover. Zero only for a storage-only hand-over.
+	SourceMemoryCell uint64 `protobuf:"varint,4,opt,name=source_memory_cell,json=sourceMemoryCell,proto3" json:"source_memory_cell,omitempty"`
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *CellHandover) Reset() {
+	*x = CellHandover{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[129]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CellHandover) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CellHandover) ProtoMessage() {}
+
+func (x *CellHandover) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[129]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CellHandover.ProtoReflect.Descriptor instead.
+func (*CellHandover) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{129}
+}
+
+func (x *CellHandover) GetSecret() []byte {
+	if x != nil {
+		return x.Secret
+	}
+	return nil
+}
+
+func (x *CellHandover) GetTenant() uint64 {
+	if x != nil {
+		return x.Tenant
+	}
+	return 0
+}
+
+func (x *CellHandover) GetCells() []*HandoverCell {
+	if x != nil {
+		return x.Cells
+	}
+	return nil
+}
+
+func (x *CellHandover) GetSourceMemoryCell() uint64 {
+	if x != nil {
+		return x.SourceMemoryCell
+	}
+	return 0
+}
+
+type HandoverCell struct {
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Cell        uint64                 `protobuf:"varint,1,opt,name=cell,proto3" json:"cell,omitempty"`
+	SourceToken uint64                 `protobuf:"varint,2,opt,name=source_token,json=sourceToken,proto3" json:"source_token,omitempty"`
+	TargetToken uint64                 `protobuf:"varint,3,opt,name=target_token,json=targetToken,proto3" json:"target_token,omitempty"`
+	// Destination durable disk's UUIDv7 (16 bytes). Empty for Ordered.
+	TargetWal []byte `protobuf:"bytes,4,opt,name=target_wal,json=targetWal,proto3" json:"target_wal,omitempty"`
+	// QuiesceCellHandover's commit for a live writer, zero for an idle cell.
+	Committed uint64 `protobuf:"varint,5,opt,name=committed,proto3" json:"committed,omitempty"`
+	// The live writer's taking. Forward it even for a writer with zero commits.
+	WriterEpoch uint64 `protobuf:"varint,6,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	// Source host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+	// Non-zero selects ephemeral mode (source_token == 0, target_token == 0, target_wal empty).
+	SourceIncarnation uint64 `protobuf:"varint,7,opt,name=source_incarnation,json=sourceIncarnation,proto3" json:"source_incarnation,omitempty"`
+	// Destination host incarnation for an ephemeral or promoting cell hand-over (storage v11).
+	TargetIncarnation uint64 `protobuf:"varint,8,opt,name=target_incarnation,json=targetIncarnation,proto3" json:"target_incarnation,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *HandoverCell) Reset() {
+	*x = HandoverCell{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[130]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *HandoverCell) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*HandoverCell) ProtoMessage() {}
+
+func (x *HandoverCell) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[130]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use HandoverCell.ProtoReflect.Descriptor instead.
+func (*HandoverCell) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{130}
+}
+
+func (x *HandoverCell) GetCell() uint64 {
+	if x != nil {
+		return x.Cell
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetSourceToken() uint64 {
+	if x != nil {
+		return x.SourceToken
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetTargetToken() uint64 {
+	if x != nil {
+		return x.TargetToken
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetTargetWal() []byte {
+	if x != nil {
+		return x.TargetWal
+	}
+	return nil
+}
+
+func (x *HandoverCell) GetCommitted() uint64 {
+	if x != nil {
+		return x.Committed
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetSourceIncarnation() uint64 {
+	if x != nil {
+		return x.SourceIncarnation
+	}
+	return 0
+}
+
+func (x *HandoverCell) GetTargetIncarnation() uint64 {
+	if x != nil {
+		return x.TargetIncarnation
+	}
+	return 0
+}
+
+type AllowCellPreCopyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Plan          *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AllowCellPreCopyRequest) Reset() {
+	*x = AllowCellPreCopyRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[131]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AllowCellPreCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AllowCellPreCopyRequest) ProtoMessage() {}
+
+func (x *AllowCellPreCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[131]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AllowCellPreCopyRequest.ProtoReflect.Descriptor instead.
+func (*AllowCellPreCopyRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{131}
+}
+
+func (x *AllowCellPreCopyRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+type AllowCellPreCopyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AllowCellPreCopyResponse) Reset() {
+	*x = AllowCellPreCopyResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[132]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AllowCellPreCopyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AllowCellPreCopyResponse) ProtoMessage() {}
+
+func (x *AllowCellPreCopyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[132]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AllowCellPreCopyResponse.ProtoReflect.Descriptor instead.
+func (*AllowCellPreCopyResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{132}
+}
+
+type CancelCellPreCopyRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Plan          *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelCellPreCopyRequest) Reset() {
+	*x = CancelCellPreCopyRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[133]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelCellPreCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelCellPreCopyRequest) ProtoMessage() {}
+
+func (x *CancelCellPreCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[133]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelCellPreCopyRequest.ProtoReflect.Descriptor instead.
+func (*CancelCellPreCopyRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{133}
+}
+
+func (x *CancelCellPreCopyRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+type CancelCellPreCopyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *CancelCellPreCopyResponse) Reset() {
+	*x = CancelCellPreCopyResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[134]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *CancelCellPreCopyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*CancelCellPreCopyResponse) ProtoMessage() {}
+
+func (x *CancelCellPreCopyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[134]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use CancelCellPreCopyResponse.ProtoReflect.Descriptor instead.
+func (*CancelCellPreCopyResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{134}
+}
+
+type PreCopyCellHandoverRequest struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Plan           *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	Peer           string                 `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"`                                              // source
+	MaxRounds      uint32                 `protobuf:"varint,3,opt,name=max_rounds,json=maxRounds,proto3" json:"max_rounds,omitempty"`                  // 1..16
+	StopBelowBytes uint64                 `protobuf:"varint,4,opt,name=stop_below_bytes,json=stopBelowBytes,proto3" json:"stop_below_bytes,omitempty"` // stop after a round sends at most this many bytes
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *PreCopyCellHandoverRequest) Reset() {
+	*x = PreCopyCellHandoverRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[135]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreCopyCellHandoverRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreCopyCellHandoverRequest) ProtoMessage() {}
+
+func (x *PreCopyCellHandoverRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[135]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreCopyCellHandoverRequest.ProtoReflect.Descriptor instead.
+func (*PreCopyCellHandoverRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{135}
+}
+
+func (x *PreCopyCellHandoverRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+func (x *PreCopyCellHandoverRequest) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+func (x *PreCopyCellHandoverRequest) GetMaxRounds() uint32 {
+	if x != nil {
+		return x.MaxRounds
+	}
+	return 0
+}
+
+func (x *PreCopyCellHandoverRequest) GetStopBelowBytes() uint64 {
+	if x != nil {
+		return x.StopBelowBytes
+	}
+	return 0
+}
+
+type PreCopyCellHandoverResponse struct {
+	state            protoimpl.MessageState `protogen:"open.v1"`
+	Rounds           uint32                 `protobuf:"varint,1,opt,name=rounds,proto3" json:"rounds,omitempty"`
+	TransferredBytes uint64                 `protobuf:"varint,2,opt,name=transferred_bytes,json=transferredBytes,proto3" json:"transferred_bytes,omitempty"` // total payload over all rounds
+	LastRoundBytes   uint64                 `protobuf:"varint,3,opt,name=last_round_bytes,json=lastRoundBytes,proto3" json:"last_round_bytes,omitempty"`     // new or changed payload in the last round
+	ReusedBytes      uint64                 `protobuf:"varint,4,opt,name=reused_bytes,json=reusedBytes,proto3" json:"reused_bytes,omitempty"`                // payload reused in the last round
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *PreCopyCellHandoverResponse) Reset() {
+	*x = PreCopyCellHandoverResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[136]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *PreCopyCellHandoverResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*PreCopyCellHandoverResponse) ProtoMessage() {}
+
+func (x *PreCopyCellHandoverResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[136]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use PreCopyCellHandoverResponse.ProtoReflect.Descriptor instead.
+func (*PreCopyCellHandoverResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{136}
+}
+
+func (x *PreCopyCellHandoverResponse) GetRounds() uint32 {
+	if x != nil {
+		return x.Rounds
+	}
+	return 0
+}
+
+func (x *PreCopyCellHandoverResponse) GetTransferredBytes() uint64 {
+	if x != nil {
+		return x.TransferredBytes
+	}
+	return 0
+}
+
+func (x *PreCopyCellHandoverResponse) GetLastRoundBytes() uint64 {
+	if x != nil {
+		return x.LastRoundBytes
+	}
+	return 0
+}
+
+func (x *PreCopyCellHandoverResponse) GetReusedBytes() uint64 {
+	if x != nil {
+		return x.ReusedBytes
+	}
+	return 0
+}
+
+type QuiesceCellHandoverRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Tenant        uint64                 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Cell          uint64                 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
+	SourceToken   uint64                 `protobuf:"varint,3,opt,name=source_token,json=sourceToken,proto3" json:"source_token,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuiesceCellHandoverRequest) Reset() {
+	*x = QuiesceCellHandoverRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[137]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuiesceCellHandoverRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuiesceCellHandoverRequest) ProtoMessage() {}
+
+func (x *QuiesceCellHandoverRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[137]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuiesceCellHandoverRequest.ProtoReflect.Descriptor instead.
+func (*QuiesceCellHandoverRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{137}
+}
+
+func (x *QuiesceCellHandoverRequest) GetTenant() uint64 {
+	if x != nil {
+		return x.Tenant
+	}
+	return 0
+}
+
+func (x *QuiesceCellHandoverRequest) GetCell() uint64 {
+	if x != nil {
+		return x.Cell
+	}
+	return 0
+}
+
+func (x *QuiesceCellHandoverRequest) GetSourceToken() uint64 {
+	if x != nil {
+		return x.SourceToken
+	}
+	return 0
+}
+
+type QuiesceCellHandoverResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Committed     uint64                 `protobuf:"varint,1,opt,name=committed,proto3" json:"committed,omitempty"`
+	WriterEpoch   uint64                 `protobuf:"varint,2,opt,name=writer_epoch,json=writerEpoch,proto3" json:"writer_epoch,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *QuiesceCellHandoverResponse) Reset() {
+	*x = QuiesceCellHandoverResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[138]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *QuiesceCellHandoverResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*QuiesceCellHandoverResponse) ProtoMessage() {}
+
+func (x *QuiesceCellHandoverResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[138]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use QuiesceCellHandoverResponse.ProtoReflect.Descriptor instead.
+func (*QuiesceCellHandoverResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{138}
+}
+
+func (x *QuiesceCellHandoverResponse) GetCommitted() uint64 {
+	if x != nil {
+		return x.Committed
+	}
+	return 0
+}
+
+func (x *QuiesceCellHandoverResponse) GetWriterEpoch() uint64 {
+	if x != nil {
+		return x.WriterEpoch
+	}
+	return 0
+}
+
+type StartCellHandoverRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Plan          *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	Transfer      []byte                 `protobuf:"bytes,2,opt,name=transfer,proto3" json:"transfer,omitempty"` // Bind to this VM's StartMemoryPostCopy ticket for host retirement.
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartCellHandoverRequest) Reset() {
+	*x = StartCellHandoverRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[139]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartCellHandoverRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartCellHandoverRequest) ProtoMessage() {}
+
+func (x *StartCellHandoverRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[139]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartCellHandoverRequest.ProtoReflect.Descriptor instead.
+func (*StartCellHandoverRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{139}
+}
+
+func (x *StartCellHandoverRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+func (x *StartCellHandoverRequest) GetTransfer() []byte {
+	if x != nil {
+		return x.Transfer
+	}
+	return nil
+}
+
+type StartCellHandoverResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Digests       [][]byte               `protobuf:"bytes,1,rep,name=digests,proto3" json:"digests,omitempty"` // SHA-256 in plan order, forward over the control plane
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *StartCellHandoverResponse) Reset() {
+	*x = StartCellHandoverResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[140]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *StartCellHandoverResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*StartCellHandoverResponse) ProtoMessage() {}
+
+func (x *StartCellHandoverResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[140]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use StartCellHandoverResponse.ProtoReflect.Descriptor instead.
+func (*StartCellHandoverResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{140}
+}
+
+func (x *StartCellHandoverResponse) GetDigests() [][]byte {
+	if x != nil {
+		return x.Digests
+	}
+	return nil
+}
+
+type ReceiveCellHandoverRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Plan          *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	Peer          string                 `protobuf:"bytes,2,opt,name=peer,proto3" json:"peer,omitempty"` // source
+	Digests       [][]byte               `protobuf:"bytes,3,rep,name=digests,proto3" json:"digests,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ReceiveCellHandoverRequest) Reset() {
+	*x = ReceiveCellHandoverRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[141]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReceiveCellHandoverRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReceiveCellHandoverRequest) ProtoMessage() {}
+
+func (x *ReceiveCellHandoverRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[141]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReceiveCellHandoverRequest.ProtoReflect.Descriptor instead.
+func (*ReceiveCellHandoverRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{141}
+}
+
+func (x *ReceiveCellHandoverRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+func (x *ReceiveCellHandoverRequest) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+func (x *ReceiveCellHandoverRequest) GetDigests() [][]byte {
+	if x != nil {
+		return x.Digests
+	}
+	return nil
+}
+
+type ReceiveCellHandoverResponse struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Binds completion to the plan and the exact file digests.
+	Receipt          []byte `protobuf:"bytes,1,opt,name=receipt,proto3" json:"receipt,omitempty"`
+	TransferredBytes uint64 `protobuf:"varint,2,opt,name=transferred_bytes,json=transferredBytes,proto3" json:"transferred_bytes,omitempty"` // payload pulled by this call
+	ReusedBytes      uint64 `protobuf:"varint,3,opt,name=reused_bytes,json=reusedBytes,proto3" json:"reused_bytes,omitempty"`                // payload supplied by pre-copy during this call
+	unknownFields    protoimpl.UnknownFields
+	sizeCache        protoimpl.SizeCache
+}
+
+func (x *ReceiveCellHandoverResponse) Reset() {
+	*x = ReceiveCellHandoverResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[142]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ReceiveCellHandoverResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ReceiveCellHandoverResponse) ProtoMessage() {}
+
+func (x *ReceiveCellHandoverResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[142]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ReceiveCellHandoverResponse.ProtoReflect.Descriptor instead.
+func (*ReceiveCellHandoverResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{142}
+}
+
+func (x *ReceiveCellHandoverResponse) GetReceipt() []byte {
+	if x != nil {
+		return x.Receipt
+	}
+	return nil
+}
+
+func (x *ReceiveCellHandoverResponse) GetTransferredBytes() uint64 {
+	if x != nil {
+		return x.TransferredBytes
+	}
+	return 0
+}
+
+func (x *ReceiveCellHandoverResponse) GetReusedBytes() uint64 {
+	if x != nil {
+		return x.ReusedBytes
+	}
+	return 0
+}
+
+type AbortCellHandoverRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Plan          *CellHandover          `protobuf:"bytes,1,opt,name=plan,proto3" json:"plan,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbortCellHandoverRequest) Reset() {
+	*x = AbortCellHandoverRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[143]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbortCellHandoverRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbortCellHandoverRequest) ProtoMessage() {}
+
+func (x *AbortCellHandoverRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[143]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbortCellHandoverRequest.ProtoReflect.Descriptor instead.
+func (*AbortCellHandoverRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{143}
+}
+
+func (x *AbortCellHandoverRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+type AbortCellHandoverResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AbortCellHandoverResponse) Reset() {
+	*x = AbortCellHandoverResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[144]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AbortCellHandoverResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AbortCellHandoverResponse) ProtoMessage() {}
+
+func (x *AbortCellHandoverResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[144]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AbortCellHandoverResponse.ProtoReflect.Descriptor instead.
+func (*AbortCellHandoverResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{144}
+}
+
+// One VM in a host drain. The manager inventories its writable disk and
+// SQLite cells in plan, under the same tenant as the source memory cell.
+// Fence scheduling and finish any separate ephemeral hand-overs first.
+type FinishVmMigrationRequest struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Transfer      []byte                 `protobuf:"bytes,1,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	Receiver      []byte                 `protobuf:"bytes,2,opt,name=receiver,proto3" json:"receiver,omitempty"`
+	Plan          *CellHandover          `protobuf:"bytes,3,opt,name=plan,proto3" json:"plan,omitempty"`
+	Peer          string                 `protobuf:"bytes,4,opt,name=peer,proto3" json:"peer,omitempty"`       // destination
+	Receipt       []byte                 `protobuf:"bytes,5,opt,name=receipt,proto3" json:"receipt,omitempty"` // from ReceiveCellHandover
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FinishVmMigrationRequest) Reset() {
+	*x = FinishVmMigrationRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[145]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FinishVmMigrationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FinishVmMigrationRequest) ProtoMessage() {}
+
+func (x *FinishVmMigrationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[145]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FinishVmMigrationRequest.ProtoReflect.Descriptor instead.
+func (*FinishVmMigrationRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{145}
+}
+
+func (x *FinishVmMigrationRequest) GetTransfer() []byte {
+	if x != nil {
+		return x.Transfer
+	}
+	return nil
+}
+
+func (x *FinishVmMigrationRequest) GetReceiver() []byte {
+	if x != nil {
+		return x.Receiver
+	}
+	return nil
+}
+
+func (x *FinishVmMigrationRequest) GetPlan() *CellHandover {
+	if x != nil {
+		return x.Plan
+	}
+	return nil
+}
+
+func (x *FinishVmMigrationRequest) GetPeer() string {
+	if x != nil {
+		return x.Peer
+	}
+	return ""
+}
+
+func (x *FinishVmMigrationRequest) GetReceipt() []byte {
+	if x != nil {
+		return x.Receipt
+	}
+	return nil
+}
+
+type FinishVmMigrationResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FinishVmMigrationResponse) Reset() {
+	*x = FinishVmMigrationResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[146]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FinishVmMigrationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FinishVmMigrationResponse) ProtoMessage() {}
+
+func (x *FinishVmMigrationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[146]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FinishVmMigrationResponse.ProtoReflect.Descriptor instead.
+func (*FinishVmMigrationResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{146}
+}
+
+type FinishHostMigrationRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// Exactly one StartMemoryPostCopy ticket per completed VM, in any order.
+	Transfers     [][]byte `protobuf:"bytes,2,rep,name=transfers,proto3" json:"transfers,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FinishHostMigrationRequest) Reset() {
+	*x = FinishHostMigrationRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[147]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FinishHostMigrationRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FinishHostMigrationRequest) ProtoMessage() {}
+
+func (x *FinishHostMigrationRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[147]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FinishHostMigrationRequest.ProtoReflect.Descriptor instead.
+func (*FinishHostMigrationRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{147}
+}
+
+func (x *FinishHostMigrationRequest) GetTransfers() [][]byte {
+	if x != nil {
+		return x.Transfers
+	}
+	return nil
+}
+
+type FinishHostMigrationResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *FinishHostMigrationResponse) Reset() {
+	*x = FinishHostMigrationResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[148]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *FinishHostMigrationResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*FinishHostMigrationResponse) ProtoMessage() {}
+
+func (x *FinishHostMigrationResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[148]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use FinishHostMigrationResponse.ProtoReflect.Descriptor instead.
+func (*FinishHostMigrationResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{148}
+}
+
+type EndMemoryPostCopyRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// The source memory cell and the transfer to revoke.
+	Tenant        uint64 `protobuf:"varint,1,opt,name=tenant,proto3" json:"tenant,omitempty"`
+	Cell          uint64 `protobuf:"varint,2,opt,name=cell,proto3" json:"cell,omitempty"`
+	Transfer      []byte `protobuf:"bytes,3,opt,name=transfer,proto3" json:"transfer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndMemoryPostCopyRequest) Reset() {
+	*x = EndMemoryPostCopyRequest{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[149]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndMemoryPostCopyRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndMemoryPostCopyRequest) ProtoMessage() {}
+
+func (x *EndMemoryPostCopyRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[149]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndMemoryPostCopyRequest.ProtoReflect.Descriptor instead.
+func (*EndMemoryPostCopyRequest) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{149}
+}
+
+func (x *EndMemoryPostCopyRequest) GetTenant() uint64 {
+	if x != nil {
+		return x.Tenant
+	}
+	return 0
+}
+
+func (x *EndMemoryPostCopyRequest) GetCell() uint64 {
+	if x != nil {
+		return x.Cell
+	}
+	return 0
+}
+
+func (x *EndMemoryPostCopyRequest) GetTransfer() []byte {
+	if x != nil {
+		return x.Transfer
+	}
+	return nil
+}
+
+type EndMemoryPostCopyResponse struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *EndMemoryPostCopyResponse) Reset() {
+	*x = EndMemoryPostCopyResponse{}
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[150]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *EndMemoryPostCopyResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*EndMemoryPostCopyResponse) ProtoMessage() {}
+
+func (x *EndMemoryPostCopyResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[150]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use EndMemoryPostCopyResponse.ProtoReflect.Descriptor instead.
+func (*EndMemoryPostCopyResponse) Descriptor() ([]byte, []int) {
+	return file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP(), []int{150}
+}
+
 var File_cladefs_cladefsd_v1_cladefsd_proto protoreflect.FileDescriptor
 
 const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\n" +
-	"\"cladefs/cladefsd/v1/cladefsd.proto\x12\x13cladefs.cladefsd.v1\"X\n" +
-	"\x10MountDiskRequest\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x04R\aversion\"?\n" +
-	"\x11MountDiskResponse\x12\x16\n" +
-	"\x06device\x18\x01 \x01(\tR\x06device\x12\x12\n" +
-	"\x04size\x18\x02 \x01(\x04R\x04size\"p\n" +
-	"\x12UnmountDiskRequest\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x04R\aversion\x12\x14\n" +
-	"\x05force\x18\x04 \x01(\bR\x05force\"\x15\n" +
-	"\x13UnmountDiskResponse\"\x19\n" +
-	"\x17ListMountedDisksRequest\"R\n" +
-	"\x18ListMountedDisksResponse\x126\n" +
-	"\x05disks\x18\x01 \x03(\v2 .cladefs.cladefsd.v1.MountedDiskR\x05disks\"\xcc\x01\n" +
-	"\vMountedDisk\x12\x16\n" +
-	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
-	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +
-	"\aversion\x18\x03 \x01(\x04R\aversion\x12\x16\n" +
-	"\x06device\x18\x04 \x01(\tR\x06device\x12\x12\n" +
-	"\x04size\x18\x05 \x01(\x04R\x04size\x12\x14\n" +
-	"\x05reads\x18\x06 \x01(\x04R\x05reads\x12\x1d\n" +
-	"\n" +
-	"bytes_read\x18\a \x01(\x04R\tbytesRead\x12\x16\n" +
-	"\x06errors\x18\b \x01(\x04R\x06errors\"\x94\x01\n" +
+	"\"cladefs/cladefsd/v1/cladefsd.proto\x12\x13cladefs.cladefsd.v1\"\x94\x01\n" +
 	"\x0eServe9pRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x18\n" +
@@ -9229,10 +10235,11 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x14SetDiskWeightRequest\x12\x16\n" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x16\n" +
 	"\x06weight\x18\x02 \x01(\x04R\x06weight\"\x17\n" +
-	"\x15SetDiskWeightResponse\"<\n" +
+	"\x15SetDiskWeightResponse\"P\n" +
 	"\fPeerEndpoint\x12\x18\n" +
 	"\aaddress\x18\x01 \x01(\tR\aaddress\x12\x12\n" +
-	"\x04site\x18\x02 \x01(\tR\x04site\"\x88\x01\n" +
+	"\x04site\x18\x02 \x01(\tR\x04site\x12\x12\n" +
+	"\x04zone\x18\x03 \x01(\tR\x04zone\"\x88\x01\n" +
 	"\x0fSetPeersRequest\x12\x1c\n" +
 	"\taddresses\x18\x01 \x03(\tR\taddresses\x12;\n" +
 	"\x05peers\x18\x02 \x03(\v2!.cladefs.cladefsd.v1.PeerEndpointB\x02\x18\x01R\x05peers\x12\x1a\n" +
@@ -9340,7 +10347,92 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
 	"\x04cell\x18\x02 \x01(\x04R\x04cell\"?\n" +
 	"\x18GetCellDiskUsageResponse\x12#\n" +
-	"\rcharged_bytes\x18\x01 \x01(\x04R\fchargedBytes*j\n" +
+	"\rcharged_bytes\x18\x01 \x01(\x04R\fchargedBytes\"H\n" +
+	"\x1aStartMemoryPostCopyRequest\x12\x16\n" +
+	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
+	"\x04cell\x18\x02 \x01(\x04R\x04cell\"9\n" +
+	"\x1bStartMemoryPostCopyResponse\x12\x1a\n" +
+	"\btransfer\x18\x01 \x01(\fR\btransfer\"\x8d\x01\n" +
+	"\x1aServePostCopyMemoryRequest\x12?\n" +
+	"\x06target\x18\x01 \x01(\v2'.cladefs.cladefsd.v1.ServeMemoryRequestR\x06target\x12\x12\n" +
+	"\x04peer\x18\x02 \x01(\tR\x04peer\x12\x1a\n" +
+	"\btransfer\x18\x03 \x01(\fR\btransfer\"c\n" +
+	"\x19WaitMemoryPostCopyRequest\x12\x16\n" +
+	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
+	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x1a\n" +
+	"\btransfer\x18\x03 \x01(\fR\btransfer\"8\n" +
+	"\x1aWaitMemoryPostCopyResponse\x12\x1a\n" +
+	"\breceiver\x18\x01 \x01(\fR\breceiver\"\xa5\x01\n" +
+	"\fCellHandover\x12\x16\n" +
+	"\x06secret\x18\x01 \x01(\fR\x06secret\x12\x16\n" +
+	"\x06tenant\x18\x02 \x01(\x04R\x06tenant\x127\n" +
+	"\x05cells\x18\x03 \x03(\v2!.cladefs.cladefsd.v1.HandoverCellR\x05cells\x12,\n" +
+	"\x12source_memory_cell\x18\x04 \x01(\x04R\x10sourceMemoryCell\"\xa6\x02\n" +
+	"\fHandoverCell\x12\x12\n" +
+	"\x04cell\x18\x01 \x01(\x04R\x04cell\x12!\n" +
+	"\fsource_token\x18\x02 \x01(\x04R\vsourceToken\x12!\n" +
+	"\ftarget_token\x18\x03 \x01(\x04R\vtargetToken\x12\x1d\n" +
+	"\n" +
+	"target_wal\x18\x04 \x01(\fR\ttargetWal\x12\x1c\n" +
+	"\tcommitted\x18\x05 \x01(\x04R\tcommitted\x12!\n" +
+	"\fwriter_epoch\x18\x06 \x01(\x04R\vwriterEpoch\x12-\n" +
+	"\x12source_incarnation\x18\a \x01(\x04R\x11sourceIncarnation\x12-\n" +
+	"\x12target_incarnation\x18\b \x01(\x04R\x11targetIncarnation\"P\n" +
+	"\x17AllowCellPreCopyRequest\x125\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\"\x1a\n" +
+	"\x18AllowCellPreCopyResponse\"Q\n" +
+	"\x18CancelCellPreCopyRequest\x125\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\"\x1b\n" +
+	"\x19CancelCellPreCopyResponse\"\xb0\x01\n" +
+	"\x1aPreCopyCellHandoverRequest\x125\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x12\n" +
+	"\x04peer\x18\x02 \x01(\tR\x04peer\x12\x1d\n" +
+	"\n" +
+	"max_rounds\x18\x03 \x01(\rR\tmaxRounds\x12(\n" +
+	"\x10stop_below_bytes\x18\x04 \x01(\x04R\x0estopBelowBytes\"\xaf\x01\n" +
+	"\x1bPreCopyCellHandoverResponse\x12\x16\n" +
+	"\x06rounds\x18\x01 \x01(\rR\x06rounds\x12+\n" +
+	"\x11transferred_bytes\x18\x02 \x01(\x04R\x10transferredBytes\x12(\n" +
+	"\x10last_round_bytes\x18\x03 \x01(\x04R\x0elastRoundBytes\x12!\n" +
+	"\freused_bytes\x18\x04 \x01(\x04R\vreusedBytes\"k\n" +
+	"\x1aQuiesceCellHandoverRequest\x12\x16\n" +
+	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
+	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12!\n" +
+	"\fsource_token\x18\x03 \x01(\x04R\vsourceToken\"^\n" +
+	"\x1bQuiesceCellHandoverResponse\x12\x1c\n" +
+	"\tcommitted\x18\x01 \x01(\x04R\tcommitted\x12!\n" +
+	"\fwriter_epoch\x18\x02 \x01(\x04R\vwriterEpoch\"m\n" +
+	"\x18StartCellHandoverRequest\x125\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x1a\n" +
+	"\btransfer\x18\x02 \x01(\fR\btransfer\"5\n" +
+	"\x19StartCellHandoverResponse\x12\x18\n" +
+	"\adigests\x18\x01 \x03(\fR\adigests\"\x81\x01\n" +
+	"\x1aReceiveCellHandoverRequest\x125\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x12\n" +
+	"\x04peer\x18\x02 \x01(\tR\x04peer\x12\x18\n" +
+	"\adigests\x18\x03 \x03(\fR\adigests\"\x87\x01\n" +
+	"\x1bReceiveCellHandoverResponse\x12\x18\n" +
+	"\areceipt\x18\x01 \x01(\fR\areceipt\x12+\n" +
+	"\x11transferred_bytes\x18\x02 \x01(\x04R\x10transferredBytes\x12!\n" +
+	"\freused_bytes\x18\x03 \x01(\x04R\vreusedBytes\"Q\n" +
+	"\x18AbortCellHandoverRequest\x125\n" +
+	"\x04plan\x18\x01 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\"\x1b\n" +
+	"\x19AbortCellHandoverResponse\"\xb7\x01\n" +
+	"\x18FinishVmMigrationRequest\x12\x1a\n" +
+	"\btransfer\x18\x01 \x01(\fR\btransfer\x12\x1a\n" +
+	"\breceiver\x18\x02 \x01(\fR\breceiver\x125\n" +
+	"\x04plan\x18\x03 \x01(\v2!.cladefs.cladefsd.v1.CellHandoverR\x04plan\x12\x12\n" +
+	"\x04peer\x18\x04 \x01(\tR\x04peer\x12\x18\n" +
+	"\areceipt\x18\x05 \x01(\fR\areceipt\"\x1b\n" +
+	"\x19FinishVmMigrationResponse\"@\n" +
+	"\x1aFinishHostMigrationRequest\x12\x1c\n" +
+	"\ttransfers\x18\x02 \x03(\fR\ttransfersJ\x04\b\x01\x10\x02\"\x1d\n" +
+	"\x1bFinishHostMigrationResponse\"b\n" +
+	"\x18EndMemoryPostCopyRequest\x12\x16\n" +
+	"\x06tenant\x18\x01 \x01(\x04R\x06tenant\x12\x12\n" +
+	"\x04cell\x18\x02 \x01(\x04R\x04cell\x12\x1a\n" +
+	"\btransfer\x18\x03 \x01(\fR\btransfer\"\x1b\n" +
+	"\x19EndMemoryPostCopyResponse*j\n" +
 	"\x11DiskPlacementMode\x12\x1d\n" +
 	"\x19DISK_PLACEMENT_READ_WRITE\x10\x00\x12\x18\n" +
 	"\x14DISK_PLACEMENT_DRAIN\x10\x01\x12\x1c\n" +
@@ -9364,7 +10456,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x16IMPORT_FILESYSTEM_FXFS\x10\x00\x1a\x02\b\x01\x12\x1a\n" +
 	"\x16IMPORT_FILESYSTEM_EXT4\x10\x01\x12\x19\n" +
 	"\x15IMPORT_FILESYSTEM_XFS\x10\x02\x12\x19\n" +
-	"\x15IMPORT_FILESYSTEM_RAW\x10\x032\xb5.\n" +
+	"\x15IMPORT_FILESYSTEM_RAW\x10\x032\x868\n" +
 	"\bCladefsd\x12]\n" +
 	"\n" +
 	"CreateCell\x12&.cladefs.cladefsd.v1.CreateCellRequest\x1a'.cladefs.cladefsd.v1.CreateCellResponse\x12`\n" +
@@ -9372,7 +10464,20 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\fImportMemory\x12(.cladefs.cladefsd.v1.ImportMemoryRequest\x1a).cladefs.cladefsd.v1.ImportMemoryResponse\x12W\n" +
 	"\bForkCell\x12$.cladefs.cladefsd.v1.ForkCellRequest\x1a%.cladefs.cladefsd.v1.ForkCellResponse\x12`\n" +
 	"\vWarmVersion\x12'.cladefs.cladefsd.v1.WarmVersionRequest\x1a(.cladefs.cladefsd.v1.WarmVersionResponse\x12`\n" +
-	"\vServeMemory\x12'.cladefs.cladefsd.v1.ServeMemoryRequest\x1a(.cladefs.cladefsd.v1.ServeMemoryResponse\x12]\n" +
+	"\vServeMemory\x12'.cladefs.cladefsd.v1.ServeMemoryRequest\x1a(.cladefs.cladefsd.v1.ServeMemoryResponse\x12x\n" +
+	"\x13StartMemoryPostCopy\x12/.cladefs.cladefsd.v1.StartMemoryPostCopyRequest\x1a0.cladefs.cladefsd.v1.StartMemoryPostCopyResponse\x12p\n" +
+	"\x13ServePostCopyMemory\x12/.cladefs.cladefsd.v1.ServePostCopyMemoryRequest\x1a(.cladefs.cladefsd.v1.ServeMemoryResponse\x12u\n" +
+	"\x12WaitMemoryPostCopy\x12..cladefs.cladefsd.v1.WaitMemoryPostCopyRequest\x1a/.cladefs.cladefsd.v1.WaitMemoryPostCopyResponse\x12o\n" +
+	"\x10AllowCellPreCopy\x12,.cladefs.cladefsd.v1.AllowCellPreCopyRequest\x1a-.cladefs.cladefsd.v1.AllowCellPreCopyResponse\x12r\n" +
+	"\x11CancelCellPreCopy\x12-.cladefs.cladefsd.v1.CancelCellPreCopyRequest\x1a..cladefs.cladefsd.v1.CancelCellPreCopyResponse\x12x\n" +
+	"\x13PreCopyCellHandover\x12/.cladefs.cladefsd.v1.PreCopyCellHandoverRequest\x1a0.cladefs.cladefsd.v1.PreCopyCellHandoverResponse\x12x\n" +
+	"\x13QuiesceCellHandover\x12/.cladefs.cladefsd.v1.QuiesceCellHandoverRequest\x1a0.cladefs.cladefsd.v1.QuiesceCellHandoverResponse\x12r\n" +
+	"\x11StartCellHandover\x12-.cladefs.cladefsd.v1.StartCellHandoverRequest\x1a..cladefs.cladefsd.v1.StartCellHandoverResponse\x12x\n" +
+	"\x13ReceiveCellHandover\x12/.cladefs.cladefsd.v1.ReceiveCellHandoverRequest\x1a0.cladefs.cladefsd.v1.ReceiveCellHandoverResponse\x12r\n" +
+	"\x11AbortCellHandover\x12-.cladefs.cladefsd.v1.AbortCellHandoverRequest\x1a..cladefs.cladefsd.v1.AbortCellHandoverResponse\x12r\n" +
+	"\x11FinishVmMigration\x12-.cladefs.cladefsd.v1.FinishVmMigrationRequest\x1a..cladefs.cladefsd.v1.FinishVmMigrationResponse\x12x\n" +
+	"\x13FinishHostMigration\x12/.cladefs.cladefsd.v1.FinishHostMigrationRequest\x1a0.cladefs.cladefsd.v1.FinishHostMigrationResponse\x12r\n" +
+	"\x11EndMemoryPostCopy\x12-.cladefs.cladefsd.v1.EndMemoryPostCopyRequest\x1a..cladefs.cladefsd.v1.EndMemoryPostCopyResponse\x12]\n" +
 	"\n" +
 	"DeleteCell\x12&.cladefs.cladefsd.v1.DeleteCellRequest\x1a'.cladefs.cladefsd.v1.DeleteCellResponse\x12W\n" +
 	"\bDropCell\x12$.cladefs.cladefsd.v1.DropCellRequest\x1a%.cladefs.cladefsd.v1.DropCellResponse\x12]\n" +
@@ -9416,10 +10521,7 @@ const file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc = "" +
 	"\x15WaitEphemeralHandOver\x121.cladefs.cladefsd.v1.WaitEphemeralHandOverRequest\x1a2.cladefs.cladefsd.v1.WaitEphemeralHandOverResponse\x12\x8a\x01\n" +
 	"\x19PrepareEphemeralPromotion\x125.cladefs.cladefsd.v1.PrepareEphemeralPromotionRequest\x1a6.cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse\x12{\n" +
 	"\x14PromoteEphemeralCell\x120.cladefs.cladefsd.v1.PromoteEphemeralCellRequest\x1a1.cladefs.cladefsd.v1.PromoteEphemeralCellResponse\x12\x84\x01\n" +
-	"\x17AbortEphemeralPromotion\x123.cladefs.cladefsd.v1.AbortEphemeralPromotionRequest\x1a4.cladefs.cladefsd.v1.AbortEphemeralPromotionResponse\x12Z\n" +
-	"\tMountDisk\x12%.cladefs.cladefsd.v1.MountDiskRequest\x1a&.cladefs.cladefsd.v1.MountDiskResponse\x12`\n" +
-	"\vUnmountDisk\x12'.cladefs.cladefsd.v1.UnmountDiskRequest\x1a(.cladefs.cladefsd.v1.UnmountDiskResponse\x12o\n" +
-	"\x10ListMountedDisks\x12,.cladefs.cladefsd.v1.ListMountedDisksRequest\x1a-.cladefs.cladefsd.v1.ListMountedDisksResponse\x12T\n" +
+	"\x17AbortEphemeralPromotion\x123.cladefs.cladefsd.v1.AbortEphemeralPromotionRequest\x1a4.cladefs.cladefsd.v1.AbortEphemeralPromotionResponse\x12T\n" +
 	"\aServe9p\x12#.cladefs.cladefsd.v1.Serve9pRequest\x1a$.cladefs.cladefsd.v1.Serve9pResponse\x12Q\n" +
 	"\x06Stop9p\x12\".cladefs.cladefsd.v1.Stop9pRequest\x1a#.cladefs.cladefsd.v1.Stop9pResponse\x12f\n" +
 	"\rList9pExports\x12).cladefs.cladefsd.v1.List9pExportsRequest\x1a*.cladefs.cladefsd.v1.List9pExportsResponse\x12W\n" +
@@ -9442,315 +10544,363 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_rawDescGZIP() []byte {
 }
 
 var file_cladefs_cladefsd_v1_cladefsd_proto_enumTypes = make([]protoimpl.EnumInfo, 5)
-var file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes = make([]protoimpl.MessageInfo, 141)
+var file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes = make([]protoimpl.MessageInfo, 161)
 var file_cladefs_cladefsd_v1_cladefsd_proto_goTypes = []any{
 	(DiskPlacementMode)(0),                    // 0: cladefs.cladefsd.v1.DiskPlacementMode
 	(DiskHealthMode)(0),                       // 1: cladefs.cladefsd.v1.DiskHealthMode
 	(FsyncLevel)(0),                           // 2: cladefs.cladefsd.v1.FsyncLevel
 	(CellKind)(0),                             // 3: cladefs.cladefsd.v1.CellKind
 	(ImportFilesystem)(0),                     // 4: cladefs.cladefsd.v1.ImportFilesystem
-	(*MountDiskRequest)(nil),                  // 5: cladefs.cladefsd.v1.MountDiskRequest
-	(*MountDiskResponse)(nil),                 // 6: cladefs.cladefsd.v1.MountDiskResponse
-	(*UnmountDiskRequest)(nil),                // 7: cladefs.cladefsd.v1.UnmountDiskRequest
-	(*UnmountDiskResponse)(nil),               // 8: cladefs.cladefsd.v1.UnmountDiskResponse
-	(*ListMountedDisksRequest)(nil),           // 9: cladefs.cladefsd.v1.ListMountedDisksRequest
-	(*ListMountedDisksResponse)(nil),          // 10: cladefs.cladefsd.v1.ListMountedDisksResponse
-	(*MountedDisk)(nil),                       // 11: cladefs.cladefsd.v1.MountedDisk
-	(*Serve9PRequest)(nil),                    // 12: cladefs.cladefsd.v1.Serve9pRequest
-	(*Serve9PResponse)(nil),                   // 13: cladefs.cladefsd.v1.Serve9pResponse
-	(*Stop9PRequest)(nil),                     // 14: cladefs.cladefsd.v1.Stop9pRequest
-	(*Stop9PResponse)(nil),                    // 15: cladefs.cladefsd.v1.Stop9pResponse
-	(*List9PExportsRequest)(nil),              // 16: cladefs.cladefsd.v1.List9pExportsRequest
-	(*List9PExportsResponse)(nil),             // 17: cladefs.cladefsd.v1.List9pExportsResponse
-	(*Export9P)(nil),                          // 18: cladefs.cladefsd.v1.Export9p
-	(*ServeNfsRequest)(nil),                   // 19: cladefs.cladefsd.v1.ServeNfsRequest
-	(*ServeNfsResponse)(nil),                  // 20: cladefs.cladefsd.v1.ServeNfsResponse
-	(*StopNfsRequest)(nil),                    // 21: cladefs.cladefsd.v1.StopNfsRequest
-	(*StopNfsResponse)(nil),                   // 22: cladefs.cladefsd.v1.StopNfsResponse
-	(*ListNfsExportsRequest)(nil),             // 23: cladefs.cladefsd.v1.ListNfsExportsRequest
-	(*ListNfsExportsResponse)(nil),            // 24: cladefs.cladefsd.v1.ListNfsExportsResponse
-	(*ExportNfs)(nil),                         // 25: cladefs.cladefsd.v1.ExportNfs
-	(*MigrateEphemeralCellRequest)(nil),       // 26: cladefs.cladefsd.v1.MigrateEphemeralCellRequest
-	(*MigrateEphemeralCellResponse)(nil),      // 27: cladefs.cladefsd.v1.MigrateEphemeralCellResponse
-	(*HandOverEphemeralCellRequest)(nil),      // 28: cladefs.cladefsd.v1.HandOverEphemeralCellRequest
-	(*HandOverEphemeralCellResponse)(nil),     // 29: cladefs.cladefsd.v1.HandOverEphemeralCellResponse
-	(*AbortEphemeralMigrationRequest)(nil),    // 30: cladefs.cladefsd.v1.AbortEphemeralMigrationRequest
-	(*AbortEphemeralMigrationResponse)(nil),   // 31: cladefs.cladefsd.v1.AbortEphemeralMigrationResponse
-	(*ListDisksRequest)(nil),                  // 32: cladefs.cladefsd.v1.ListDisksRequest
-	(*ListDisksResponse)(nil),                 // 33: cladefs.cladefsd.v1.ListDisksResponse
-	(*DiskInfo)(nil),                          // 34: cladefs.cladefsd.v1.DiskInfo
-	(*SetDiskGovernanceRequest)(nil),          // 35: cladefs.cladefsd.v1.SetDiskGovernanceRequest
-	(*SetDiskGovernanceResponse)(nil),         // 36: cladefs.cladefsd.v1.SetDiskGovernanceResponse
-	(*WaitEphemeralHandOverRequest)(nil),      // 37: cladefs.cladefsd.v1.WaitEphemeralHandOverRequest
-	(*WaitEphemeralHandOverResponse)(nil),     // 38: cladefs.cladefsd.v1.WaitEphemeralHandOverResponse
-	(*DecommissionHostRequest)(nil),           // 39: cladefs.cladefsd.v1.DecommissionHostRequest
-	(*DecommissionHostResponse)(nil),          // 40: cladefs.cladefsd.v1.DecommissionHostResponse
-	(*ListEphemeralHostsRequest)(nil),         // 41: cladefs.cladefsd.v1.ListEphemeralHostsRequest
-	(*ListEphemeralHostsResponse)(nil),        // 42: cladefs.cladefsd.v1.ListEphemeralHostsResponse
-	(*EphemeralHost)(nil),                     // 43: cladefs.cladefsd.v1.EphemeralHost
-	(*CreateCellRequest)(nil),                 // 44: cladefs.cladefsd.v1.CreateCellRequest
-	(*CreateCellResponse)(nil),                // 45: cladefs.cladefsd.v1.CreateCellResponse
-	(*ImportImageRequest)(nil),                // 46: cladefs.cladefsd.v1.ImportImageRequest
-	(*ImportImageResponse)(nil),               // 47: cladefs.cladefsd.v1.ImportImageResponse
-	(*ImportMemoryRequest)(nil),               // 48: cladefs.cladefsd.v1.ImportMemoryRequest
-	(*ImportMemoryResponse)(nil),              // 49: cladefs.cladefsd.v1.ImportMemoryResponse
-	(*ForkCellRequest)(nil),                   // 50: cladefs.cladefsd.v1.ForkCellRequest
-	(*WarmVersionRequest)(nil),                // 51: cladefs.cladefsd.v1.WarmVersionRequest
-	(*WarmVersionResponse)(nil),               // 52: cladefs.cladefsd.v1.WarmVersionResponse
-	(*ServeMemoryRequest)(nil),                // 53: cladefs.cladefsd.v1.ServeMemoryRequest
-	(*ServeMemoryResponse)(nil),               // 54: cladefs.cladefsd.v1.ServeMemoryResponse
-	(*ForkCellResponse)(nil),                  // 55: cladefs.cladefsd.v1.ForkCellResponse
-	(*DeleteCellRequest)(nil),                 // 56: cladefs.cladefsd.v1.DeleteCellRequest
-	(*DeleteCellResponse)(nil),                // 57: cladefs.cladefsd.v1.DeleteCellResponse
-	(*DropCellRequest)(nil),                   // 58: cladefs.cladefsd.v1.DropCellRequest
-	(*DropCellResponse)(nil),                  // 59: cladefs.cladefsd.v1.DropCellResponse
-	(*ResizeCellRequest)(nil),                 // 60: cladefs.cladefsd.v1.ResizeCellRequest
-	(*ResizeCellResponse)(nil),                // 61: cladefs.cladefsd.v1.ResizeCellResponse
-	(*PlaceCellRequest)(nil),                  // 62: cladefs.cladefsd.v1.PlaceCellRequest
-	(*PlaceCellResponse)(nil),                 // 63: cladefs.cladefsd.v1.PlaceCellResponse
-	(*MakeVersionRequest)(nil),                // 64: cladefs.cladefsd.v1.MakeVersionRequest
-	(*MakeVersionResponse)(nil),               // 65: cladefs.cladefsd.v1.MakeVersionResponse
-	(*ListVersionsRequest)(nil),               // 66: cladefs.cladefsd.v1.ListVersionsRequest
-	(*Version)(nil),                           // 67: cladefs.cladefsd.v1.Version
-	(*ListVersionsResponse)(nil),              // 68: cladefs.cladefsd.v1.ListVersionsResponse
-	(*DropVersionsRequest)(nil),               // 69: cladefs.cladefsd.v1.DropVersionsRequest
-	(*DropVersionsResponse)(nil),              // 70: cladefs.cladefsd.v1.DropVersionsResponse
-	(*ShareVersionRequest)(nil),               // 71: cladefs.cladefsd.v1.ShareVersionRequest
-	(*ShareVersionResponse)(nil),              // 72: cladefs.cladefsd.v1.ShareVersionResponse
-	(*MakePublicRequest)(nil),                 // 73: cladefs.cladefsd.v1.MakePublicRequest
-	(*MakePublicResponse)(nil),                // 74: cladefs.cladefsd.v1.MakePublicResponse
-	(*SyncCellRequest)(nil),                   // 75: cladefs.cladefsd.v1.SyncCellRequest
-	(*SyncCellResponse)(nil),                  // 76: cladefs.cladefsd.v1.SyncCellResponse
-	(*StatCellRequest)(nil),                   // 77: cladefs.cladefsd.v1.StatCellRequest
-	(*StatCellResponse)(nil),                  // 78: cladefs.cladefsd.v1.StatCellResponse
-	(*ListCellsRequest)(nil),                  // 79: cladefs.cladefsd.v1.ListCellsRequest
-	(*ListCellsResponse)(nil),                 // 80: cladefs.cladefsd.v1.ListCellsResponse
-	(*ListedCell)(nil),                        // 81: cladefs.cladefsd.v1.ListedCell
-	(*GetCountersRequest)(nil),                // 82: cladefs.cladefsd.v1.GetCountersRequest
-	(*GetCountersResponse)(nil),               // 83: cladefs.cladefsd.v1.GetCountersResponse
-	(*GetStatsRequest)(nil),                   // 84: cladefs.cladefsd.v1.GetStatsRequest
-	(*GetStatsResponse)(nil),                  // 85: cladefs.cladefsd.v1.GetStatsResponse
-	(*VmStats)(nil),                           // 86: cladefs.cladefsd.v1.VmStats
-	(*GuestStats)(nil),                        // 87: cladefs.cladefsd.v1.GuestStats
-	(*Histogram)(nil),                         // 88: cladefs.cladefsd.v1.Histogram
-	(*ObjectStorageStats)(nil),                // 89: cladefs.cladefsd.v1.ObjectStorageStats
-	(*GrantRequest)(nil),                      // 90: cladefs.cladefsd.v1.GrantRequest
-	(*GrantResponse)(nil),                     // 91: cladefs.cladefsd.v1.GrantResponse
-	(*RevokeRequest)(nil),                     // 92: cladefs.cladefsd.v1.RevokeRequest
-	(*RevokeResponse)(nil),                    // 93: cladefs.cladefsd.v1.RevokeResponse
-	(*SetMemoryLimitRequest)(nil),             // 94: cladefs.cladefsd.v1.SetMemoryLimitRequest
-	(*SetMemoryLimitResponse)(nil),            // 95: cladefs.cladefsd.v1.SetMemoryLimitResponse
-	(*SetMemoryWeightRequest)(nil),            // 96: cladefs.cladefsd.v1.SetMemoryWeightRequest
-	(*SetMemoryWeightResponse)(nil),           // 97: cladefs.cladefsd.v1.SetMemoryWeightResponse
-	(*SetTenantInFlightRequest)(nil),          // 98: cladefs.cladefsd.v1.SetTenantInFlightRequest
-	(*SetTenantInFlightResponse)(nil),         // 99: cladefs.cladefsd.v1.SetTenantInFlightResponse
-	(*ShrinkMemoryRequest)(nil),               // 100: cladefs.cladefsd.v1.ShrinkMemoryRequest
-	(*ShrinkMemoryResponse)(nil),              // 101: cladefs.cladefsd.v1.ShrinkMemoryResponse
-	(*SetDiskLimitRequest)(nil),               // 102: cladefs.cladefsd.v1.SetDiskLimitRequest
-	(*SetDiskLimitResponse)(nil),              // 103: cladefs.cladefsd.v1.SetDiskLimitResponse
-	(*SetDiskWeightRequest)(nil),              // 104: cladefs.cladefsd.v1.SetDiskWeightRequest
-	(*SetDiskWeightResponse)(nil),             // 105: cladefs.cladefsd.v1.SetDiskWeightResponse
-	(*PeerEndpoint)(nil),                      // 106: cladefs.cladefsd.v1.PeerEndpoint
-	(*SetPeersRequest)(nil),                   // 107: cladefs.cladefsd.v1.SetPeersRequest
-	(*SetScopedPeersRequest)(nil),             // 108: cladefs.cladefsd.v1.SetScopedPeersRequest
-	(*SetPeersResponse)(nil),                  // 109: cladefs.cladefsd.v1.SetPeersResponse
-	(*GetTenantDiskRequest)(nil),              // 110: cladefs.cladefsd.v1.GetTenantDiskRequest
-	(*GetTenantDiskResponse)(nil),             // 111: cladefs.cladefsd.v1.GetTenantDiskResponse
-	(*ShredCellRequest)(nil),                  // 112: cladefs.cladefsd.v1.ShredCellRequest
-	(*ShredCellResponse)(nil),                 // 113: cladefs.cladefsd.v1.ShredCellResponse
-	(*ForgetTenantKeysRequest)(nil),           // 114: cladefs.cladefsd.v1.ForgetTenantKeysRequest
-	(*ForgetTenantKeysResponse)(nil),          // 115: cladefs.cladefsd.v1.ForgetTenantKeysResponse
-	(*ShredTenantRequest)(nil),                // 116: cladefs.cladefsd.v1.ShredTenantRequest
-	(*ShredTenantResponse)(nil),               // 117: cladefs.cladefsd.v1.ShredTenantResponse
-	(*ReloadKmsRequest)(nil),                  // 118: cladefs.cladefsd.v1.ReloadKmsRequest
-	(*ReloadKmsResponse)(nil),                 // 119: cladefs.cladefsd.v1.ReloadKmsResponse
-	(*MasterKeysReloaded)(nil),                // 120: cladefs.cladefsd.v1.MasterKeysReloaded
-	(*Forgotten)(nil),                         // 121: cladefs.cladefsd.v1.Forgotten
-	(*PrepareEphemeralPromotionRequest)(nil),  // 122: cladefs.cladefsd.v1.PrepareEphemeralPromotionRequest
-	(*PrepareEphemeralPromotionResponse)(nil), // 123: cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse
-	(*PromoteEphemeralCellRequest)(nil),       // 124: cladefs.cladefsd.v1.PromoteEphemeralCellRequest
-	(*PromoteEphemeralCellResponse)(nil),      // 125: cladefs.cladefsd.v1.PromoteEphemeralCellResponse
-	(*AbortEphemeralPromotionRequest)(nil),    // 126: cladefs.cladefsd.v1.AbortEphemeralPromotionRequest
-	(*AbortEphemeralPromotionResponse)(nil),   // 127: cladefs.cladefsd.v1.AbortEphemeralPromotionResponse
-	(*VmCellGrant)(nil),                       // 128: cladefs.cladefsd.v1.VmCellGrant
-	(*ServeVmCellsRequest)(nil),               // 129: cladefs.cladefsd.v1.ServeVmCellsRequest
-	(*ServeVmCellsResponse)(nil),              // 130: cladefs.cladefsd.v1.ServeVmCellsResponse
-	(*VerifyDiskDaxRequest)(nil),              // 131: cladefs.cladefsd.v1.VerifyDiskDaxRequest
-	(*DaxMismatchSample)(nil),                 // 132: cladefs.cladefsd.v1.DaxMismatchSample
-	(*VerifyDiskDaxResponse)(nil),             // 133: cladefs.cladefsd.v1.VerifyDiskDaxResponse
-	(*GetCellDiskUsageRequest)(nil),           // 134: cladefs.cladefsd.v1.GetCellDiskUsageRequest
-	(*GetCellDiskUsageResponse)(nil),          // 135: cladefs.cladefsd.v1.GetCellDiskUsageResponse
-	nil,                                       // 136: cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
-	nil,                                       // 137: cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
-	nil,                                       // 138: cladefs.cladefsd.v1.VmStats.CountersEntry
-	nil,                                       // 139: cladefs.cladefsd.v1.VmStats.GaugesEntry
-	nil,                                       // 140: cladefs.cladefsd.v1.VmStats.WindowEntry
-	nil,                                       // 141: cladefs.cladefsd.v1.GuestStats.CountersEntry
-	nil,                                       // 142: cladefs.cladefsd.v1.GuestStats.HistogramsEntry
-	nil,                                       // 143: cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
-	nil,                                       // 144: cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
-	nil,                                       // 145: cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
+	(*Serve9PRequest)(nil),                    // 5: cladefs.cladefsd.v1.Serve9pRequest
+	(*Serve9PResponse)(nil),                   // 6: cladefs.cladefsd.v1.Serve9pResponse
+	(*Stop9PRequest)(nil),                     // 7: cladefs.cladefsd.v1.Stop9pRequest
+	(*Stop9PResponse)(nil),                    // 8: cladefs.cladefsd.v1.Stop9pResponse
+	(*List9PExportsRequest)(nil),              // 9: cladefs.cladefsd.v1.List9pExportsRequest
+	(*List9PExportsResponse)(nil),             // 10: cladefs.cladefsd.v1.List9pExportsResponse
+	(*Export9P)(nil),                          // 11: cladefs.cladefsd.v1.Export9p
+	(*ServeNfsRequest)(nil),                   // 12: cladefs.cladefsd.v1.ServeNfsRequest
+	(*ServeNfsResponse)(nil),                  // 13: cladefs.cladefsd.v1.ServeNfsResponse
+	(*StopNfsRequest)(nil),                    // 14: cladefs.cladefsd.v1.StopNfsRequest
+	(*StopNfsResponse)(nil),                   // 15: cladefs.cladefsd.v1.StopNfsResponse
+	(*ListNfsExportsRequest)(nil),             // 16: cladefs.cladefsd.v1.ListNfsExportsRequest
+	(*ListNfsExportsResponse)(nil),            // 17: cladefs.cladefsd.v1.ListNfsExportsResponse
+	(*ExportNfs)(nil),                         // 18: cladefs.cladefsd.v1.ExportNfs
+	(*MigrateEphemeralCellRequest)(nil),       // 19: cladefs.cladefsd.v1.MigrateEphemeralCellRequest
+	(*MigrateEphemeralCellResponse)(nil),      // 20: cladefs.cladefsd.v1.MigrateEphemeralCellResponse
+	(*HandOverEphemeralCellRequest)(nil),      // 21: cladefs.cladefsd.v1.HandOverEphemeralCellRequest
+	(*HandOverEphemeralCellResponse)(nil),     // 22: cladefs.cladefsd.v1.HandOverEphemeralCellResponse
+	(*AbortEphemeralMigrationRequest)(nil),    // 23: cladefs.cladefsd.v1.AbortEphemeralMigrationRequest
+	(*AbortEphemeralMigrationResponse)(nil),   // 24: cladefs.cladefsd.v1.AbortEphemeralMigrationResponse
+	(*ListDisksRequest)(nil),                  // 25: cladefs.cladefsd.v1.ListDisksRequest
+	(*ListDisksResponse)(nil),                 // 26: cladefs.cladefsd.v1.ListDisksResponse
+	(*DiskInfo)(nil),                          // 27: cladefs.cladefsd.v1.DiskInfo
+	(*SetDiskGovernanceRequest)(nil),          // 28: cladefs.cladefsd.v1.SetDiskGovernanceRequest
+	(*SetDiskGovernanceResponse)(nil),         // 29: cladefs.cladefsd.v1.SetDiskGovernanceResponse
+	(*WaitEphemeralHandOverRequest)(nil),      // 30: cladefs.cladefsd.v1.WaitEphemeralHandOverRequest
+	(*WaitEphemeralHandOverResponse)(nil),     // 31: cladefs.cladefsd.v1.WaitEphemeralHandOverResponse
+	(*DecommissionHostRequest)(nil),           // 32: cladefs.cladefsd.v1.DecommissionHostRequest
+	(*DecommissionHostResponse)(nil),          // 33: cladefs.cladefsd.v1.DecommissionHostResponse
+	(*ListEphemeralHostsRequest)(nil),         // 34: cladefs.cladefsd.v1.ListEphemeralHostsRequest
+	(*ListEphemeralHostsResponse)(nil),        // 35: cladefs.cladefsd.v1.ListEphemeralHostsResponse
+	(*EphemeralHost)(nil),                     // 36: cladefs.cladefsd.v1.EphemeralHost
+	(*CreateCellRequest)(nil),                 // 37: cladefs.cladefsd.v1.CreateCellRequest
+	(*CreateCellResponse)(nil),                // 38: cladefs.cladefsd.v1.CreateCellResponse
+	(*ImportImageRequest)(nil),                // 39: cladefs.cladefsd.v1.ImportImageRequest
+	(*ImportImageResponse)(nil),               // 40: cladefs.cladefsd.v1.ImportImageResponse
+	(*ImportMemoryRequest)(nil),               // 41: cladefs.cladefsd.v1.ImportMemoryRequest
+	(*ImportMemoryResponse)(nil),              // 42: cladefs.cladefsd.v1.ImportMemoryResponse
+	(*ForkCellRequest)(nil),                   // 43: cladefs.cladefsd.v1.ForkCellRequest
+	(*WarmVersionRequest)(nil),                // 44: cladefs.cladefsd.v1.WarmVersionRequest
+	(*WarmVersionResponse)(nil),               // 45: cladefs.cladefsd.v1.WarmVersionResponse
+	(*ServeMemoryRequest)(nil),                // 46: cladefs.cladefsd.v1.ServeMemoryRequest
+	(*ServeMemoryResponse)(nil),               // 47: cladefs.cladefsd.v1.ServeMemoryResponse
+	(*ForkCellResponse)(nil),                  // 48: cladefs.cladefsd.v1.ForkCellResponse
+	(*DeleteCellRequest)(nil),                 // 49: cladefs.cladefsd.v1.DeleteCellRequest
+	(*DeleteCellResponse)(nil),                // 50: cladefs.cladefsd.v1.DeleteCellResponse
+	(*DropCellRequest)(nil),                   // 51: cladefs.cladefsd.v1.DropCellRequest
+	(*DropCellResponse)(nil),                  // 52: cladefs.cladefsd.v1.DropCellResponse
+	(*ResizeCellRequest)(nil),                 // 53: cladefs.cladefsd.v1.ResizeCellRequest
+	(*ResizeCellResponse)(nil),                // 54: cladefs.cladefsd.v1.ResizeCellResponse
+	(*PlaceCellRequest)(nil),                  // 55: cladefs.cladefsd.v1.PlaceCellRequest
+	(*PlaceCellResponse)(nil),                 // 56: cladefs.cladefsd.v1.PlaceCellResponse
+	(*MakeVersionRequest)(nil),                // 57: cladefs.cladefsd.v1.MakeVersionRequest
+	(*MakeVersionResponse)(nil),               // 58: cladefs.cladefsd.v1.MakeVersionResponse
+	(*ListVersionsRequest)(nil),               // 59: cladefs.cladefsd.v1.ListVersionsRequest
+	(*Version)(nil),                           // 60: cladefs.cladefsd.v1.Version
+	(*ListVersionsResponse)(nil),              // 61: cladefs.cladefsd.v1.ListVersionsResponse
+	(*DropVersionsRequest)(nil),               // 62: cladefs.cladefsd.v1.DropVersionsRequest
+	(*DropVersionsResponse)(nil),              // 63: cladefs.cladefsd.v1.DropVersionsResponse
+	(*ShareVersionRequest)(nil),               // 64: cladefs.cladefsd.v1.ShareVersionRequest
+	(*ShareVersionResponse)(nil),              // 65: cladefs.cladefsd.v1.ShareVersionResponse
+	(*MakePublicRequest)(nil),                 // 66: cladefs.cladefsd.v1.MakePublicRequest
+	(*MakePublicResponse)(nil),                // 67: cladefs.cladefsd.v1.MakePublicResponse
+	(*SyncCellRequest)(nil),                   // 68: cladefs.cladefsd.v1.SyncCellRequest
+	(*SyncCellResponse)(nil),                  // 69: cladefs.cladefsd.v1.SyncCellResponse
+	(*StatCellRequest)(nil),                   // 70: cladefs.cladefsd.v1.StatCellRequest
+	(*StatCellResponse)(nil),                  // 71: cladefs.cladefsd.v1.StatCellResponse
+	(*ListCellsRequest)(nil),                  // 72: cladefs.cladefsd.v1.ListCellsRequest
+	(*ListCellsResponse)(nil),                 // 73: cladefs.cladefsd.v1.ListCellsResponse
+	(*ListedCell)(nil),                        // 74: cladefs.cladefsd.v1.ListedCell
+	(*GetCountersRequest)(nil),                // 75: cladefs.cladefsd.v1.GetCountersRequest
+	(*GetCountersResponse)(nil),               // 76: cladefs.cladefsd.v1.GetCountersResponse
+	(*GetStatsRequest)(nil),                   // 77: cladefs.cladefsd.v1.GetStatsRequest
+	(*GetStatsResponse)(nil),                  // 78: cladefs.cladefsd.v1.GetStatsResponse
+	(*VmStats)(nil),                           // 79: cladefs.cladefsd.v1.VmStats
+	(*GuestStats)(nil),                        // 80: cladefs.cladefsd.v1.GuestStats
+	(*Histogram)(nil),                         // 81: cladefs.cladefsd.v1.Histogram
+	(*ObjectStorageStats)(nil),                // 82: cladefs.cladefsd.v1.ObjectStorageStats
+	(*GrantRequest)(nil),                      // 83: cladefs.cladefsd.v1.GrantRequest
+	(*GrantResponse)(nil),                     // 84: cladefs.cladefsd.v1.GrantResponse
+	(*RevokeRequest)(nil),                     // 85: cladefs.cladefsd.v1.RevokeRequest
+	(*RevokeResponse)(nil),                    // 86: cladefs.cladefsd.v1.RevokeResponse
+	(*SetMemoryLimitRequest)(nil),             // 87: cladefs.cladefsd.v1.SetMemoryLimitRequest
+	(*SetMemoryLimitResponse)(nil),            // 88: cladefs.cladefsd.v1.SetMemoryLimitResponse
+	(*SetMemoryWeightRequest)(nil),            // 89: cladefs.cladefsd.v1.SetMemoryWeightRequest
+	(*SetMemoryWeightResponse)(nil),           // 90: cladefs.cladefsd.v1.SetMemoryWeightResponse
+	(*SetTenantInFlightRequest)(nil),          // 91: cladefs.cladefsd.v1.SetTenantInFlightRequest
+	(*SetTenantInFlightResponse)(nil),         // 92: cladefs.cladefsd.v1.SetTenantInFlightResponse
+	(*ShrinkMemoryRequest)(nil),               // 93: cladefs.cladefsd.v1.ShrinkMemoryRequest
+	(*ShrinkMemoryResponse)(nil),              // 94: cladefs.cladefsd.v1.ShrinkMemoryResponse
+	(*SetDiskLimitRequest)(nil),               // 95: cladefs.cladefsd.v1.SetDiskLimitRequest
+	(*SetDiskLimitResponse)(nil),              // 96: cladefs.cladefsd.v1.SetDiskLimitResponse
+	(*SetDiskWeightRequest)(nil),              // 97: cladefs.cladefsd.v1.SetDiskWeightRequest
+	(*SetDiskWeightResponse)(nil),             // 98: cladefs.cladefsd.v1.SetDiskWeightResponse
+	(*PeerEndpoint)(nil),                      // 99: cladefs.cladefsd.v1.PeerEndpoint
+	(*SetPeersRequest)(nil),                   // 100: cladefs.cladefsd.v1.SetPeersRequest
+	(*SetScopedPeersRequest)(nil),             // 101: cladefs.cladefsd.v1.SetScopedPeersRequest
+	(*SetPeersResponse)(nil),                  // 102: cladefs.cladefsd.v1.SetPeersResponse
+	(*GetTenantDiskRequest)(nil),              // 103: cladefs.cladefsd.v1.GetTenantDiskRequest
+	(*GetTenantDiskResponse)(nil),             // 104: cladefs.cladefsd.v1.GetTenantDiskResponse
+	(*ShredCellRequest)(nil),                  // 105: cladefs.cladefsd.v1.ShredCellRequest
+	(*ShredCellResponse)(nil),                 // 106: cladefs.cladefsd.v1.ShredCellResponse
+	(*ForgetTenantKeysRequest)(nil),           // 107: cladefs.cladefsd.v1.ForgetTenantKeysRequest
+	(*ForgetTenantKeysResponse)(nil),          // 108: cladefs.cladefsd.v1.ForgetTenantKeysResponse
+	(*ShredTenantRequest)(nil),                // 109: cladefs.cladefsd.v1.ShredTenantRequest
+	(*ShredTenantResponse)(nil),               // 110: cladefs.cladefsd.v1.ShredTenantResponse
+	(*ReloadKmsRequest)(nil),                  // 111: cladefs.cladefsd.v1.ReloadKmsRequest
+	(*ReloadKmsResponse)(nil),                 // 112: cladefs.cladefsd.v1.ReloadKmsResponse
+	(*MasterKeysReloaded)(nil),                // 113: cladefs.cladefsd.v1.MasterKeysReloaded
+	(*Forgotten)(nil),                         // 114: cladefs.cladefsd.v1.Forgotten
+	(*PrepareEphemeralPromotionRequest)(nil),  // 115: cladefs.cladefsd.v1.PrepareEphemeralPromotionRequest
+	(*PrepareEphemeralPromotionResponse)(nil), // 116: cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse
+	(*PromoteEphemeralCellRequest)(nil),       // 117: cladefs.cladefsd.v1.PromoteEphemeralCellRequest
+	(*PromoteEphemeralCellResponse)(nil),      // 118: cladefs.cladefsd.v1.PromoteEphemeralCellResponse
+	(*AbortEphemeralPromotionRequest)(nil),    // 119: cladefs.cladefsd.v1.AbortEphemeralPromotionRequest
+	(*AbortEphemeralPromotionResponse)(nil),   // 120: cladefs.cladefsd.v1.AbortEphemeralPromotionResponse
+	(*VmCellGrant)(nil),                       // 121: cladefs.cladefsd.v1.VmCellGrant
+	(*ServeVmCellsRequest)(nil),               // 122: cladefs.cladefsd.v1.ServeVmCellsRequest
+	(*ServeVmCellsResponse)(nil),              // 123: cladefs.cladefsd.v1.ServeVmCellsResponse
+	(*VerifyDiskDaxRequest)(nil),              // 124: cladefs.cladefsd.v1.VerifyDiskDaxRequest
+	(*DaxMismatchSample)(nil),                 // 125: cladefs.cladefsd.v1.DaxMismatchSample
+	(*VerifyDiskDaxResponse)(nil),             // 126: cladefs.cladefsd.v1.VerifyDiskDaxResponse
+	(*GetCellDiskUsageRequest)(nil),           // 127: cladefs.cladefsd.v1.GetCellDiskUsageRequest
+	(*GetCellDiskUsageResponse)(nil),          // 128: cladefs.cladefsd.v1.GetCellDiskUsageResponse
+	(*StartMemoryPostCopyRequest)(nil),        // 129: cladefs.cladefsd.v1.StartMemoryPostCopyRequest
+	(*StartMemoryPostCopyResponse)(nil),       // 130: cladefs.cladefsd.v1.StartMemoryPostCopyResponse
+	(*ServePostCopyMemoryRequest)(nil),        // 131: cladefs.cladefsd.v1.ServePostCopyMemoryRequest
+	(*WaitMemoryPostCopyRequest)(nil),         // 132: cladefs.cladefsd.v1.WaitMemoryPostCopyRequest
+	(*WaitMemoryPostCopyResponse)(nil),        // 133: cladefs.cladefsd.v1.WaitMemoryPostCopyResponse
+	(*CellHandover)(nil),                      // 134: cladefs.cladefsd.v1.CellHandover
+	(*HandoverCell)(nil),                      // 135: cladefs.cladefsd.v1.HandoverCell
+	(*AllowCellPreCopyRequest)(nil),           // 136: cladefs.cladefsd.v1.AllowCellPreCopyRequest
+	(*AllowCellPreCopyResponse)(nil),          // 137: cladefs.cladefsd.v1.AllowCellPreCopyResponse
+	(*CancelCellPreCopyRequest)(nil),          // 138: cladefs.cladefsd.v1.CancelCellPreCopyRequest
+	(*CancelCellPreCopyResponse)(nil),         // 139: cladefs.cladefsd.v1.CancelCellPreCopyResponse
+	(*PreCopyCellHandoverRequest)(nil),        // 140: cladefs.cladefsd.v1.PreCopyCellHandoverRequest
+	(*PreCopyCellHandoverResponse)(nil),       // 141: cladefs.cladefsd.v1.PreCopyCellHandoverResponse
+	(*QuiesceCellHandoverRequest)(nil),        // 142: cladefs.cladefsd.v1.QuiesceCellHandoverRequest
+	(*QuiesceCellHandoverResponse)(nil),       // 143: cladefs.cladefsd.v1.QuiesceCellHandoverResponse
+	(*StartCellHandoverRequest)(nil),          // 144: cladefs.cladefsd.v1.StartCellHandoverRequest
+	(*StartCellHandoverResponse)(nil),         // 145: cladefs.cladefsd.v1.StartCellHandoverResponse
+	(*ReceiveCellHandoverRequest)(nil),        // 146: cladefs.cladefsd.v1.ReceiveCellHandoverRequest
+	(*ReceiveCellHandoverResponse)(nil),       // 147: cladefs.cladefsd.v1.ReceiveCellHandoverResponse
+	(*AbortCellHandoverRequest)(nil),          // 148: cladefs.cladefsd.v1.AbortCellHandoverRequest
+	(*AbortCellHandoverResponse)(nil),         // 149: cladefs.cladefsd.v1.AbortCellHandoverResponse
+	(*FinishVmMigrationRequest)(nil),          // 150: cladefs.cladefsd.v1.FinishVmMigrationRequest
+	(*FinishVmMigrationResponse)(nil),         // 151: cladefs.cladefsd.v1.FinishVmMigrationResponse
+	(*FinishHostMigrationRequest)(nil),        // 152: cladefs.cladefsd.v1.FinishHostMigrationRequest
+	(*FinishHostMigrationResponse)(nil),       // 153: cladefs.cladefsd.v1.FinishHostMigrationResponse
+	(*EndMemoryPostCopyRequest)(nil),          // 154: cladefs.cladefsd.v1.EndMemoryPostCopyRequest
+	(*EndMemoryPostCopyResponse)(nil),         // 155: cladefs.cladefsd.v1.EndMemoryPostCopyResponse
+	nil,                                       // 156: cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
+	nil,                                       // 157: cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
+	nil,                                       // 158: cladefs.cladefsd.v1.VmStats.CountersEntry
+	nil,                                       // 159: cladefs.cladefsd.v1.VmStats.GaugesEntry
+	nil,                                       // 160: cladefs.cladefsd.v1.VmStats.WindowEntry
+	nil,                                       // 161: cladefs.cladefsd.v1.GuestStats.CountersEntry
+	nil,                                       // 162: cladefs.cladefsd.v1.GuestStats.HistogramsEntry
+	nil,                                       // 163: cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
+	nil,                                       // 164: cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
+	nil,                                       // 165: cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
 }
 var file_cladefs_cladefsd_v1_cladefsd_proto_depIdxs = []int32{
-	11,  // 0: cladefs.cladefsd.v1.ListMountedDisksResponse.disks:type_name -> cladefs.cladefsd.v1.MountedDisk
-	18,  // 1: cladefs.cladefsd.v1.List9pExportsResponse.exports:type_name -> cladefs.cladefsd.v1.Export9p
-	25,  // 2: cladefs.cladefsd.v1.ListNfsExportsResponse.exports:type_name -> cladefs.cladefsd.v1.ExportNfs
-	34,  // 3: cladefs.cladefsd.v1.ListDisksResponse.disks:type_name -> cladefs.cladefsd.v1.DiskInfo
-	1,   // 4: cladefs.cladefsd.v1.DiskInfo.state:type_name -> cladefs.cladefsd.v1.DiskHealthMode
-	0,   // 5: cladefs.cladefsd.v1.DiskInfo.placement:type_name -> cladefs.cladefsd.v1.DiskPlacementMode
-	0,   // 6: cladefs.cladefsd.v1.SetDiskGovernanceRequest.placement:type_name -> cladefs.cladefsd.v1.DiskPlacementMode
-	43,  // 7: cladefs.cladefsd.v1.ListEphemeralHostsResponse.hosts:type_name -> cladefs.cladefsd.v1.EphemeralHost
-	3,   // 8: cladefs.cladefsd.v1.CreateCellRequest.kind:type_name -> cladefs.cladefsd.v1.CellKind
-	2,   // 9: cladefs.cladefsd.v1.CreateCellRequest.fsync:type_name -> cladefs.cladefsd.v1.FsyncLevel
-	4,   // 10: cladefs.cladefsd.v1.ImportImageRequest.filesystem:type_name -> cladefs.cladefsd.v1.ImportFilesystem
-	2,   // 11: cladefs.cladefsd.v1.ForkCellRequest.fsync:type_name -> cladefs.cladefsd.v1.FsyncLevel
-	67,  // 12: cladefs.cladefsd.v1.ListVersionsResponse.versions:type_name -> cladefs.cladefsd.v1.Version
-	2,   // 13: cladefs.cladefsd.v1.StatCellResponse.fsync:type_name -> cladefs.cladefsd.v1.FsyncLevel
-	81,  // 14: cladefs.cladefsd.v1.ListCellsResponse.stores:type_name -> cladefs.cladefsd.v1.ListedCell
-	78,  // 15: cladefs.cladefsd.v1.ListedCell.stat:type_name -> cladefs.cladefsd.v1.StatCellResponse
-	89,  // 16: cladefs.cladefsd.v1.GetCountersResponse.object_storage:type_name -> cladefs.cladefsd.v1.ObjectStorageStats
-	136, // 17: cladefs.cladefsd.v1.GetStatsResponse.counters:type_name -> cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
-	137, // 18: cladefs.cladefsd.v1.GetStatsResponse.gauges:type_name -> cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
-	86,  // 19: cladefs.cladefsd.v1.GetStatsResponse.vms:type_name -> cladefs.cladefsd.v1.VmStats
-	138, // 20: cladefs.cladefsd.v1.VmStats.counters:type_name -> cladefs.cladefsd.v1.VmStats.CountersEntry
-	139, // 21: cladefs.cladefsd.v1.VmStats.gauges:type_name -> cladefs.cladefsd.v1.VmStats.GaugesEntry
-	140, // 22: cladefs.cladefsd.v1.VmStats.window:type_name -> cladefs.cladefsd.v1.VmStats.WindowEntry
-	87,  // 23: cladefs.cladefsd.v1.VmStats.guest:type_name -> cladefs.cladefsd.v1.GuestStats
-	141, // 24: cladefs.cladefsd.v1.GuestStats.counters:type_name -> cladefs.cladefsd.v1.GuestStats.CountersEntry
-	142, // 25: cladefs.cladefsd.v1.GuestStats.histograms:type_name -> cladefs.cladefsd.v1.GuestStats.HistogramsEntry
-	143, // 26: cladefs.cladefsd.v1.ObjectStorageStats.requests:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
-	144, // 27: cladefs.cladefsd.v1.ObjectStorageStats.uploaded_bytes:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
-	145, // 28: cladefs.cladefsd.v1.ObjectStorageStats.failures:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
-	106, // 29: cladefs.cladefsd.v1.SetPeersRequest.peers:type_name -> cladefs.cladefsd.v1.PeerEndpoint
-	106, // 30: cladefs.cladefsd.v1.SetScopedPeersRequest.peers:type_name -> cladefs.cladefsd.v1.PeerEndpoint
-	121, // 31: cladefs.cladefsd.v1.ShredCellResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
-	121, // 32: cladefs.cladefsd.v1.ForgetTenantKeysResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
-	121, // 33: cladefs.cladefsd.v1.ShredTenantResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
-	120, // 34: cladefs.cladefsd.v1.ReloadKmsResponse.master_keys:type_name -> cladefs.cladefsd.v1.MasterKeysReloaded
-	128, // 35: cladefs.cladefsd.v1.ServeVmCellsRequest.cells:type_name -> cladefs.cladefsd.v1.VmCellGrant
-	132, // 36: cladefs.cladefsd.v1.VerifyDiskDaxResponse.samples:type_name -> cladefs.cladefsd.v1.DaxMismatchSample
-	88,  // 37: cladefs.cladefsd.v1.GuestStats.HistogramsEntry.value:type_name -> cladefs.cladefsd.v1.Histogram
-	44,  // 38: cladefs.cladefsd.v1.Cladefsd.CreateCell:input_type -> cladefs.cladefsd.v1.CreateCellRequest
-	46,  // 39: cladefs.cladefsd.v1.Cladefsd.ImportImage:input_type -> cladefs.cladefsd.v1.ImportImageRequest
-	48,  // 40: cladefs.cladefsd.v1.Cladefsd.ImportMemory:input_type -> cladefs.cladefsd.v1.ImportMemoryRequest
-	50,  // 41: cladefs.cladefsd.v1.Cladefsd.ForkCell:input_type -> cladefs.cladefsd.v1.ForkCellRequest
-	51,  // 42: cladefs.cladefsd.v1.Cladefsd.WarmVersion:input_type -> cladefs.cladefsd.v1.WarmVersionRequest
-	53,  // 43: cladefs.cladefsd.v1.Cladefsd.ServeMemory:input_type -> cladefs.cladefsd.v1.ServeMemoryRequest
-	56,  // 44: cladefs.cladefsd.v1.Cladefsd.DeleteCell:input_type -> cladefs.cladefsd.v1.DeleteCellRequest
-	58,  // 45: cladefs.cladefsd.v1.Cladefsd.DropCell:input_type -> cladefs.cladefsd.v1.DropCellRequest
-	60,  // 46: cladefs.cladefsd.v1.Cladefsd.ResizeCell:input_type -> cladefs.cladefsd.v1.ResizeCellRequest
-	62,  // 47: cladefs.cladefsd.v1.Cladefsd.PlaceCell:input_type -> cladefs.cladefsd.v1.PlaceCellRequest
-	73,  // 48: cladefs.cladefsd.v1.Cladefsd.MakePublic:input_type -> cladefs.cladefsd.v1.MakePublicRequest
-	64,  // 49: cladefs.cladefsd.v1.Cladefsd.MakeVersion:input_type -> cladefs.cladefsd.v1.MakeVersionRequest
-	66,  // 50: cladefs.cladefsd.v1.Cladefsd.ListVersions:input_type -> cladefs.cladefsd.v1.ListVersionsRequest
-	69,  // 51: cladefs.cladefsd.v1.Cladefsd.DropVersions:input_type -> cladefs.cladefsd.v1.DropVersionsRequest
-	71,  // 52: cladefs.cladefsd.v1.Cladefsd.ShareVersion:input_type -> cladefs.cladefsd.v1.ShareVersionRequest
-	75,  // 53: cladefs.cladefsd.v1.Cladefsd.SyncCell:input_type -> cladefs.cladefsd.v1.SyncCellRequest
-	77,  // 54: cladefs.cladefsd.v1.Cladefsd.StatCell:input_type -> cladefs.cladefsd.v1.StatCellRequest
-	134, // 55: cladefs.cladefsd.v1.Cladefsd.GetCellDiskUsage:input_type -> cladefs.cladefsd.v1.GetCellDiskUsageRequest
-	79,  // 56: cladefs.cladefsd.v1.Cladefsd.ListCells:input_type -> cladefs.cladefsd.v1.ListCellsRequest
-	82,  // 57: cladefs.cladefsd.v1.Cladefsd.GetCounters:input_type -> cladefs.cladefsd.v1.GetCountersRequest
-	84,  // 58: cladefs.cladefsd.v1.Cladefsd.GetStats:input_type -> cladefs.cladefsd.v1.GetStatsRequest
-	90,  // 59: cladefs.cladefsd.v1.Cladefsd.Grant:input_type -> cladefs.cladefsd.v1.GrantRequest
-	92,  // 60: cladefs.cladefsd.v1.Cladefsd.Revoke:input_type -> cladefs.cladefsd.v1.RevokeRequest
-	94,  // 61: cladefs.cladefsd.v1.Cladefsd.SetMemoryLimit:input_type -> cladefs.cladefsd.v1.SetMemoryLimitRequest
-	96,  // 62: cladefs.cladefsd.v1.Cladefsd.SetMemoryWeight:input_type -> cladefs.cladefsd.v1.SetMemoryWeightRequest
-	98,  // 63: cladefs.cladefsd.v1.Cladefsd.SetTenantInFlight:input_type -> cladefs.cladefsd.v1.SetTenantInFlightRequest
-	100, // 64: cladefs.cladefsd.v1.Cladefsd.ShrinkMemory:input_type -> cladefs.cladefsd.v1.ShrinkMemoryRequest
-	102, // 65: cladefs.cladefsd.v1.Cladefsd.SetDiskLimit:input_type -> cladefs.cladefsd.v1.SetDiskLimitRequest
-	104, // 66: cladefs.cladefsd.v1.Cladefsd.SetDiskWeight:input_type -> cladefs.cladefsd.v1.SetDiskWeightRequest
-	110, // 67: cladefs.cladefsd.v1.Cladefsd.GetTenantDisk:input_type -> cladefs.cladefsd.v1.GetTenantDiskRequest
-	107, // 68: cladefs.cladefsd.v1.Cladefsd.SetPeers:input_type -> cladefs.cladefsd.v1.SetPeersRequest
-	108, // 69: cladefs.cladefsd.v1.Cladefsd.SetScopedPeers:input_type -> cladefs.cladefsd.v1.SetScopedPeersRequest
-	112, // 70: cladefs.cladefsd.v1.Cladefsd.ShredCell:input_type -> cladefs.cladefsd.v1.ShredCellRequest
-	114, // 71: cladefs.cladefsd.v1.Cladefsd.ForgetTenantKeys:input_type -> cladefs.cladefsd.v1.ForgetTenantKeysRequest
-	116, // 72: cladefs.cladefsd.v1.Cladefsd.ShredTenant:input_type -> cladefs.cladefsd.v1.ShredTenantRequest
-	118, // 73: cladefs.cladefsd.v1.Cladefsd.ReloadKms:input_type -> cladefs.cladefsd.v1.ReloadKmsRequest
-	39,  // 74: cladefs.cladefsd.v1.Cladefsd.DecommissionHost:input_type -> cladefs.cladefsd.v1.DecommissionHostRequest
-	41,  // 75: cladefs.cladefsd.v1.Cladefsd.ListEphemeralHosts:input_type -> cladefs.cladefsd.v1.ListEphemeralHostsRequest
-	26,  // 76: cladefs.cladefsd.v1.Cladefsd.MigrateEphemeralCell:input_type -> cladefs.cladefsd.v1.MigrateEphemeralCellRequest
-	28,  // 77: cladefs.cladefsd.v1.Cladefsd.HandOverEphemeralCell:input_type -> cladefs.cladefsd.v1.HandOverEphemeralCellRequest
-	30,  // 78: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralMigration:input_type -> cladefs.cladefsd.v1.AbortEphemeralMigrationRequest
-	32,  // 79: cladefs.cladefsd.v1.Cladefsd.ListDisks:input_type -> cladefs.cladefsd.v1.ListDisksRequest
-	35,  // 80: cladefs.cladefsd.v1.Cladefsd.SetDiskGovernance:input_type -> cladefs.cladefsd.v1.SetDiskGovernanceRequest
-	37,  // 81: cladefs.cladefsd.v1.Cladefsd.WaitEphemeralHandOver:input_type -> cladefs.cladefsd.v1.WaitEphemeralHandOverRequest
-	122, // 82: cladefs.cladefsd.v1.Cladefsd.PrepareEphemeralPromotion:input_type -> cladefs.cladefsd.v1.PrepareEphemeralPromotionRequest
-	124, // 83: cladefs.cladefsd.v1.Cladefsd.PromoteEphemeralCell:input_type -> cladefs.cladefsd.v1.PromoteEphemeralCellRequest
-	126, // 84: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralPromotion:input_type -> cladefs.cladefsd.v1.AbortEphemeralPromotionRequest
-	5,   // 85: cladefs.cladefsd.v1.Cladefsd.MountDisk:input_type -> cladefs.cladefsd.v1.MountDiskRequest
-	7,   // 86: cladefs.cladefsd.v1.Cladefsd.UnmountDisk:input_type -> cladefs.cladefsd.v1.UnmountDiskRequest
-	9,   // 87: cladefs.cladefsd.v1.Cladefsd.ListMountedDisks:input_type -> cladefs.cladefsd.v1.ListMountedDisksRequest
-	12,  // 88: cladefs.cladefsd.v1.Cladefsd.Serve9p:input_type -> cladefs.cladefsd.v1.Serve9pRequest
-	14,  // 89: cladefs.cladefsd.v1.Cladefsd.Stop9p:input_type -> cladefs.cladefsd.v1.Stop9pRequest
-	16,  // 90: cladefs.cladefsd.v1.Cladefsd.List9pExports:input_type -> cladefs.cladefsd.v1.List9pExportsRequest
-	19,  // 91: cladefs.cladefsd.v1.Cladefsd.ServeNfs:input_type -> cladefs.cladefsd.v1.ServeNfsRequest
-	21,  // 92: cladefs.cladefsd.v1.Cladefsd.StopNfs:input_type -> cladefs.cladefsd.v1.StopNfsRequest
-	23,  // 93: cladefs.cladefsd.v1.Cladefsd.ListNfsExports:input_type -> cladefs.cladefsd.v1.ListNfsExportsRequest
-	129, // 94: cladefs.cladefsd.v1.Cladefsd.ServeVmCells:input_type -> cladefs.cladefsd.v1.ServeVmCellsRequest
-	131, // 95: cladefs.cladefsd.v1.Cladefsd.VerifyDiskDax:input_type -> cladefs.cladefsd.v1.VerifyDiskDaxRequest
-	45,  // 96: cladefs.cladefsd.v1.Cladefsd.CreateCell:output_type -> cladefs.cladefsd.v1.CreateCellResponse
-	47,  // 97: cladefs.cladefsd.v1.Cladefsd.ImportImage:output_type -> cladefs.cladefsd.v1.ImportImageResponse
-	49,  // 98: cladefs.cladefsd.v1.Cladefsd.ImportMemory:output_type -> cladefs.cladefsd.v1.ImportMemoryResponse
-	55,  // 99: cladefs.cladefsd.v1.Cladefsd.ForkCell:output_type -> cladefs.cladefsd.v1.ForkCellResponse
-	52,  // 100: cladefs.cladefsd.v1.Cladefsd.WarmVersion:output_type -> cladefs.cladefsd.v1.WarmVersionResponse
-	54,  // 101: cladefs.cladefsd.v1.Cladefsd.ServeMemory:output_type -> cladefs.cladefsd.v1.ServeMemoryResponse
-	57,  // 102: cladefs.cladefsd.v1.Cladefsd.DeleteCell:output_type -> cladefs.cladefsd.v1.DeleteCellResponse
-	59,  // 103: cladefs.cladefsd.v1.Cladefsd.DropCell:output_type -> cladefs.cladefsd.v1.DropCellResponse
-	61,  // 104: cladefs.cladefsd.v1.Cladefsd.ResizeCell:output_type -> cladefs.cladefsd.v1.ResizeCellResponse
-	63,  // 105: cladefs.cladefsd.v1.Cladefsd.PlaceCell:output_type -> cladefs.cladefsd.v1.PlaceCellResponse
-	74,  // 106: cladefs.cladefsd.v1.Cladefsd.MakePublic:output_type -> cladefs.cladefsd.v1.MakePublicResponse
-	65,  // 107: cladefs.cladefsd.v1.Cladefsd.MakeVersion:output_type -> cladefs.cladefsd.v1.MakeVersionResponse
-	68,  // 108: cladefs.cladefsd.v1.Cladefsd.ListVersions:output_type -> cladefs.cladefsd.v1.ListVersionsResponse
-	70,  // 109: cladefs.cladefsd.v1.Cladefsd.DropVersions:output_type -> cladefs.cladefsd.v1.DropVersionsResponse
-	72,  // 110: cladefs.cladefsd.v1.Cladefsd.ShareVersion:output_type -> cladefs.cladefsd.v1.ShareVersionResponse
-	76,  // 111: cladefs.cladefsd.v1.Cladefsd.SyncCell:output_type -> cladefs.cladefsd.v1.SyncCellResponse
-	78,  // 112: cladefs.cladefsd.v1.Cladefsd.StatCell:output_type -> cladefs.cladefsd.v1.StatCellResponse
-	135, // 113: cladefs.cladefsd.v1.Cladefsd.GetCellDiskUsage:output_type -> cladefs.cladefsd.v1.GetCellDiskUsageResponse
-	80,  // 114: cladefs.cladefsd.v1.Cladefsd.ListCells:output_type -> cladefs.cladefsd.v1.ListCellsResponse
-	83,  // 115: cladefs.cladefsd.v1.Cladefsd.GetCounters:output_type -> cladefs.cladefsd.v1.GetCountersResponse
-	85,  // 116: cladefs.cladefsd.v1.Cladefsd.GetStats:output_type -> cladefs.cladefsd.v1.GetStatsResponse
-	91,  // 117: cladefs.cladefsd.v1.Cladefsd.Grant:output_type -> cladefs.cladefsd.v1.GrantResponse
-	93,  // 118: cladefs.cladefsd.v1.Cladefsd.Revoke:output_type -> cladefs.cladefsd.v1.RevokeResponse
-	95,  // 119: cladefs.cladefsd.v1.Cladefsd.SetMemoryLimit:output_type -> cladefs.cladefsd.v1.SetMemoryLimitResponse
-	97,  // 120: cladefs.cladefsd.v1.Cladefsd.SetMemoryWeight:output_type -> cladefs.cladefsd.v1.SetMemoryWeightResponse
-	99,  // 121: cladefs.cladefsd.v1.Cladefsd.SetTenantInFlight:output_type -> cladefs.cladefsd.v1.SetTenantInFlightResponse
-	101, // 122: cladefs.cladefsd.v1.Cladefsd.ShrinkMemory:output_type -> cladefs.cladefsd.v1.ShrinkMemoryResponse
-	103, // 123: cladefs.cladefsd.v1.Cladefsd.SetDiskLimit:output_type -> cladefs.cladefsd.v1.SetDiskLimitResponse
-	105, // 124: cladefs.cladefsd.v1.Cladefsd.SetDiskWeight:output_type -> cladefs.cladefsd.v1.SetDiskWeightResponse
-	111, // 125: cladefs.cladefsd.v1.Cladefsd.GetTenantDisk:output_type -> cladefs.cladefsd.v1.GetTenantDiskResponse
-	109, // 126: cladefs.cladefsd.v1.Cladefsd.SetPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
-	109, // 127: cladefs.cladefsd.v1.Cladefsd.SetScopedPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
-	113, // 128: cladefs.cladefsd.v1.Cladefsd.ShredCell:output_type -> cladefs.cladefsd.v1.ShredCellResponse
-	115, // 129: cladefs.cladefsd.v1.Cladefsd.ForgetTenantKeys:output_type -> cladefs.cladefsd.v1.ForgetTenantKeysResponse
-	117, // 130: cladefs.cladefsd.v1.Cladefsd.ShredTenant:output_type -> cladefs.cladefsd.v1.ShredTenantResponse
-	119, // 131: cladefs.cladefsd.v1.Cladefsd.ReloadKms:output_type -> cladefs.cladefsd.v1.ReloadKmsResponse
-	40,  // 132: cladefs.cladefsd.v1.Cladefsd.DecommissionHost:output_type -> cladefs.cladefsd.v1.DecommissionHostResponse
-	42,  // 133: cladefs.cladefsd.v1.Cladefsd.ListEphemeralHosts:output_type -> cladefs.cladefsd.v1.ListEphemeralHostsResponse
-	27,  // 134: cladefs.cladefsd.v1.Cladefsd.MigrateEphemeralCell:output_type -> cladefs.cladefsd.v1.MigrateEphemeralCellResponse
-	29,  // 135: cladefs.cladefsd.v1.Cladefsd.HandOverEphemeralCell:output_type -> cladefs.cladefsd.v1.HandOverEphemeralCellResponse
-	31,  // 136: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralMigration:output_type -> cladefs.cladefsd.v1.AbortEphemeralMigrationResponse
-	33,  // 137: cladefs.cladefsd.v1.Cladefsd.ListDisks:output_type -> cladefs.cladefsd.v1.ListDisksResponse
-	36,  // 138: cladefs.cladefsd.v1.Cladefsd.SetDiskGovernance:output_type -> cladefs.cladefsd.v1.SetDiskGovernanceResponse
-	38,  // 139: cladefs.cladefsd.v1.Cladefsd.WaitEphemeralHandOver:output_type -> cladefs.cladefsd.v1.WaitEphemeralHandOverResponse
-	123, // 140: cladefs.cladefsd.v1.Cladefsd.PrepareEphemeralPromotion:output_type -> cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse
-	125, // 141: cladefs.cladefsd.v1.Cladefsd.PromoteEphemeralCell:output_type -> cladefs.cladefsd.v1.PromoteEphemeralCellResponse
-	127, // 142: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralPromotion:output_type -> cladefs.cladefsd.v1.AbortEphemeralPromotionResponse
-	6,   // 143: cladefs.cladefsd.v1.Cladefsd.MountDisk:output_type -> cladefs.cladefsd.v1.MountDiskResponse
-	8,   // 144: cladefs.cladefsd.v1.Cladefsd.UnmountDisk:output_type -> cladefs.cladefsd.v1.UnmountDiskResponse
-	10,  // 145: cladefs.cladefsd.v1.Cladefsd.ListMountedDisks:output_type -> cladefs.cladefsd.v1.ListMountedDisksResponse
-	13,  // 146: cladefs.cladefsd.v1.Cladefsd.Serve9p:output_type -> cladefs.cladefsd.v1.Serve9pResponse
-	15,  // 147: cladefs.cladefsd.v1.Cladefsd.Stop9p:output_type -> cladefs.cladefsd.v1.Stop9pResponse
-	17,  // 148: cladefs.cladefsd.v1.Cladefsd.List9pExports:output_type -> cladefs.cladefsd.v1.List9pExportsResponse
-	20,  // 149: cladefs.cladefsd.v1.Cladefsd.ServeNfs:output_type -> cladefs.cladefsd.v1.ServeNfsResponse
-	22,  // 150: cladefs.cladefsd.v1.Cladefsd.StopNfs:output_type -> cladefs.cladefsd.v1.StopNfsResponse
-	24,  // 151: cladefs.cladefsd.v1.Cladefsd.ListNfsExports:output_type -> cladefs.cladefsd.v1.ListNfsExportsResponse
-	130, // 152: cladefs.cladefsd.v1.Cladefsd.ServeVmCells:output_type -> cladefs.cladefsd.v1.ServeVmCellsResponse
-	133, // 153: cladefs.cladefsd.v1.Cladefsd.VerifyDiskDax:output_type -> cladefs.cladefsd.v1.VerifyDiskDaxResponse
-	96,  // [96:154] is the sub-list for method output_type
-	38,  // [38:96] is the sub-list for method input_type
-	38,  // [38:38] is the sub-list for extension type_name
-	38,  // [38:38] is the sub-list for extension extendee
-	0,   // [0:38] is the sub-list for field type_name
+	11,  // 0: cladefs.cladefsd.v1.List9pExportsResponse.exports:type_name -> cladefs.cladefsd.v1.Export9p
+	18,  // 1: cladefs.cladefsd.v1.ListNfsExportsResponse.exports:type_name -> cladefs.cladefsd.v1.ExportNfs
+	27,  // 2: cladefs.cladefsd.v1.ListDisksResponse.disks:type_name -> cladefs.cladefsd.v1.DiskInfo
+	1,   // 3: cladefs.cladefsd.v1.DiskInfo.state:type_name -> cladefs.cladefsd.v1.DiskHealthMode
+	0,   // 4: cladefs.cladefsd.v1.DiskInfo.placement:type_name -> cladefs.cladefsd.v1.DiskPlacementMode
+	0,   // 5: cladefs.cladefsd.v1.SetDiskGovernanceRequest.placement:type_name -> cladefs.cladefsd.v1.DiskPlacementMode
+	36,  // 6: cladefs.cladefsd.v1.ListEphemeralHostsResponse.hosts:type_name -> cladefs.cladefsd.v1.EphemeralHost
+	3,   // 7: cladefs.cladefsd.v1.CreateCellRequest.kind:type_name -> cladefs.cladefsd.v1.CellKind
+	2,   // 8: cladefs.cladefsd.v1.CreateCellRequest.fsync:type_name -> cladefs.cladefsd.v1.FsyncLevel
+	4,   // 9: cladefs.cladefsd.v1.ImportImageRequest.filesystem:type_name -> cladefs.cladefsd.v1.ImportFilesystem
+	2,   // 10: cladefs.cladefsd.v1.ForkCellRequest.fsync:type_name -> cladefs.cladefsd.v1.FsyncLevel
+	60,  // 11: cladefs.cladefsd.v1.ListVersionsResponse.versions:type_name -> cladefs.cladefsd.v1.Version
+	2,   // 12: cladefs.cladefsd.v1.StatCellResponse.fsync:type_name -> cladefs.cladefsd.v1.FsyncLevel
+	74,  // 13: cladefs.cladefsd.v1.ListCellsResponse.stores:type_name -> cladefs.cladefsd.v1.ListedCell
+	71,  // 14: cladefs.cladefsd.v1.ListedCell.stat:type_name -> cladefs.cladefsd.v1.StatCellResponse
+	82,  // 15: cladefs.cladefsd.v1.GetCountersResponse.object_storage:type_name -> cladefs.cladefsd.v1.ObjectStorageStats
+	156, // 16: cladefs.cladefsd.v1.GetStatsResponse.counters:type_name -> cladefs.cladefsd.v1.GetStatsResponse.CountersEntry
+	157, // 17: cladefs.cladefsd.v1.GetStatsResponse.gauges:type_name -> cladefs.cladefsd.v1.GetStatsResponse.GaugesEntry
+	79,  // 18: cladefs.cladefsd.v1.GetStatsResponse.vms:type_name -> cladefs.cladefsd.v1.VmStats
+	158, // 19: cladefs.cladefsd.v1.VmStats.counters:type_name -> cladefs.cladefsd.v1.VmStats.CountersEntry
+	159, // 20: cladefs.cladefsd.v1.VmStats.gauges:type_name -> cladefs.cladefsd.v1.VmStats.GaugesEntry
+	160, // 21: cladefs.cladefsd.v1.VmStats.window:type_name -> cladefs.cladefsd.v1.VmStats.WindowEntry
+	80,  // 22: cladefs.cladefsd.v1.VmStats.guest:type_name -> cladefs.cladefsd.v1.GuestStats
+	161, // 23: cladefs.cladefsd.v1.GuestStats.counters:type_name -> cladefs.cladefsd.v1.GuestStats.CountersEntry
+	162, // 24: cladefs.cladefsd.v1.GuestStats.histograms:type_name -> cladefs.cladefsd.v1.GuestStats.HistogramsEntry
+	163, // 25: cladefs.cladefsd.v1.ObjectStorageStats.requests:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.RequestsEntry
+	164, // 26: cladefs.cladefsd.v1.ObjectStorageStats.uploaded_bytes:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.UploadedBytesEntry
+	165, // 27: cladefs.cladefsd.v1.ObjectStorageStats.failures:type_name -> cladefs.cladefsd.v1.ObjectStorageStats.FailuresEntry
+	99,  // 28: cladefs.cladefsd.v1.SetPeersRequest.peers:type_name -> cladefs.cladefsd.v1.PeerEndpoint
+	99,  // 29: cladefs.cladefsd.v1.SetScopedPeersRequest.peers:type_name -> cladefs.cladefsd.v1.PeerEndpoint
+	114, // 30: cladefs.cladefsd.v1.ShredCellResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
+	114, // 31: cladefs.cladefsd.v1.ForgetTenantKeysResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
+	114, // 32: cladefs.cladefsd.v1.ShredTenantResponse.forgotten:type_name -> cladefs.cladefsd.v1.Forgotten
+	113, // 33: cladefs.cladefsd.v1.ReloadKmsResponse.master_keys:type_name -> cladefs.cladefsd.v1.MasterKeysReloaded
+	121, // 34: cladefs.cladefsd.v1.ServeVmCellsRequest.cells:type_name -> cladefs.cladefsd.v1.VmCellGrant
+	125, // 35: cladefs.cladefsd.v1.VerifyDiskDaxResponse.samples:type_name -> cladefs.cladefsd.v1.DaxMismatchSample
+	46,  // 36: cladefs.cladefsd.v1.ServePostCopyMemoryRequest.target:type_name -> cladefs.cladefsd.v1.ServeMemoryRequest
+	135, // 37: cladefs.cladefsd.v1.CellHandover.cells:type_name -> cladefs.cladefsd.v1.HandoverCell
+	134, // 38: cladefs.cladefsd.v1.AllowCellPreCopyRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	134, // 39: cladefs.cladefsd.v1.CancelCellPreCopyRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	134, // 40: cladefs.cladefsd.v1.PreCopyCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	134, // 41: cladefs.cladefsd.v1.StartCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	134, // 42: cladefs.cladefsd.v1.ReceiveCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	134, // 43: cladefs.cladefsd.v1.AbortCellHandoverRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	134, // 44: cladefs.cladefsd.v1.FinishVmMigrationRequest.plan:type_name -> cladefs.cladefsd.v1.CellHandover
+	81,  // 45: cladefs.cladefsd.v1.GuestStats.HistogramsEntry.value:type_name -> cladefs.cladefsd.v1.Histogram
+	37,  // 46: cladefs.cladefsd.v1.Cladefsd.CreateCell:input_type -> cladefs.cladefsd.v1.CreateCellRequest
+	39,  // 47: cladefs.cladefsd.v1.Cladefsd.ImportImage:input_type -> cladefs.cladefsd.v1.ImportImageRequest
+	41,  // 48: cladefs.cladefsd.v1.Cladefsd.ImportMemory:input_type -> cladefs.cladefsd.v1.ImportMemoryRequest
+	43,  // 49: cladefs.cladefsd.v1.Cladefsd.ForkCell:input_type -> cladefs.cladefsd.v1.ForkCellRequest
+	44,  // 50: cladefs.cladefsd.v1.Cladefsd.WarmVersion:input_type -> cladefs.cladefsd.v1.WarmVersionRequest
+	46,  // 51: cladefs.cladefsd.v1.Cladefsd.ServeMemory:input_type -> cladefs.cladefsd.v1.ServeMemoryRequest
+	129, // 52: cladefs.cladefsd.v1.Cladefsd.StartMemoryPostCopy:input_type -> cladefs.cladefsd.v1.StartMemoryPostCopyRequest
+	131, // 53: cladefs.cladefsd.v1.Cladefsd.ServePostCopyMemory:input_type -> cladefs.cladefsd.v1.ServePostCopyMemoryRequest
+	132, // 54: cladefs.cladefsd.v1.Cladefsd.WaitMemoryPostCopy:input_type -> cladefs.cladefsd.v1.WaitMemoryPostCopyRequest
+	136, // 55: cladefs.cladefsd.v1.Cladefsd.AllowCellPreCopy:input_type -> cladefs.cladefsd.v1.AllowCellPreCopyRequest
+	138, // 56: cladefs.cladefsd.v1.Cladefsd.CancelCellPreCopy:input_type -> cladefs.cladefsd.v1.CancelCellPreCopyRequest
+	140, // 57: cladefs.cladefsd.v1.Cladefsd.PreCopyCellHandover:input_type -> cladefs.cladefsd.v1.PreCopyCellHandoverRequest
+	142, // 58: cladefs.cladefsd.v1.Cladefsd.QuiesceCellHandover:input_type -> cladefs.cladefsd.v1.QuiesceCellHandoverRequest
+	144, // 59: cladefs.cladefsd.v1.Cladefsd.StartCellHandover:input_type -> cladefs.cladefsd.v1.StartCellHandoverRequest
+	146, // 60: cladefs.cladefsd.v1.Cladefsd.ReceiveCellHandover:input_type -> cladefs.cladefsd.v1.ReceiveCellHandoverRequest
+	148, // 61: cladefs.cladefsd.v1.Cladefsd.AbortCellHandover:input_type -> cladefs.cladefsd.v1.AbortCellHandoverRequest
+	150, // 62: cladefs.cladefsd.v1.Cladefsd.FinishVmMigration:input_type -> cladefs.cladefsd.v1.FinishVmMigrationRequest
+	152, // 63: cladefs.cladefsd.v1.Cladefsd.FinishHostMigration:input_type -> cladefs.cladefsd.v1.FinishHostMigrationRequest
+	154, // 64: cladefs.cladefsd.v1.Cladefsd.EndMemoryPostCopy:input_type -> cladefs.cladefsd.v1.EndMemoryPostCopyRequest
+	49,  // 65: cladefs.cladefsd.v1.Cladefsd.DeleteCell:input_type -> cladefs.cladefsd.v1.DeleteCellRequest
+	51,  // 66: cladefs.cladefsd.v1.Cladefsd.DropCell:input_type -> cladefs.cladefsd.v1.DropCellRequest
+	53,  // 67: cladefs.cladefsd.v1.Cladefsd.ResizeCell:input_type -> cladefs.cladefsd.v1.ResizeCellRequest
+	55,  // 68: cladefs.cladefsd.v1.Cladefsd.PlaceCell:input_type -> cladefs.cladefsd.v1.PlaceCellRequest
+	66,  // 69: cladefs.cladefsd.v1.Cladefsd.MakePublic:input_type -> cladefs.cladefsd.v1.MakePublicRequest
+	57,  // 70: cladefs.cladefsd.v1.Cladefsd.MakeVersion:input_type -> cladefs.cladefsd.v1.MakeVersionRequest
+	59,  // 71: cladefs.cladefsd.v1.Cladefsd.ListVersions:input_type -> cladefs.cladefsd.v1.ListVersionsRequest
+	62,  // 72: cladefs.cladefsd.v1.Cladefsd.DropVersions:input_type -> cladefs.cladefsd.v1.DropVersionsRequest
+	64,  // 73: cladefs.cladefsd.v1.Cladefsd.ShareVersion:input_type -> cladefs.cladefsd.v1.ShareVersionRequest
+	68,  // 74: cladefs.cladefsd.v1.Cladefsd.SyncCell:input_type -> cladefs.cladefsd.v1.SyncCellRequest
+	70,  // 75: cladefs.cladefsd.v1.Cladefsd.StatCell:input_type -> cladefs.cladefsd.v1.StatCellRequest
+	127, // 76: cladefs.cladefsd.v1.Cladefsd.GetCellDiskUsage:input_type -> cladefs.cladefsd.v1.GetCellDiskUsageRequest
+	72,  // 77: cladefs.cladefsd.v1.Cladefsd.ListCells:input_type -> cladefs.cladefsd.v1.ListCellsRequest
+	75,  // 78: cladefs.cladefsd.v1.Cladefsd.GetCounters:input_type -> cladefs.cladefsd.v1.GetCountersRequest
+	77,  // 79: cladefs.cladefsd.v1.Cladefsd.GetStats:input_type -> cladefs.cladefsd.v1.GetStatsRequest
+	83,  // 80: cladefs.cladefsd.v1.Cladefsd.Grant:input_type -> cladefs.cladefsd.v1.GrantRequest
+	85,  // 81: cladefs.cladefsd.v1.Cladefsd.Revoke:input_type -> cladefs.cladefsd.v1.RevokeRequest
+	87,  // 82: cladefs.cladefsd.v1.Cladefsd.SetMemoryLimit:input_type -> cladefs.cladefsd.v1.SetMemoryLimitRequest
+	89,  // 83: cladefs.cladefsd.v1.Cladefsd.SetMemoryWeight:input_type -> cladefs.cladefsd.v1.SetMemoryWeightRequest
+	91,  // 84: cladefs.cladefsd.v1.Cladefsd.SetTenantInFlight:input_type -> cladefs.cladefsd.v1.SetTenantInFlightRequest
+	93,  // 85: cladefs.cladefsd.v1.Cladefsd.ShrinkMemory:input_type -> cladefs.cladefsd.v1.ShrinkMemoryRequest
+	95,  // 86: cladefs.cladefsd.v1.Cladefsd.SetDiskLimit:input_type -> cladefs.cladefsd.v1.SetDiskLimitRequest
+	97,  // 87: cladefs.cladefsd.v1.Cladefsd.SetDiskWeight:input_type -> cladefs.cladefsd.v1.SetDiskWeightRequest
+	103, // 88: cladefs.cladefsd.v1.Cladefsd.GetTenantDisk:input_type -> cladefs.cladefsd.v1.GetTenantDiskRequest
+	100, // 89: cladefs.cladefsd.v1.Cladefsd.SetPeers:input_type -> cladefs.cladefsd.v1.SetPeersRequest
+	101, // 90: cladefs.cladefsd.v1.Cladefsd.SetScopedPeers:input_type -> cladefs.cladefsd.v1.SetScopedPeersRequest
+	105, // 91: cladefs.cladefsd.v1.Cladefsd.ShredCell:input_type -> cladefs.cladefsd.v1.ShredCellRequest
+	107, // 92: cladefs.cladefsd.v1.Cladefsd.ForgetTenantKeys:input_type -> cladefs.cladefsd.v1.ForgetTenantKeysRequest
+	109, // 93: cladefs.cladefsd.v1.Cladefsd.ShredTenant:input_type -> cladefs.cladefsd.v1.ShredTenantRequest
+	111, // 94: cladefs.cladefsd.v1.Cladefsd.ReloadKms:input_type -> cladefs.cladefsd.v1.ReloadKmsRequest
+	32,  // 95: cladefs.cladefsd.v1.Cladefsd.DecommissionHost:input_type -> cladefs.cladefsd.v1.DecommissionHostRequest
+	34,  // 96: cladefs.cladefsd.v1.Cladefsd.ListEphemeralHosts:input_type -> cladefs.cladefsd.v1.ListEphemeralHostsRequest
+	19,  // 97: cladefs.cladefsd.v1.Cladefsd.MigrateEphemeralCell:input_type -> cladefs.cladefsd.v1.MigrateEphemeralCellRequest
+	21,  // 98: cladefs.cladefsd.v1.Cladefsd.HandOverEphemeralCell:input_type -> cladefs.cladefsd.v1.HandOverEphemeralCellRequest
+	23,  // 99: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralMigration:input_type -> cladefs.cladefsd.v1.AbortEphemeralMigrationRequest
+	25,  // 100: cladefs.cladefsd.v1.Cladefsd.ListDisks:input_type -> cladefs.cladefsd.v1.ListDisksRequest
+	28,  // 101: cladefs.cladefsd.v1.Cladefsd.SetDiskGovernance:input_type -> cladefs.cladefsd.v1.SetDiskGovernanceRequest
+	30,  // 102: cladefs.cladefsd.v1.Cladefsd.WaitEphemeralHandOver:input_type -> cladefs.cladefsd.v1.WaitEphemeralHandOverRequest
+	115, // 103: cladefs.cladefsd.v1.Cladefsd.PrepareEphemeralPromotion:input_type -> cladefs.cladefsd.v1.PrepareEphemeralPromotionRequest
+	117, // 104: cladefs.cladefsd.v1.Cladefsd.PromoteEphemeralCell:input_type -> cladefs.cladefsd.v1.PromoteEphemeralCellRequest
+	119, // 105: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralPromotion:input_type -> cladefs.cladefsd.v1.AbortEphemeralPromotionRequest
+	5,   // 106: cladefs.cladefsd.v1.Cladefsd.Serve9p:input_type -> cladefs.cladefsd.v1.Serve9pRequest
+	7,   // 107: cladefs.cladefsd.v1.Cladefsd.Stop9p:input_type -> cladefs.cladefsd.v1.Stop9pRequest
+	9,   // 108: cladefs.cladefsd.v1.Cladefsd.List9pExports:input_type -> cladefs.cladefsd.v1.List9pExportsRequest
+	12,  // 109: cladefs.cladefsd.v1.Cladefsd.ServeNfs:input_type -> cladefs.cladefsd.v1.ServeNfsRequest
+	14,  // 110: cladefs.cladefsd.v1.Cladefsd.StopNfs:input_type -> cladefs.cladefsd.v1.StopNfsRequest
+	16,  // 111: cladefs.cladefsd.v1.Cladefsd.ListNfsExports:input_type -> cladefs.cladefsd.v1.ListNfsExportsRequest
+	122, // 112: cladefs.cladefsd.v1.Cladefsd.ServeVmCells:input_type -> cladefs.cladefsd.v1.ServeVmCellsRequest
+	124, // 113: cladefs.cladefsd.v1.Cladefsd.VerifyDiskDax:input_type -> cladefs.cladefsd.v1.VerifyDiskDaxRequest
+	38,  // 114: cladefs.cladefsd.v1.Cladefsd.CreateCell:output_type -> cladefs.cladefsd.v1.CreateCellResponse
+	40,  // 115: cladefs.cladefsd.v1.Cladefsd.ImportImage:output_type -> cladefs.cladefsd.v1.ImportImageResponse
+	42,  // 116: cladefs.cladefsd.v1.Cladefsd.ImportMemory:output_type -> cladefs.cladefsd.v1.ImportMemoryResponse
+	48,  // 117: cladefs.cladefsd.v1.Cladefsd.ForkCell:output_type -> cladefs.cladefsd.v1.ForkCellResponse
+	45,  // 118: cladefs.cladefsd.v1.Cladefsd.WarmVersion:output_type -> cladefs.cladefsd.v1.WarmVersionResponse
+	47,  // 119: cladefs.cladefsd.v1.Cladefsd.ServeMemory:output_type -> cladefs.cladefsd.v1.ServeMemoryResponse
+	130, // 120: cladefs.cladefsd.v1.Cladefsd.StartMemoryPostCopy:output_type -> cladefs.cladefsd.v1.StartMemoryPostCopyResponse
+	47,  // 121: cladefs.cladefsd.v1.Cladefsd.ServePostCopyMemory:output_type -> cladefs.cladefsd.v1.ServeMemoryResponse
+	133, // 122: cladefs.cladefsd.v1.Cladefsd.WaitMemoryPostCopy:output_type -> cladefs.cladefsd.v1.WaitMemoryPostCopyResponse
+	137, // 123: cladefs.cladefsd.v1.Cladefsd.AllowCellPreCopy:output_type -> cladefs.cladefsd.v1.AllowCellPreCopyResponse
+	139, // 124: cladefs.cladefsd.v1.Cladefsd.CancelCellPreCopy:output_type -> cladefs.cladefsd.v1.CancelCellPreCopyResponse
+	141, // 125: cladefs.cladefsd.v1.Cladefsd.PreCopyCellHandover:output_type -> cladefs.cladefsd.v1.PreCopyCellHandoverResponse
+	143, // 126: cladefs.cladefsd.v1.Cladefsd.QuiesceCellHandover:output_type -> cladefs.cladefsd.v1.QuiesceCellHandoverResponse
+	145, // 127: cladefs.cladefsd.v1.Cladefsd.StartCellHandover:output_type -> cladefs.cladefsd.v1.StartCellHandoverResponse
+	147, // 128: cladefs.cladefsd.v1.Cladefsd.ReceiveCellHandover:output_type -> cladefs.cladefsd.v1.ReceiveCellHandoverResponse
+	149, // 129: cladefs.cladefsd.v1.Cladefsd.AbortCellHandover:output_type -> cladefs.cladefsd.v1.AbortCellHandoverResponse
+	151, // 130: cladefs.cladefsd.v1.Cladefsd.FinishVmMigration:output_type -> cladefs.cladefsd.v1.FinishVmMigrationResponse
+	153, // 131: cladefs.cladefsd.v1.Cladefsd.FinishHostMigration:output_type -> cladefs.cladefsd.v1.FinishHostMigrationResponse
+	155, // 132: cladefs.cladefsd.v1.Cladefsd.EndMemoryPostCopy:output_type -> cladefs.cladefsd.v1.EndMemoryPostCopyResponse
+	50,  // 133: cladefs.cladefsd.v1.Cladefsd.DeleteCell:output_type -> cladefs.cladefsd.v1.DeleteCellResponse
+	52,  // 134: cladefs.cladefsd.v1.Cladefsd.DropCell:output_type -> cladefs.cladefsd.v1.DropCellResponse
+	54,  // 135: cladefs.cladefsd.v1.Cladefsd.ResizeCell:output_type -> cladefs.cladefsd.v1.ResizeCellResponse
+	56,  // 136: cladefs.cladefsd.v1.Cladefsd.PlaceCell:output_type -> cladefs.cladefsd.v1.PlaceCellResponse
+	67,  // 137: cladefs.cladefsd.v1.Cladefsd.MakePublic:output_type -> cladefs.cladefsd.v1.MakePublicResponse
+	58,  // 138: cladefs.cladefsd.v1.Cladefsd.MakeVersion:output_type -> cladefs.cladefsd.v1.MakeVersionResponse
+	61,  // 139: cladefs.cladefsd.v1.Cladefsd.ListVersions:output_type -> cladefs.cladefsd.v1.ListVersionsResponse
+	63,  // 140: cladefs.cladefsd.v1.Cladefsd.DropVersions:output_type -> cladefs.cladefsd.v1.DropVersionsResponse
+	65,  // 141: cladefs.cladefsd.v1.Cladefsd.ShareVersion:output_type -> cladefs.cladefsd.v1.ShareVersionResponse
+	69,  // 142: cladefs.cladefsd.v1.Cladefsd.SyncCell:output_type -> cladefs.cladefsd.v1.SyncCellResponse
+	71,  // 143: cladefs.cladefsd.v1.Cladefsd.StatCell:output_type -> cladefs.cladefsd.v1.StatCellResponse
+	128, // 144: cladefs.cladefsd.v1.Cladefsd.GetCellDiskUsage:output_type -> cladefs.cladefsd.v1.GetCellDiskUsageResponse
+	73,  // 145: cladefs.cladefsd.v1.Cladefsd.ListCells:output_type -> cladefs.cladefsd.v1.ListCellsResponse
+	76,  // 146: cladefs.cladefsd.v1.Cladefsd.GetCounters:output_type -> cladefs.cladefsd.v1.GetCountersResponse
+	78,  // 147: cladefs.cladefsd.v1.Cladefsd.GetStats:output_type -> cladefs.cladefsd.v1.GetStatsResponse
+	84,  // 148: cladefs.cladefsd.v1.Cladefsd.Grant:output_type -> cladefs.cladefsd.v1.GrantResponse
+	86,  // 149: cladefs.cladefsd.v1.Cladefsd.Revoke:output_type -> cladefs.cladefsd.v1.RevokeResponse
+	88,  // 150: cladefs.cladefsd.v1.Cladefsd.SetMemoryLimit:output_type -> cladefs.cladefsd.v1.SetMemoryLimitResponse
+	90,  // 151: cladefs.cladefsd.v1.Cladefsd.SetMemoryWeight:output_type -> cladefs.cladefsd.v1.SetMemoryWeightResponse
+	92,  // 152: cladefs.cladefsd.v1.Cladefsd.SetTenantInFlight:output_type -> cladefs.cladefsd.v1.SetTenantInFlightResponse
+	94,  // 153: cladefs.cladefsd.v1.Cladefsd.ShrinkMemory:output_type -> cladefs.cladefsd.v1.ShrinkMemoryResponse
+	96,  // 154: cladefs.cladefsd.v1.Cladefsd.SetDiskLimit:output_type -> cladefs.cladefsd.v1.SetDiskLimitResponse
+	98,  // 155: cladefs.cladefsd.v1.Cladefsd.SetDiskWeight:output_type -> cladefs.cladefsd.v1.SetDiskWeightResponse
+	104, // 156: cladefs.cladefsd.v1.Cladefsd.GetTenantDisk:output_type -> cladefs.cladefsd.v1.GetTenantDiskResponse
+	102, // 157: cladefs.cladefsd.v1.Cladefsd.SetPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
+	102, // 158: cladefs.cladefsd.v1.Cladefsd.SetScopedPeers:output_type -> cladefs.cladefsd.v1.SetPeersResponse
+	106, // 159: cladefs.cladefsd.v1.Cladefsd.ShredCell:output_type -> cladefs.cladefsd.v1.ShredCellResponse
+	108, // 160: cladefs.cladefsd.v1.Cladefsd.ForgetTenantKeys:output_type -> cladefs.cladefsd.v1.ForgetTenantKeysResponse
+	110, // 161: cladefs.cladefsd.v1.Cladefsd.ShredTenant:output_type -> cladefs.cladefsd.v1.ShredTenantResponse
+	112, // 162: cladefs.cladefsd.v1.Cladefsd.ReloadKms:output_type -> cladefs.cladefsd.v1.ReloadKmsResponse
+	33,  // 163: cladefs.cladefsd.v1.Cladefsd.DecommissionHost:output_type -> cladefs.cladefsd.v1.DecommissionHostResponse
+	35,  // 164: cladefs.cladefsd.v1.Cladefsd.ListEphemeralHosts:output_type -> cladefs.cladefsd.v1.ListEphemeralHostsResponse
+	20,  // 165: cladefs.cladefsd.v1.Cladefsd.MigrateEphemeralCell:output_type -> cladefs.cladefsd.v1.MigrateEphemeralCellResponse
+	22,  // 166: cladefs.cladefsd.v1.Cladefsd.HandOverEphemeralCell:output_type -> cladefs.cladefsd.v1.HandOverEphemeralCellResponse
+	24,  // 167: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralMigration:output_type -> cladefs.cladefsd.v1.AbortEphemeralMigrationResponse
+	26,  // 168: cladefs.cladefsd.v1.Cladefsd.ListDisks:output_type -> cladefs.cladefsd.v1.ListDisksResponse
+	29,  // 169: cladefs.cladefsd.v1.Cladefsd.SetDiskGovernance:output_type -> cladefs.cladefsd.v1.SetDiskGovernanceResponse
+	31,  // 170: cladefs.cladefsd.v1.Cladefsd.WaitEphemeralHandOver:output_type -> cladefs.cladefsd.v1.WaitEphemeralHandOverResponse
+	116, // 171: cladefs.cladefsd.v1.Cladefsd.PrepareEphemeralPromotion:output_type -> cladefs.cladefsd.v1.PrepareEphemeralPromotionResponse
+	118, // 172: cladefs.cladefsd.v1.Cladefsd.PromoteEphemeralCell:output_type -> cladefs.cladefsd.v1.PromoteEphemeralCellResponse
+	120, // 173: cladefs.cladefsd.v1.Cladefsd.AbortEphemeralPromotion:output_type -> cladefs.cladefsd.v1.AbortEphemeralPromotionResponse
+	6,   // 174: cladefs.cladefsd.v1.Cladefsd.Serve9p:output_type -> cladefs.cladefsd.v1.Serve9pResponse
+	8,   // 175: cladefs.cladefsd.v1.Cladefsd.Stop9p:output_type -> cladefs.cladefsd.v1.Stop9pResponse
+	10,  // 176: cladefs.cladefsd.v1.Cladefsd.List9pExports:output_type -> cladefs.cladefsd.v1.List9pExportsResponse
+	13,  // 177: cladefs.cladefsd.v1.Cladefsd.ServeNfs:output_type -> cladefs.cladefsd.v1.ServeNfsResponse
+	15,  // 178: cladefs.cladefsd.v1.Cladefsd.StopNfs:output_type -> cladefs.cladefsd.v1.StopNfsResponse
+	17,  // 179: cladefs.cladefsd.v1.Cladefsd.ListNfsExports:output_type -> cladefs.cladefsd.v1.ListNfsExportsResponse
+	123, // 180: cladefs.cladefsd.v1.Cladefsd.ServeVmCells:output_type -> cladefs.cladefsd.v1.ServeVmCellsResponse
+	126, // 181: cladefs.cladefsd.v1.Cladefsd.VerifyDiskDax:output_type -> cladefs.cladefsd.v1.VerifyDiskDaxResponse
+	114, // [114:182] is the sub-list for method output_type
+	46,  // [46:114] is the sub-list for method input_type
+	46,  // [46:46] is the sub-list for extension type_name
+	46,  // [46:46] is the sub-list for extension extendee
+	0,   // [0:46] is the sub-list for field type_name
 }
 
 func init() { file_cladefs_cladefsd_v1_cladefsd_proto_init() }
@@ -9758,28 +10908,28 @@ func file_cladefs_cladefsd_v1_cladefsd_proto_init() {
 	if File_cladefs_cladefsd_v1_cladefsd_proto != nil {
 		return
 	}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[30].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[23].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[32].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[38].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[39].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[45].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[46].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[48].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[41].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[71].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[74].OneofWrappers = []any{}
 	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[78].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[81].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[85].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[89].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[93].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[95].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[97].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[105].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[106].OneofWrappers = []any{}
-	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[124].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[82].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[86].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[88].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[90].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[98].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[99].OneofWrappers = []any{}
+	file_cladefs_cladefsd_v1_cladefsd_proto_msgTypes[117].OneofWrappers = []any{}
 	type x struct{}
 	out := protoimpl.TypeBuilder{
 		File: protoimpl.DescBuilder{
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc), len(file_cladefs_cladefsd_v1_cladefsd_proto_rawDesc)),
 			NumEnums:      5,
-			NumMessages:   141,
+			NumMessages:   161,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

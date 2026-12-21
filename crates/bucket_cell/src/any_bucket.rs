@@ -47,18 +47,12 @@ trait Erased: Send + Sync + 'static {
     ) -> BoxFuture<'_, Result<Version, Error>>;
     fn delete(&self, key: String) -> BoxFuture<'_, Result<(), Error>>;
     fn delete_batch(&self, keys: Vec<String>) -> BoxFuture<'_, Result<(), Error>>;
-    fn rewritable(&self, key: String) -> BoxFuture<'_, ()>;
-    fn rewrites_spaced(&self) -> bool;
     fn now(&self) -> u64;
     fn pause(&self, failures: u32) -> BoxFuture<'_, ()>;
     fn stopping(&self) -> BoxFuture<'_, ()>;
     fn random_u64(&self) -> u64;
     fn ratchet(&self) -> &formats::Ratchet;
-    fn storage_for(&self, cell: crate::layout::CellId) -> BoxFuture<'_, Result<u32, crate::Error>>;
-    fn storage_for_once(
-        &self,
-        cell: crate::layout::CellId,
-    ) -> BoxFuture<'_, Result<u32, crate::Error>>;
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet>;
 }
 
 impl<B: Bucket> Erased for B {
@@ -126,14 +120,6 @@ impl<B: Bucket> Erased for B {
         })
     }
 
-    fn rewritable(&self, key: String) -> BoxFuture<'_, ()> {
-        Box::pin(async move { Bucket::rewritable(self, &key).await })
-    }
-
-    fn rewrites_spaced(&self) -> bool {
-        Bucket::rewrites_spaced(self)
-    }
-
     fn now(&self) -> u64 {
         Bucket::now(self)
     }
@@ -154,15 +140,8 @@ impl<B: Bucket> Erased for B {
         Bucket::ratchet(self)
     }
 
-    fn storage_for(&self, cell: crate::layout::CellId) -> BoxFuture<'_, Result<u32, crate::Error>> {
-        Box::pin(async move { Bucket::storage_for(self, cell).await })
-    }
-
-    fn storage_for_once(
-        &self,
-        cell: crate::layout::CellId,
-    ) -> BoxFuture<'_, Result<u32, crate::Error>> {
-        Box::pin(async move { Bucket::storage_for_once(self, cell).await })
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        Bucket::ratchet_shared(self)
     }
 }
 
@@ -244,14 +223,6 @@ impl Bucket for AnyBucket {
         self.0.delete_batch(keys.iter().map(|&key| key.to_owned()).collect())
     }
 
-    fn rewritable(&self, key: &str) -> impl Future<Output = ()> + Send {
-        self.0.rewritable(key.to_owned())
-    }
-
-    fn rewrites_spaced(&self) -> bool {
-        self.0.rewrites_spaced()
-    }
-
     fn now(&self) -> u64 {
         self.0.now()
     }
@@ -272,17 +243,7 @@ impl Bucket for AnyBucket {
         self.0.ratchet()
     }
 
-    fn storage_for(
-        &self,
-        cell: crate::layout::CellId,
-    ) -> impl Future<Output = Result<u32, crate::Error>> + Send {
-        self.0.storage_for(cell)
-    }
-
-    fn storage_for_once(
-        &self,
-        cell: crate::layout::CellId,
-    ) -> impl Future<Output = Result<u32, crate::Error>> + Send {
-        self.0.storage_for_once(cell)
+    fn ratchet_shared(&self) -> Arc<formats::Ratchet> {
+        self.0.ratchet_shared()
     }
 }

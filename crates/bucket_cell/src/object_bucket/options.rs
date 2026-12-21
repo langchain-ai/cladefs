@@ -50,9 +50,7 @@ pub(crate) fn decode_object_path(raw: &str) -> String {
 /// 25 ms away, which made Fxfs's commits wait (TASK-61, TASK-62), or one failing for a while
 /// (TASK-330.3).
 pub fn object_store_at(url: &str) -> Result<(Arc<dyn ObjectStore>, String), String> {
-    let options = resolve_option_values(
-        env_bucket_options().into_iter().filter(|(name, _)| unnumbered(name) == name.as_str()),
-    )?;
+    let options = resolve_option_values(env_bucket_options())?;
     object_store_with(url, options, &Client::DEFAULT)
 }
 
@@ -74,16 +72,14 @@ pub(super) type Pages = Option<Arc<dyn PaginatedListStore>>;
 /// cladefs: what a bucket's URL reaches ([`reach`]).
 pub(crate) struct Reached {
     pub objects: Arc<dyn ObjectStore>,
-    /// Sibling cloud store with `max_retries = 0` for [`ObjectBucket::put_once`].
-    pub no_retry: Option<Arc<dyn ObjectStore>>,
     /// The same backend, which lists a level of keys a page a request, if it does: S3's, GCS's and
     /// Azure's, degraded as its objects are if they are ([`crate::faults::FaultyPages`]).
     pub pages: Pages,
     /// The prefix the URL names in it.
     pub prefix: String,
-    /// cladefs: how far apart its backend takes writes of one key ([`Rewrites`], TASK-690): GCS's
-    /// [`GCS_REWRITE_EVERY`], or a degraded backend's that refuses them faster
-    /// ([`crate::faults::Fault::rewrite_every`]).
+    /// cladefs: reactive cooldown duration applied after the backend returns a rate-limit error
+    /// (HTTP 429 or gRPC `ResourceExhausted`, [`Rewrites`], TASK-690): zero defaults to
+    /// [`GCS_REWRITE_EVERY`], or matches [`crate::faults::Fault::rewrite_every`] when degraded.
     pub rewrite_every: std::time::Duration,
     /// cladefs: its clock, as it dates objects (board 8467): the host's, of files and memory; of a
     /// cloud's, as its responses date them.
@@ -93,7 +89,7 @@ pub(crate) struct Reached {
 }
 
 /// Whether `name` (case-insensitive) is a configuration option recognized by one of the cloud
-/// `object_store` builders (S3, GCS, Azure): what [`Registered`] retains from the process
+/// `object_store` builders (S3, GCS, Azure): what [`BucketOptions`] retains from the process
 /// environment (board 9684), excluding unrelated secrets (`CLADEFS_MASTER_KEY`, KMS tokens, etc.).
 pub(super) fn is_bucket_option(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
@@ -103,126 +99,31 @@ pub(super) fn is_bucket_option(name: &str) -> bool {
         || lower.parse::<object_store::azure::AzureConfigKey>().is_ok()
 }
 
-/// Additional `object_store`-specific S3/GCS/Azure credential option names beyond
-/// `extent_keys::kms::vars`'s cloud credential groups (board 9684, hotbed review 117): any
-/// variable in a cloud's group set by a numbered bucket replaces the host's variables in that
-/// group as a whole. Shared aliases (such as `TOKEN` and `SKIP_SIGNATURE`) appear in every cloud
-/// group that accepts them so overriding any cloud drops its shared host aliases too.
-pub(super) const S3_EXTRA_CREDENTIAL_VARS: &[&str] = &[
-    "ACCESS_KEY_ID",
-    "SECRET_ACCESS_KEY",
-    "SESSION_TOKEN",
-    "AWS_TOKEN",
-    "TOKEN",
-    "AWS_SKIP_SIGNATURE",
-    "SKIP_SIGNATURE",
-    "AWS_DEFAULT_PROFILE",
-    "AWS_METADATA_ENDPOINT",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-];
-
-pub(super) const GCS_EXTRA_CREDENTIAL_VARS: &[&str] = &[
-    "SERVICE_ACCOUNT",
-    "SERVICE_ACCOUNT_PATH",
-    "SERVICE_ACCOUNT_KEY",
-    "GOOGLE_SERVICE_ACCOUNT",
-    "GOOGLE_SERVICE_ACCOUNT_PATH",
-    "GOOGLE_SERVICE_ACCOUNT_KEY",
-    "APPLICATION_CREDENTIALS",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_BEARER_TOKEN",
-    "GOOGLE_SKIP_SIGNATURE",
-    "SKIP_SIGNATURE",
-];
-
-pub(super) const AZURE_EXTRA_CREDENTIAL_VARS: &[&str] = &[
-    "AZURE_STORAGE_ACCOUNT_KEY",
-    "AZURE_STORAGE_ACCESS_KEY",
-    "AZURE_STORAGE_MASTER_KEY",
-    "ACCOUNT_KEY",
-    "ACCESS_KEY",
-    "MASTER_KEY",
-    "AZURE_STORAGE_SAS_KEY",
-    "AZURE_STORAGE_SAS_TOKEN",
-    "SAS_KEY",
-    "SAS_TOKEN",
-    "AZURE_STORAGE_TOKEN",
-    "AZURE_STORAGE_BEARER_TOKEN",
-    "BEARER_TOKEN",
-    "TOKEN",
-    "AZURE_STORAGE_CLIENT_ID",
-    "AZURE_STORAGE_CLIENT_SECRET",
-    "AZURE_STORAGE_TENANT_ID",
-    "AZURE_STORAGE_AUTHORITY_HOST",
-    "AZURE_STORAGE_CONNECTION_STRING",
-    "CONNECTION_STRING",
-    "AZURE_USE_AZURE_CLI",
-    "AZURE_SKIP_SIGNATURE",
-    "SKIP_SIGNATURE",
-    "AZURE_MSI_ENDPOINT",
-    "AZURE_MSI_RESOURCE_ID",
-    "AZURE_OBJECT_ID",
-    "AZURE_FEDERATED_TOKEN_FILE",
-    "AZURE_USE_WORKLOAD_IDENTITY",
-];
-
-pub(super) const AWS_GROUP: u8 = 1 << 0;
-pub(super) const GCP_GROUP: u8 = 1 << 1;
-pub(super) const AZURE_GROUP: u8 = 1 << 2;
-
-/// Bitmask of cloud credential groups (`AWS_GROUP`, `GCP_GROUP`, `AZURE_GROUP`) that recognize
-/// `name` (case-insensitive). A shared alias like `TOKEN` or `SKIP_SIGNATURE` sets every cloud's
-/// bit that accepts it (hotbed review 117).
-pub(super) fn credential_groups(name: &str) -> u8 {
-    let contains = |list: &[&str]| list.iter().any(|var| var.eq_ignore_ascii_case(name));
-    let mut mask = 0;
-    if contains(AWS_CREDENTIAL_VARS) || contains(S3_EXTRA_CREDENTIAL_VARS) {
-        mask |= AWS_GROUP;
-    }
-    if contains(GCP_CREDENTIAL_VARS) || contains(GCS_EXTRA_CREDENTIAL_VARS) {
-        mask |= GCP_GROUP;
-    }
-    if contains(AZURE_CREDENTIAL_VARS) || contains(AZURE_EXTRA_CREDENTIAL_VARS) {
-        mask |= AZURE_GROUP;
-    }
-    mask
-}
-
-/// Whether a numbered bucket's own variable `ours` replaces the host's `theirs`: same name
-/// (case-insensitive) or overlapping cloud credential group (board 9684, hotbed review 117).
-pub(super) fn replaces_host_option(ours: &str, theirs: &str) -> bool {
-    ours.eq_ignore_ascii_case(theirs) || (credential_groups(ours) & credential_groups(theirs)) != 0
-}
-
 /// A retained bucket-option value: valid UTF-8 wrapped in [`Zeroizing`], or `Invalid(env_name)`
-/// recording that a recognized variable held non-UTF-8 bytes so opening a bucket selecting it
-/// fails explicitly instead of silently falling back to host credentials (hotbed review 117).
+/// recording that a recognized variable held non-UTF-8 bytes so opening a bucket fails explicitly
+/// instead of silently dropping the variable (hotbed review 117).
 #[derive(Clone)]
 pub(super) enum OptionValue {
     Valid(Zeroizing<String>),
     Invalid(String),
 }
 
-/// Filters `(OsString, OsString)` environment pairs down to recognized bucket-option variables
-/// (host and `CLADEFSD_BUCKET_<N>_*`), zeroizing secret bytes and marking non-UTF-8 values as
-/// [`OptionValue::Invalid`] so they are refused rather than silently dropped (board 9684,
-/// hotbed review 117).
+/// Filters `(OsString, OsString)` environment pairs down to recognized bucket-option variables,
+/// zeroizing secret bytes and marking non-UTF-8 values as [`OptionValue::Invalid`] so they are
+/// refused rather than silently dropped (board 9684, hotbed review 117).
 pub(super) fn filter_os_bucket_options(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> Vec<(String, OptionValue)> {
     let mut kept = Vec::new();
     for (name, value) in vars {
-        let Some(name) = name.to_str().filter(|name| is_bucket_option(unnumbered(name))) else {
+        let Some(name) = name.to_str().filter(|name| is_bucket_option(name)) else {
             continue;
         };
         match value.into_string() {
             Ok(text) => kept.push((name.to_owned(), OptionValue::Valid(Zeroizing::new(text)))),
             Err(non_utf8) => {
-                // Scrub raw secret bytes, then retain a sentinel so opening a bucket that selects
-                // this variable refuses it instead of falling back to host credentials.
+                // Scrub raw secret bytes, then retain a sentinel so opening a bucket refuses it
+                // instead of silently dropping the option.
                 drop(Zeroizing::new(non_utf8.into_encoded_bytes()));
                 kept.push((name.to_owned(), OptionValue::Invalid(name.to_owned())));
             }
@@ -231,8 +132,8 @@ pub(super) fn filter_os_bucket_options(
     kept
 }
 
-/// Reads only bucket-option variables (host and `CLADEFSD_BUCKET_<N>_*`) from the process
-/// environment, wrapping values in [`Zeroizing`] so secrets are scrubbed on drop (board 9684).
+/// Reads only bucket-option variables from the process environment, wrapping values in
+/// [`Zeroizing`] so secrets are scrubbed on drop (board 9684).
 pub(super) fn env_bucket_options() -> Vec<(String, OptionValue)> {
     filter_os_bucket_options(node_local::env::vars_os())
 }
@@ -254,64 +155,47 @@ pub(super) fn resolve_option_values(
     Ok(resolved)
 }
 
-/// cladefs: opens other buckets by the registry of buckets (TASK-633.3, TASK-633.4): the bucket
-/// numbered `number`, as the registry copy in the home bucket's root records it, or, for one that
-/// copy lacks, the root bucket's registry, the authority; at its URL, with the options `vars` give
-/// it ([`numbered_options`]), refused unless its identity is the one recorded
-/// ([`crate::Error::Mismatched`]); `NoBucket` for a number no registry records.
-///
-/// Retains only bucket-option variables in a shared zeroized snapshot (`Arc`), never unrelated
+/// cladefs: filtered, zeroized snapshot of cloud bucket-option variables (`AWS_*`, `GOOGLE_*`,
+/// `AZURE_*`), retaining only variables recognized by `object_store` builders and never unrelated
 /// process secrets (board 9684).
 #[derive(Clone)]
-pub struct Registered {
+pub struct BucketOptions {
     pub(super) vars: Arc<[(String, OptionValue)]>,
-    #[cfg(test)]
-    pub(super) test_stores: Arc<std::collections::HashMap<String, Arc<dyn ObjectStore>>>,
 }
 
-impl std::fmt::Debug for Registered {
+impl std::fmt::Debug for BucketOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_list().entries(self.vars.iter().map(|(name, _)| name)).finish()
     }
 }
 
-impl Registered {
-    /// Buckets opened with `vars`' options: the environment's, for a host
-    /// ([`Registered::from_env`]). Retains only variables bucket options read, zeroized on drop.
+impl BucketOptions {
+    /// Bucket options from explicit `(NAME, VALUE)` pairs. Retains only variables bucket options
+    /// read, zeroized on drop.
     pub fn new(vars: impl IntoIterator<Item = (String, String)>) -> Self {
         let filtered: Vec<(String, OptionValue)> = vars
             .into_iter()
             .filter_map(|(name, value)| {
                 let value = Zeroizing::new(value);
-                is_bucket_option(unnumbered(&name)).then_some((name, OptionValue::Valid(value)))
+                is_bucket_option(&name).then_some((name, OptionValue::Valid(value)))
             })
             .collect();
-        Self {
-            vars: filtered.into(),
-            #[cfg(test)]
-            test_stores: Arc::default(),
-        }
+        Self { vars: filtered.into() }
     }
 
     pub fn from_env() -> Self {
-        Self {
-            vars: env_bucket_options().into(),
-            #[cfg(test)]
-            test_stores: Arc::default(),
-        }
+        Self { vars: env_bucket_options().into() }
     }
 
-    /// Combines ambient cloud bucket-option environment variables (`AWS_*`, `GOOGLE_*`, `AZURE_*`,
-    /// `CLADEFSD_BUCKET_<N>_*`) with structured per-bucket `[buckets.<N>]` overrides from
-    /// [`cladefs_config::Config`], without mutating the process environment.
+    /// Combines ambient cloud bucket-option environment variables (`AWS_*`, `GOOGLE_*`, `AZURE_*`)
+    /// with options from [`cladefs_config::Config`], without mutating the process environment.
     pub fn from_config_and_env(cfg: &cladefs_config::Config) -> Self {
         Self::from_config_and_vars(cfg, [])
     }
 
     /// Combines ambient cloud bucket-option environment variables with caller-supplied extra
-    /// `(NAME, VALUE)` credential/option pairs (e.g. from a per-mount `cladefsd.env`) and
-    /// structured `[buckets.<N>]` overrides from [`cladefs_config::Config`], without mutating the
-    /// process environment.
+    /// `(NAME, VALUE)` credential/option pairs (e.g. from a per-mount `cladefsd.env`) and options
+    /// from [`cladefs_config::Config`], without mutating the process environment.
     pub fn from_config_and_vars(
         cfg: &cladefs_config::Config,
         extra: impl IntoIterator<Item = (String, String)>,
@@ -319,128 +203,18 @@ impl Registered {
         let mut vars = env_bucket_options();
         for (name, value) in extra.into_iter().chain(cfg.kms_and_bucket_vars()) {
             let value = Zeroizing::new(value);
-            if is_bucket_option(unnumbered(&name)) {
+            if is_bucket_option(&name) {
                 vars.push((name, OptionValue::Valid(value)));
             }
         }
-        Self {
-            vars: vars.into(),
-            #[cfg(test)]
-            test_stores: Arc::default(),
-        }
+        Self { vars: vars.into() }
     }
 
-    /// Opens the bucket at `url` using the host's unnumbered options in this shared snapshot.
+    /// Opens the bucket at `url` using the options in this shared snapshot.
     pub fn open_url(&self, url: &str) -> Result<ObjectBucket, String> {
-        let options = resolve_option_values(
-            self.vars
-                .iter()
-                .filter(|(name, _)| unnumbered(name) == name.as_str())
-                .map(|(name, value)| (name.clone(), value.clone())),
-        )?;
+        let options = resolve_option_values(self.vars.iter().cloned())?;
         Ok(ObjectBucket::reached(reach(url, options, &Client::DEFAULT)?))
     }
-
-    /// Opens the bucket numbered `number` at `url` using this shared snapshot.
-    pub fn open_url_numbered(&self, url: &str, number: u16) -> Result<ObjectBucket, String> {
-        let options =
-            resolve_option_values(numbered_option_values(self.vars.iter().cloned(), number))?;
-        Ok(ObjectBucket::reached(reach(url, options, &Client::DEFAULT)?))
-    }
-
-    /// The bucket `entry` records, checked to be it.
-    pub(crate) async fn reach(
-        &self,
-        entry: &crate::identity::Entry,
-    ) -> Result<ObjectBucket, crate::Error> {
-        let number = entry.number;
-        let url = entry.details.url.as_deref().ok_or(crate::Error::NoBucket(number))?;
-        #[cfg(test)]
-        let test_store = self.test_stores.get(url).cloned();
-        #[cfg(not(test))]
-        let test_store: Option<Arc<dyn ObjectStore>> = None;
-        let bucket = match test_store {
-            Some(store) => ObjectBucket::new(store, ""),
-            None => self
-                .open_url_numbered(url, number)
-                .map_err(|err| crate::Error::Read(format!("bucket {number} at {url}: {err}")))?,
-        };
-        crate::identity::verified(entry, crate::identity::get_once(&bucket).await?)?;
-        // Load and validate the member bucket's storage format gate (board 15151): rejects
-        // future-ratcheted member buckets with `Error::Gates` and pins storage-1 / pre-ratchet
-        // member buckets so `member.ratchet()` never silently defaults to v36.
-        crate::gates::load_once_for_host(&bucket, bucket.ratchet()).await?;
-        Ok(bucket)
-    }
-
-    /// What the registry records of the bucket numbered `number`, as `home` reaches it: its copy
-    /// in `home`'s root, or, for a number that copy lacks, the root bucket's registry, the
-    /// authority. `NoBucket` for a number neither records. cladefs: each read asked once, a bucket
-    /// out of reach failing it, as it fails the request it is for, which goes on without it or
-    /// tries again (board 5528); never waiting for that bucket.
-    pub async fn entry(
-        &self,
-        home: &impl Bucket,
-        number: u16,
-    ) -> Result<crate::identity::Entry, crate::Error> {
-        use crate::identity::{self, ROOT};
-        let copy = identity::registry_once(home).await?;
-        if let Some(entry) = copy.as_ref().and_then(|copy| copy.bucket(number)) {
-            return Ok(entry.clone());
-        }
-        let ours = identity::get_once(home).await?.ok_or(crate::Error::NoBucket(number))?;
-        let root = copy.as_ref().and_then(|copy| copy.bucket(ROOT));
-        let root = match (ours.number, root) {
-            (ROOT, _) | (_, None) => return Err(crate::Error::NoBucket(number)),
-            (_, Some(root)) => self.reach(root).await?,
-        };
-        let registry = identity::registry_once(&root).await?;
-        let entry = registry.as_ref().and_then(|registry| registry.bucket(number));
-        entry.cloned().ok_or(crate::Error::NoBucket(number))
-    }
-}
-
-/// cladefs: the options of the bucket numbered `number`, from the variables `vars` (TASK-633.3):
-/// each `CLADEFSD_BUCKET_<number>_<NAME>` as `NAME`, over the variable `NAME` itself, so that a
-/// host reaches buckets of other clouds, regions or accounts than its own's, each with its own
-/// credentials (`CLADEFSD_BUCKET_2_AWS_REGION`, `CLADEFSD_BUCKET_3_GOOGLE_SERVICE_ACCOUNT`).
-///
-/// Replaces cloud credential groups as a whole (board 9684): a bucket supplying any credential
-/// variable of a cloud inherits none of the host's credentials for that cloud, and never sees
-/// another bucket's `CLADEFSD_BUCKET_<M>_*` variables.
-pub fn numbered_options(
-    vars: impl IntoIterator<Item = (String, String)>,
-    number: u16,
-) -> Vec<(String, String)> {
-    numbered_generic_options(vars, number)
-}
-
-pub(super) fn numbered_option_values(
-    vars: impl IntoIterator<Item = (String, OptionValue)>,
-    number: u16,
-) -> Vec<(String, OptionValue)> {
-    numbered_generic_options(vars, number)
-}
-
-pub(super) fn numbered_generic_options<V: Clone>(
-    vars: impl IntoIterator<Item = (String, V)>,
-    number: u16,
-) -> Vec<(String, V)> {
-    let prefix = format!("CLADEFSD_BUCKET_{number}_");
-    let mut own = Vec::new();
-    let mut host = Vec::new();
-    for (name, value) in vars {
-        if let Some(rest) = name.strip_prefix(&prefix) {
-            own.push((rest.to_owned(), value));
-        } else if unnumbered(&name) == name.as_str() {
-            host.push((name, value));
-        }
-    }
-    let replaced = |name: &str| own.iter().any(|(theirs, _)| replaces_host_option(theirs, name));
-    let mut result: Vec<(String, V)> =
-        host.into_iter().filter(|(name, _)| !replaced(name)).collect();
-    result.extend(own);
-    result
 }
 
 /// cladefs: the provider of the bucket at `url`, as the registry of buckets records it
@@ -468,74 +242,63 @@ pub(crate) fn reach<V: AsRef<str>>(
     client: &Client,
 ) -> Result<Reached, String> {
     let url = url::Url::parse(url).map_err(|error| format!("{url}: {error}"))?;
-    let (backend, no_retry, pages, path, clock, file_create): (
-        Arc<dyn ObjectStore>,
-        Option<Arc<dyn ObjectStore>>,
-        _,
-        Path,
-        _,
-        FileCreate,
-    ) = match url.scheme() {
-        // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
-        "file" => {
-            let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
-            let local =
-                crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
-            let (backend, pages) = {
-                let local = Arc::new(local);
-                (local.clone() as Arc<dyn ObjectStore>, Some(local as Arc<dyn PaginatedListStore>))
-            };
-            (backend, None, pages, Path::default(), Clock::Host, FileCreate::Standard)
-        }
-        _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
-    };
-    let mut rewrite_every = rewrite_every_of(provider_of(url.as_str())?)?;
+    let (backend, pages, path, clock, file_create): (Arc<dyn ObjectStore>, _, Path, _, FileCreate) =
+        match url.scheme() {
+            // cladefs: `object_store`'s own refuses conditional updates (TASK-165.1).
+            "file" => {
+                let dir = url.to_file_path().map_err(|()| format!("{url}: no directory"))?;
+                let local =
+                    crate::local::Local::new(&dir).map_err(|error| format!("{url}: {error}"))?;
+                let (backend, pages) = {
+                    let local = Arc::new(local);
+                    (
+                        local.clone() as Arc<dyn ObjectStore>,
+                        Some(local as Arc<dyn PaginatedListStore>),
+                    )
+                };
+                (backend, pages, Path::default(), Clock::Host, FileCreate::Standard)
+            }
+            _ => cloud(&url, options, client).map_err(|error| format!("{url}: {error}"))?,
+        };
+    let mut rewrite_every = std::time::Duration::ZERO;
     // cladefs: degraded as the environment says, its pages too (board 5740).
-    let (objects, no_retry, pages, file_create): (
-        Arc<dyn ObjectStore>,
-        Option<Arc<dyn ObjectStore>>,
-        _,
-        FileCreate,
-    ) = match crate::faults::Faults::from_env()? {
-        Some(faults) => {
-            rewrite_every = rewrite_every.max(faults.now().rewrite_every);
-            let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
-                Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
-            });
-            let no_retry = no_retry.map(|store| -> Arc<dyn ObjectStore> {
-                Arc::new(crate::faults::Faulty::new(store, faults.clone()))
-            });
-            let file_create = match file_create {
-                FileCreate::HttpS3 {
-                    s3,
-                    client,
-                    region,
-                    s3_express,
-                    skip_signature,
-                    multipart,
-                    faults: _,
-                } => FileCreate::HttpS3 {
-                    s3,
-                    client,
-                    region,
-                    s3_express,
-                    skip_signature,
-                    multipart,
-                    faults: Some(faults.clone()),
-                },
-                FileCreate::Standard => FileCreate::Standard,
-            };
-            (Arc::new(crate::faults::Faulty::new(backend, faults)), no_retry, pages, file_create)
-        }
-        None => (backend, no_retry, pages, file_create),
-    };
+    let (objects, pages, file_create): (Arc<dyn ObjectStore>, _, FileCreate) =
+        match crate::faults::Faults::from_env()? {
+            Some(faults) => {
+                rewrite_every = faults.now().rewrite_every;
+                let pages = pages.map(|pages| -> Arc<dyn PaginatedListStore> {
+                    Arc::new(crate::faults::FaultyPages::new(pages, faults.clone()))
+                });
+                let file_create = match file_create {
+                    FileCreate::HttpS3 {
+                        s3,
+                        client,
+                        region,
+                        s3_express,
+                        skip_signature,
+                        multipart,
+                        faults: _,
+                    } => FileCreate::HttpS3 {
+                        s3,
+                        client,
+                        region,
+                        s3_express,
+                        skip_signature,
+                        multipart,
+                        faults: Some(faults.clone()),
+                    },
+                    FileCreate::Standard => FileCreate::Standard,
+                };
+                (Arc::new(crate::faults::Faulty::new(backend, faults)), pages, file_create)
+            }
+            None => (backend, pages, file_create),
+        };
     let prefix = path.to_string();
-    Ok(Reached { objects, no_retry, pages, prefix, rewrite_every, clock, file_create })
+    Ok(Reached { objects, pages, prefix, rewrite_every, clock, file_create })
 }
 
 /// cladefs: what [`cloud`] reaches.
-pub(super) type Cloud =
-    (Arc<dyn ObjectStore>, Option<Arc<dyn ObjectStore>>, Pages, Path, Clock, FileCreate);
+pub(super) type Cloud = (Arc<dyn ObjectStore>, Pages, Path, Clock, FileCreate);
 
 /// The backend of a URL of a cloud's, or of memory, the same backend as it lists a level of keys a
 /// page a request, if it does, the path it names in it, as `object_store::parse_url_opts` makes
@@ -592,8 +355,7 @@ pub(super) fn cloud<V: AsRef<str>>(
         let built = Arc::new(built);
         (built.clone() as Arc<dyn ObjectStore>, Some(built as Arc<dyn PaginatedListStore>))
     }
-    let no_retry_cfg = || object_store::RetryConfig { max_retries: 0, ..Default::default() };
-    let (backend, no_retry, pages, clock, file_create) = match scheme {
+    let (backend, pages, clock, file_create) = match scheme {
         Scheme::Memory => {
             // cladefs: the simulation's cloud at this URL, if it serves one, which every host of
             // the simulation reaches by it (`crate::clouds`, board 14521); else a store of this
@@ -603,7 +365,7 @@ pub(super) fn cloud<V: AsRef<str>>(
             #[cfg(not(madsim))]
             let served: Option<Arc<dyn ObjectStore>> = None;
             let memory = served.unwrap_or_else(|| Arc::new(object_store::memory::InMemory::new()));
-            (memory, None, None, Clock::Host, FileCreate::Standard)
+            (memory, None, Clock::Host, FileCreate::Standard)
         }
         Scheme::AmazonS3 => {
             let allow_http = options.iter().any(|(k, v)| {
@@ -747,8 +509,6 @@ pub(super) fn cloud<V: AsRef<str>>(
                     format!("https://s3.{region}.amazonaws.com/{resolved_bucket}")
                 }
             };
-            let s3_no_retry: Arc<dyn ObjectStore> =
-                Arc::new(make_s3_builder()?.with_retry(no_retry_cfg()).build()?);
             let backend: Arc<dyn ObjectStore> = s3.clone();
             let pages: Pages = Some(s3.clone() as Arc<dyn PaginatedListStore>);
             let mut client_opts = client.options();
@@ -781,7 +541,7 @@ pub(super) fn cloud<V: AsRef<str>>(
                 },
                 faults: None,
             };
-            (backend, Some(s3_no_retry), pages, Clock::Served(served), file_create)
+            (backend, pages, Clock::Served(served), file_create)
         }
         Scheme::GoogleCloudStorage => {
             let probe = configured!(object_store::gcp::GoogleCloudStorageBuilder);
@@ -875,9 +635,7 @@ pub(super) fn cloud<V: AsRef<str>>(
             })?);
             let backend: Arc<dyn ObjectStore> = gcs.clone();
             let pages: Pages = Some(gcs as Arc<dyn PaginatedListStore>);
-            // It retries nothing itself: its no-retry store is itself.
-            let no_retry = backend.clone();
-            (backend, Some(no_retry), pages, Clock::Served(served), FileCreate::Standard)
+            (backend, pages, Clock::Served(served), FileCreate::Standard)
         }
         Scheme::MicrosoftAzure => {
             let builder = configured!(object_store::azure::MicrosoftAzureBuilder);
@@ -898,19 +656,14 @@ pub(super) fn cloud<V: AsRef<str>>(
             }
             let azure = builder.build()?;
             let (backend, pages) = paged(azure);
-            let no_retry: Arc<dyn ObjectStore> = Arc::new(
-                configured!(object_store::azure::MicrosoftAzureBuilder)
-                    .with_retry(no_retry_cfg())
-                    .build()?,
-            );
-            (backend, Some(no_retry), pages, Clock::Served(served), FileCreate::Standard)
+            (backend, pages, Clock::Served(served), FileCreate::Standard)
         }
         other => {
             let source = format!("no buckets of {other:?}").into();
             return Err(object_store::Error::Generic { store: "cladefs", source });
         }
     };
-    Ok((backend, no_retry, pages, path, clock, file_create))
+    Ok((backend, pages, path, clock, file_create))
 }
 
 /// Matches `object_store::config::Parse for bool` (case-insensitive `1`, `true`, `on`, `yes`, `y`)

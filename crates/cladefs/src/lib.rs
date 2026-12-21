@@ -35,6 +35,7 @@ pub mod testing {
     pub use cladefsd::testing_control::{Control, control_path};
 }
 
+pub use cladefs_core::dax::Anew;
 /// A DAX window's second stage in a guest's memory that its VMM maps, Hypervisor.framework's
 /// (board 13069).
 #[cfg(target_os = "macos")]
@@ -51,4 +52,6 @@ pub use cladefs_core::{
     userfaultfd_accessible,
 };
 pub use cladefs_fs::{OpenCellDevice, Storage};
-pub use cladefs_wire::{CellClient, DaemonConnection, DaemonDevice, Unmapped};
+pub use cladefs_wire::{
+    BlockAttached, BlockRun, CellClient, CustomStage, DaemonConnection, DaemonDevice, Unmapped,
+};

@@ -14,8 +14,8 @@ mod common;
 use common::process::SpawnedDaemon;
 
 use cladefs::cladefsd::control::proto::{
-    ForkCellRequest, HandOverEphemeralCellRequest, MakeVersionRequest, MigrateEphemeralCellRequest,
-    StatCellRequest, SyncCellRequest,
+    AbortEphemeralMigrationRequest, ForkCellRequest, HandOverEphemeralCellRequest,
+    MakeVersionRequest, MigrateEphemeralCellRequest, StatCellRequest, SyncCellRequest,
 };
 use cladefs::testing::Control;
 use cladefs::{CellClient, CellId, ExtentId, VolatileSlice, VolatileSliceMut};
@@ -138,6 +138,19 @@ impl Daemon {
         self.control.call(async |client| client.hand_over_ephemeral_cell(request).await).map(drop)
     }
 
+    fn abort_migration(&self, cell: CellId) -> Result<(), cladefs::Error> {
+        let request = AbortEphemeralMigrationRequest { tenant: cell.tenant, cell: cell.id };
+        self.control.call(async |client| client.abort_ephemeral_migration(request).await).map(drop)
+    }
+
+    /// Reads the host's persisted ephemeral incarnation (`cladefs ephemeral host 2`).
+    fn incarnation(&self) -> u64 {
+        let raw = std::fs::read_to_string(self.ephemeral.join("incarnation")).unwrap();
+        let (format, value) = raw.split_once('\n').unwrap();
+        assert_eq!(format, "cladefs ephemeral host 2");
+        value.trim().parse().unwrap()
+    }
+
     /// Kills its process, as a crash does.
     fn kill(&mut self) {
         self.process.reap();
@@ -174,8 +187,19 @@ fn read(client: &CellClient, extent: ExtentId) -> Vec<u8> {
     read
 }
 
-/// The incarnations the ephemeral cells' references in the bucket at `bucket` name.
-fn referring(bucket: &Path) -> Vec<String> {
+/// Decodes `<cell>head` directly from the file bucket at `bucket`.
+fn read_head(bucket: &Path, cell: CellId) -> bucket_cell::layout::Record {
+    let bytes = std::fs::read(bucket.join(bucket_cell::layout::head(cell))).unwrap();
+    bucket_cell::layout::Record::decode(cell, &bytes).unwrap()
+}
+
+/// Whether the permanent clone reference `<parent>refs/<at>/<child>` exists in `bucket`.
+fn clone_ref_exists(bucket: &Path, origin: bucket_cell::layout::Origin, child: CellId) -> bool {
+    bucket.join(bucket_cell::layout::reference(origin.parent, origin.at, child)).exists()
+}
+
+/// Legacy v10 `ephemeral.*` per-host reference objects in `bucket` (storage v11 writes none).
+fn legacy_ephemeral_refs(bucket: &Path) -> Vec<String> {
     let mut found = Vec::new();
     let mut dirs = vec![bucket.to_owned()];
     while let Some(dir) = dirs.pop() {
@@ -245,6 +269,27 @@ fn ephemeral_cells_migrate_live_between_hosts() {
         .map(|response| CellId { tenant: response.tenant, id: response.cell })
         .unwrap();
     let here = cell_dir(&hosts[0], child);
+    let there = cell_dir(&hosts[1], child);
+    let source_inc = source.incarnation();
+    let target_inc = target.incarnation();
+    let initial_head = read_head(&bucket, child);
+    assert!(!initial_head.deleted(), "newly forked ephemeral head is live");
+    assert_eq!(initial_head.ephemeral_owner, Some(source_inc), "head names source incarnation");
+    assert!(initial_head.transfer.is_none(), "no pending transfer before hand-over");
+    assert!(
+        !initial_head.keks.is_empty(),
+        "ephemeral fork head must carry a wrapped KEK (board 19189)"
+    );
+    assert!(
+        !initial_head.deks.is_empty(),
+        "ephemeral fork head must carry its initial DEK (board 19189)"
+    );
+    assert!(
+        !initial_head.inherited.is_empty(),
+        "ephemeral fork head must carry inherited parent DEKs (board 19189)"
+    );
+    let origin = initial_head.made.origin().expect("ephemeral fork records its origin");
+    assert!(clone_ref_exists(&bucket, origin, child), "permanent clone reference written at fork");
 
     let client = CellClient::connect_cell(&source.vms, child).unwrap();
     let own = |sequence| ExtentId { cell: child.id, sequence };
@@ -262,16 +307,20 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     drop(client);
     source.hand_over(child).unwrap();
     assert!(!here.exists(), "the source's cell directory goes once handed over");
-    let incarnation = std::fs::read_to_string(target.ephemeral.join("incarnation")).unwrap();
-    // Its version's line (`cladefs ephemeral host 2`, board 8461, doc-28), then the number.
-    let (format, incarnation) = incarnation.split_once('\n').unwrap();
-    assert_eq!(format, "cladefs ephemeral host 2");
-    let incarnation: u64 = incarnation.trim().parse().unwrap();
-    let named = referring(&bucket);
-    assert_eq!(named.len(), 1, "one reference: {named:?}");
-    let noted =
-        |daemon: &Daemon| std::fs::read_dir(daemon.ephemeral.join("cells")).unwrap().count();
-    assert_eq!((noted(&source), noted(&target)), (0, 1), "the cell is the target's alone");
+    assert!(there.exists(), "the target's cell directory is installed once handed over");
+    let head = read_head(&bucket, child);
+    assert!(!head.deleted(), "handed-over ephemeral head is live");
+    assert_eq!(head.ephemeral_owner, Some(target_inc), "head names the target incarnation alone");
+    assert!(head.transfer.is_none(), "hand-over transfer settled and cleared");
+    assert_eq!(head.made.origin(), Some(origin), "origin preserved across hand-over");
+    assert_eq!(head.keks, initial_head.keks, "wrapped KEKs preserved across hand-over");
+    assert_eq!(head.deks, initial_head.deks, "DEKs preserved across hand-over");
+    assert_eq!(head.inherited, initial_head.inherited, "inherited DEKs preserved across hand-over");
+    assert!(clone_ref_exists(&bucket, origin, child), "permanent clone reference stays in place");
+    assert!(
+        legacy_ephemeral_refs(&bucket).is_empty(),
+        "storage v11 writes no legacy ephemeral.* reference objects"
+    );
 
     let client = CellClient::connect_cell(&target.vms, child).unwrap();
     assert_eq!(client.cell(), child.id);
@@ -286,8 +335,9 @@ fn ephemeral_cells_migrate_live_between_hosts() {
     assert!(read(&client, next) == data(next.sequence));
     drop(client);
     println!(
-        "{} MiB migrated, the target's incarnation {incarnation:x}, its reference {named:?}",
-        BEFORE + DURING
+        "{} MiB migrated, the target's incarnation {target_inc:x}, head owner {:?}",
+        BEFORE + DURING,
+        head.ephemeral_owner
     );
 }
 
@@ -371,6 +421,10 @@ impl Forked {
         self.dir.path().join(["source", "target"][host])
     }
 
+    fn here(&self) -> PathBuf {
+        cell_dir(&self.host(0), self.child)
+    }
+
     fn there(&self) -> PathBuf {
         cell_dir(&self.host(1), self.child)
     }
@@ -402,19 +456,26 @@ impl Forked {
         *killed = daemon_logging(&dir, &bucket, &self.peers[host], env, log);
     }
 
-    /// How many cells each host's journal notes: the source's, then the target's.
-    fn noted(&self) -> (usize, usize) {
-        let noted =
-            |daemon: &Daemon| std::fs::read_dir(daemon.ephemeral.join("cells")).unwrap().count();
-        (noted(&self.source), noted(&self.target))
-    }
-
-    /// Asserts the cell served on the source again, the target holding nothing of it: noted on
-    /// the source alone, referred to by it alone, its `extents` reading as written.
+    /// Asserts the cell served on the source again, the target holding nothing of it: `<child>head`
+    /// owned by the source with no pending transfer, its permanent clone reference intact, and its
+    /// `extents` reading as written.
     fn assert_served_again(&self, extents: u64) {
-        assert!(!self.there().exists());
-        assert_eq!(self.noted(), (1, 0), "the cell is the source's alone");
-        assert_eq!(referring(&self.bucket()).len(), 1, "the source's reference alone");
+        assert!(!self.there().exists(), "the target holds no cell directory");
+        assert!(self.here().exists(), "the source keeps its cell directory");
+        let source_inc = self.source.incarnation();
+        let head = read_head(&self.bucket(), self.child);
+        assert!(!head.deleted(), "aborted hand-over leaves head live");
+        assert_eq!(head.ephemeral_owner, Some(source_inc), "head names the source incarnation");
+        assert!(head.transfer.is_none(), "aborted transfer cleared from head");
+        let origin = head.made.origin().expect("ephemeral fork preserves its origin");
+        assert!(
+            clone_ref_exists(&self.bucket(), origin, self.child),
+            "permanent clone reference stays in place"
+        );
+        assert!(
+            legacy_ephemeral_refs(&self.bucket()).is_empty(),
+            "storage v11 writes no legacy ephemeral.* reference objects"
+        );
         let client = CellClient::connect_cell(&self.source.vms, self.child).unwrap();
         assert!(read(&client, self.inherited) == data(1), "the parent's extent read otherwise");
         for sequence in [1, extents / 2, extents] {
@@ -424,30 +485,54 @@ impl Forked {
     }
 }
 
-/// A hand-over the target never answers leaves the cell given up on the source, open
-/// there no more, the source restarted too; the target restarted gives up the migration it was
-/// taking, and its reference;
-/// asked again, it refuses, and the source serves the cell again, holding all it held, the only
-/// one referring to its origin.
+/// A hand-over the target never answers reserves a pending `Transfer` in `<child>head` targeting
+/// the target incarnation, fencing local opens on the source even across a source restart; after
+/// the target restarts without having accepted, aborting the migration clears the pending
+/// `Transfer` by conditional write (`EAGAIN`), and the source serves the cell again with all
+/// written extents intact.
 #[test]
 fn hand_overs_refused_leave_the_source_serving() {
     let mut forked = forked(4);
+    let source_inc = forked.source.incarnation();
+    let target_inc = forked.target.incarnation();
+    let origin = read_head(&forked.bucket(), forked.child)
+        .made
+        .origin()
+        .expect("ephemeral fork records its origin");
+
     forked.source.migrate(forked.child, forked.target_at()).unwrap();
-    assert_eq!(referring(&forked.bucket()).len(), 2, "the source's and the target's");
+    let prepared = read_head(&forked.bucket(), forked.child);
+    assert_eq!(prepared.ephemeral_owner, Some(source_inc), "pre-copy leaves source as owner");
+    assert!(prepared.transfer.is_none(), "pre-copy does not reserve Transfer yet");
+    assert!(clone_ref_exists(&forked.bucket(), origin, forked.child));
+    assert!(legacy_ephemeral_refs(&forked.bucket()).is_empty());
 
     forked.target.kill();
     let unanswered = forked.source.hand_over(forked.child).unwrap_err();
     assert_eq!(unanswered.errno(), Some(cladefs::Errno::ENOTCONN));
+    let pending = read_head(&forked.bucket(), forked.child);
+    assert!(!pending.deleted());
+    assert_eq!(pending.ephemeral_owner, Some(source_inc), "source remains owner while pending");
+    let transfer = pending.transfer.as_ref().expect("unanswered hand-over reserves Transfer");
+    assert_eq!(transfer.target_incarnation(), target_inc, "Transfer names target incarnation");
+    assert_eq!(transfer.decision(), None, "Transfer decision still undecided");
     let opens = |forked: &Forked| CellClient::connect_cell(&forked.source.vms, forked.child);
-    assert!(opens(&forked).is_err(), "given up, it opens not");
-    // The source restarted keeps the cell given up, its reference with it.
+    assert!(opens(&forked).is_err(), "fenced by pending Transfer, it opens not");
+    // The source restarted keeps the cell fenced by `<child>head.transfer`.
     forked.restart(0);
-    assert!(opens(&forked).is_err(), "given up, it opens not");
-    assert_eq!(referring(&forked.bucket()).len(), 2, "the source's kept as it started again");
+    assert!(opens(&forked).is_err(), "fenced by pending Transfer across source restart");
+    let after_source_restart = read_head(&forked.bucket(), forked.child);
+    assert_eq!(after_source_restart.ephemeral_owner, Some(source_inc));
+    let transfer = after_source_restart
+        .transfer
+        .as_ref()
+        .expect("pending Transfer persists across source restart");
+    assert_eq!(transfer.target_incarnation(), target_inc);
+    assert_eq!(transfer.decision(), None);
 
     forked.restart(1);
-    assert_eq!(referring(&forked.bucket()).len(), 1, "the target's given up as it started again");
-    let refused = forked.source.hand_over(forked.child).unwrap_err();
-    assert_eq!(refused.errno(), Some(cladefs::Errno::EAGAIN));
+    assert!(!forked.there().exists(), "restarted target holds no uncommitted cell directory");
+    let aborted = forked.source.abort_migration(forked.child).unwrap_err();
+    assert_eq!(aborted.errno(), Some(cladefs::Errno::EAGAIN));
     forked.assert_served_again(4);
 }

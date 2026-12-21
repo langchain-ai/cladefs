@@ -78,11 +78,6 @@ impl DaemonConnection {
         self.opening(cell_dir.as_ref(), Opening::Create(capacity, Kind::Disk))
     }
 
-    /// Read an existing managed disk without taking it when the bucket holds its commits.
-    pub fn open_disk_read_only(self, cell: cladefs_core::CellId) -> Result<CellClient, Error> {
-        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlyDisk)
-    }
-
     /// Attach an immutable uploaded disk version without opening the live cell.
     pub fn open_disk_version(
         self,
@@ -105,14 +100,13 @@ impl DaemonConnection {
         self.opening(Path::new(&cell.to_string()), Opening::ExistingSqlite)
     }
 
-    /// cladefs: opens the SQLite cell `cell` strictly read-only at its latest uploaded bucket
-    /// state, requiring no local placement or fencing token and writing nothing to the cell's head
-    /// (board 16957). Refuses non-SQLite cells (`EINVAL`).
-    pub fn open_sqlite_cell_read_only(
+    /// Attach an immutable uploaded SQLite version without opening the live cell.
+    pub fn open_sqlite_version(
         self,
         cell: cladefs_core::CellId,
+        version: u64,
     ) -> Result<CellClient, Error> {
-        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlySqlite)
+        self.opening(Path::new(&cell.to_string()), Opening::SqliteVersion(version))
     }
 
     /// Creates and opens a new managed disk cell (`Kind::Disk`) for `tenant` with `capacity` bytes

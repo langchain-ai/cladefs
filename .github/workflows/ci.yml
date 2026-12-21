@@ -205,9 +205,7 @@ jobs:
           cache-key: ${{ matrix.cache_key }}
       - name: Test wasm2c file barriers and source bundle
         if: matrix.parts == 'scripts'
-        run: |
-          git submodule update --init --depth 1 gpl/unkernel
-          bazel test //gpl:fd_disk_test //gpl:bundle_source_test
+        run: bazel test //gpl:fd_disk_test //gpl:bundle_source_test
       # Go's latest: go/generate.sh's buf may want a newer Go than go.mod, which `go run` would
       # fetch. Cache Go modules explicitly via actions/cache (works on both GHA and Hotbed CI).
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
@@ -324,9 +322,7 @@ jobs:
           cache-key: ${{ matrix.cache_key }}
       - name: Test wasm2c file barriers on macOS
         if: matrix.parts == 'workspace'
-        run: |
-          git submodule update --init --depth 1 gpl/unkernel
-          bazel test //gpl:fd_disk_test
+        run: bazel test //gpl:fd_disk_test
       # cladefs: the files a daemon may keep open, as a host's (board 13850): macOS lets a process
       # keep 10,240 (kern.maxfilesperproc), which serves 38 VM processes' connections, fewer than
       # the control API's tests open at once; each daemon raises its own limit to it.

@@ -13,12 +13,12 @@ selects platform-specific parts. Set `CLADEFS_TEST_PARTS` to run just the parts 
 | Do the operator examples agree with the daemon? | `bazel test //scripts/tests:test_ops_examples` |
 | Do real daemons recover under simulated faults? | `bazel test --config=madsim //crates/cladefs:madsim_test` |
 | Do the concurrency and memory-ordering models hold? | `bazel test //:shuttle_loom_unit_tests` |
-| Do the protocol models and their mutations behave as expected? | `bazel test //specs:all_tla` |
+| Do the protocol models and their mutations behave as expected? | `bazel test //crates/spec_models:all_specs` |
 
 The [madsim world](../crates/cladefs/tests/madsim.rs) runs multiple daemons under one seed.
 Add new simulation workloads there. For example, [the WAL workload](../crates/cladefs/tests/madsim/wal.rs)
-checks recovery across crashes and volume reattachment. [The TLA+ suite](../specs/BUILD.bazel)
-uses `tlx` and includes the [WAL](../specs/wal) and [ephemeral hand-over](../specs/ephemeral)
+checks recovery across crashes and volume reattachment. [The Stateright suite](../crates/spec_models/BUILD.bazel)
+includes the [WAL](../crates/spec_models/src/wal.rs) and [ephemeral hand-over](../crates/spec_models/src/ephemeral.rs)
 models. See also [memory ordering](memory-ordering.md).
 
 ## Guest cases

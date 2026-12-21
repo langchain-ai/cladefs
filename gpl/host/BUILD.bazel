@@ -1,0 +1,40 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# The host of fused guests: one thread per CPU, each CPU an instance of the wasm2c-compiled
+# module over one memory. unkernel_fused_w2c (tools/bazel/unkernel_kernel.bzl) compiles it with a
+# fused guest, which the wasm2c output's uk.h describes.
+
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//gpl:__subpackages__"])
+
+filegroup(
+    name = "srcs",
+    srcs = [
+        "cpu.c",
+        "devices.c",
+        "diag.c",
+        "fd_disk.c",
+        "fd_disk.h",
+        "host.h",
+        "main.c",
+        "memory.c",
+        "park.c",
+        "uk_host.h",
+        "vm.c",
+        "wasi.c",
+    ],
+)
+
+# The --blk-fd disk, which fd_disk_test compiles into itself (#include "gpl/host/fd_disk.c") with
+# its barriers stood in for.
+cc_library(
+    name = "fd_disk_textual",
+    textual_hdrs = [
+        "fd_disk.c",
+        "fd_disk.h",
+        "uk_host.h",
+    ],
+)

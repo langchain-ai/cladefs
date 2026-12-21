@@ -4,7 +4,7 @@
 # found in the LICENSE file.
 
 # Builds the test initramfs the integration tests boot: guest/init.c, libmachine's guest agent
-# (crates/libmachine-agent, static for musl) at /sbin/libmachine-agent, and a static busybox with
+# (crates/libmachine_agent, static for musl) at /sbin/libmachine-agent, and a static busybox with
 # all its applets in /bin for the commands the tests run. /etc/resolv.conf links to /proc/net/pnp,
 # where the kernel writes the DNS server of its ip= setting. The guest's kernel is cladefs's
 # (scripts/build-guest-kernel.sh arm64), which crates/libmachine/scripts/arm64-guest.sh builds
@@ -13,39 +13,40 @@
 #   crates/libmachine/scripts/build-test-guest.sh
 #
 # Output in the workspace's target/guest (override with LIBMACHINE_GUEST_DIR): initramfs.cpio. Needs
-# make, a C compiler, musl-gcc, cargo with the host's musl target, and a static busybox (BUSYBOX,
-# or busybox on the PATH, e.g. Debian's busybox-static). An arm64 Linux host's.
+# a C compiler, musl-gcc, bazel, and a static busybox (BUSYBOX, or busybox on the PATH, e.g.
+# Debian's busybox-static). An arm64 Linux host's.
 set -euo pipefail
 
 crate=$(cd "$(dirname "$0")/.." && pwd)
 root=$(cd "$crate/../.." && pwd)
 out=${LIBMACHINE_GUEST_DIR:-$root/target/guest}
-version=6.18.63
-sha256=81764a545072d160748beff4d9de2e7d95aa9f16e8261110288f067a2cc61d71
-tarball=linux-$version.tar.xz
-src=$out/linux-$version
+source "$root/scripts/lib/guest-kernel-release.sh"
 
 arch=$(uname -m)
 [[ $arch == aarch64 ]] || { echo "the test guest is arm64's: this host is $arch" >&2; exit 2; }
 
-# The kernel's source gives the initramfs its gen_init_cpio, and nothing more.
+# The pinned guest kernel's source gives the initramfs its gen_init_cpio, and nothing more.
 mkdir -p "$out"
-if [[ ! -d $src ]]; then
-    if [[ ! -f $out/$tarball ]]; then
-        curl -fL --retry 3 -o "$out/$tarball.part" \
-            "https://cdn.kernel.org/pub/linux/kernel/v6.x/$tarball"
-        mv "$out/$tarball.part" "$out/$tarball"
+kernel_work=${CLADEFS_GUEST_KERNEL_WORK:-$HOME/cladefs-guest-kernel}
+if [[ -f $kernel_work/$kernel_tag-arm64/usr/gen_init_cpio.c ]]; then
+    src=$kernel_work/$kernel_tag-arm64
+else
+    src=$out/$kernel_tag
+    if [[ ! -d $src ]]; then
+        git clone -q --depth 1 --branch "$kernel_tag" https://github.com/amazonlinux/linux "$src"
     fi
-    echo "$sha256  $out/$tarball" | sha256sum -c --quiet
-    tar -C "$out" -xf "$out/$tarball"
 fi
+kernel_release_check "$src"
 
-# The initramfs: a static init, the agent and busybox, packed by the
-# kernel's own gen_init_cpio so that /dev/console needs no root to create.
+# The initramfs: a static init, the agent (built hermetically via Bazel musl-aarch64) and busybox,
+# packed by the kernel's own gen_init_cpio so that /dev/console needs no root to create.
 musl-gcc -static -Os -Wall -Werror -o "$out/init" "$crate/guest/init.c"
-cargo build --manifest-path "$root/Cargo.toml" --release --quiet \
-    --target "$arch-unknown-linux-musl" -p libmachine-agent --bin libmachine-agent
-cp "${CARGO_TARGET_DIR:-$root/target}/$arch-unknown-linux-musl/release/libmachine-agent" "$out/libmachine-agent"
+(cd "$root" && bazel build --config=musl-aarch64 //crates/libmachine_agent:libmachine-agent)
+agent_bin=$(cd "$root" && bazel cquery --config=musl-aarch64 --output=files //crates/libmachine_agent:libmachine-agent 2>/dev/null | head -n 1)
+[[ -n $agent_bin ]] || { echo "build-test-guest.sh: bazel cquery returned no output for libmachine-agent" >&2; exit 1; }
+[[ $agent_bin == /* ]] || agent_bin="$root/$agent_bin"
+cp -f "$agent_bin" "$out/libmachine-agent"
+chmod 0755 "$out/libmachine-agent"
 busybox=${BUSYBOX:-$(command -v busybox || true)}
 if [[ -z $busybox ]] || ldd "$busybox" >/dev/null 2>&1; then
     echo "need a static busybox (set BUSYBOX, or install busybox-static)" >&2

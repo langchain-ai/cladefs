@@ -188,7 +188,7 @@ pub(super) struct Disk {
     window: Arc<Window>,
     socket: UnixStream,
     maps: JoinHandle<()>,
-    backend: JoinHandle<Result<(), String>>,
+    backend: JoinHandle<Result<(), memory_backend::Error>>,
     attached: Attachment,
 }
 

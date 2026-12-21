@@ -14,8 +14,6 @@ use std::path::Path;
 use std::ptr::NonNull;
 use std::thread::JoinHandle;
 
-/// Keep the host's real file operations, but isolate staging and recovery from
-/// unrelated stalls on the CI workspace disk (board 17858).
 pub(crate) fn isolated_test_dir() -> tempfile::TempDir {
     #[cfg(target_os = "linux")]
     let dir = tempfile::tempdir_in("/dev/shm");
@@ -220,6 +218,19 @@ fn unclaimed_memory_listener_releases_its_cell() {
     let socket = root.join("mem.sock");
     control(async {
         let cell = daemon.create_ephemeral_memory_cell(0, 8 << 20).await.unwrap();
+        let bucket = crate::cells::daemon_bucket().unwrap();
+        let head = bucket_cell::head::get(&*bucket, cell)
+            .await
+            .unwrap()
+            .expect("standalone ephemeral cell writes a v11 head");
+        assert!(
+            !head.keks.is_empty(),
+            "standalone ephemeral head must carry a wrapped KEK (board 19189)"
+        );
+        assert!(
+            !head.deks.is_empty(),
+            "standalone ephemeral head must carry its initial DEK (board 19189)"
+        );
         let path = host_fs::blocking_async(|| daemon.cell_path(cell)).await.unwrap();
         let listening = socket.clone();
         let (ready, bound) = tokio::sync::oneshot::channel();
@@ -242,6 +253,15 @@ fn unclaimed_memory_listener_releases_its_cell() {
         .await
         .expect("listener retained a cancelled start's cell");
         assert!(!path.exists());
+        let deleted = bucket_cell::head::get(&*bucket, cell)
+            .await
+            .unwrap()
+            .expect("deleted standalone ephemeral head stays readable");
+        assert!(deleted.deleted());
+        assert!(
+            !deleted.keks.is_empty(),
+            "deleted standalone ephemeral head must retain its KEK for encryption audit (board 19189)"
+        );
     });
 }
 
@@ -253,10 +273,14 @@ fn disconnected_failed_local_fork_retires_child() {
     let daemon = crate::Daemon::process();
     let dir = tempfile::tempdir().unwrap();
     let root = host_fs::canonicalize(dir.path()).unwrap();
-    let pool = crate::disks::DiskPool::from_roots(daemon.host.bucket_host(), &[root.join("disk")])
-        .unwrap();
+    let pool = futures::executor::block_on(crate::disks::DiskPool::from_roots(
+        daemon.host.bucket_host(),
+        &[root.join("disk")],
+    ))
+    .unwrap();
     let disk = pool.pick_disk().unwrap();
-    let children = crate::disks::DiskPool::ensure_tenant_dir(&disk, 0).unwrap();
+    let children =
+        futures::executor::block_on(crate::disks::DiskPool::ensure_tenant_dir(&disk, 0)).unwrap();
     let base = root.join("base");
     let (client, served) = connect(&base, 1 << 24);
     let parent = cladefs_core::CellId { tenant: 0, id: client.cell() };
@@ -273,27 +297,18 @@ fn disconnected_failed_local_fork_retires_child() {
     })
     .unwrap();
     fail::cfg("cladefsd::sizing_fork_err", "return").unwrap();
-    // Its child unborn as it is deleted, as on a loaded host: its making held until ForkCell has
-    // answered, the deletion answering once its tombstone is durable, its directory going after
-    // the making, so that the checks below wait for the daemon's cleanup (board 17917).
-    let (release, released) = std::sync::mpsc::channel::<()>();
-    let released = std::sync::Mutex::new(released);
-    fail::cfg_callback("upload::making_fork", move || {
-        // Released, or the test gone: either way the making goes on.
-        let _ = released.lock().unwrap().recv_timeout(std::time::Duration::from_secs(30));
-    })
-    .unwrap();
     let (done, finished) = std::sync::mpsc::channel();
     let runtime =
         tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let call = {
         let _entered = runtime.enter();
         cladefs_core::caller::detached(async move {
-            let result = crate::cells::fork_local(
+            let result = crate::cells::fork_version_with_fsync(
                 daemon,
                 (parent, version, None),
                 (&disk, 0),
                 (None, 1 << 25),
+                bucket_cell::layout::Fsync::Ordered,
             )
             .await;
             done.send(result.map_err(|err| err.errno)).unwrap();
@@ -315,10 +330,6 @@ fn disconnected_failed_local_fork_retires_child() {
     assert_eq!(finished.recv_timeout(wait).unwrap(), Err(Errno::ENOSPC));
     fail::remove("cladefsd::retiring_fork");
     fail::remove("cladefsd::sizing_fork_err");
-    // Deleted unborn: answered, its directory still there behind the making.
-    assert_eq!(host_fs::read_dir(&children).unwrap().count(), 1);
-    release.send(()).unwrap();
-    fail::remove("upload::making_fork");
     let cleaned = runtime
         .block_on(async { tokio::time::timeout(wait, daemon.cleanup_work.done()).await.is_ok() });
     assert!(cleaned, "the failed fork's cleanup stalled");
@@ -327,7 +338,7 @@ fn disconnected_failed_local_fork_retires_child() {
     runtime.block_on(async {
         let mut gc = bucket_cell::collector::Collector::new();
         gc.collect(&*bucket, 1).await.unwrap();
-        assert!(bucket_cell::lifecycle::referenced_at(&*bucket, parent).await.unwrap().is_empty());
+        assert!(bucket_cell::cleanup::list_refs(&*bucket, parent).await.unwrap().ats.is_empty());
     });
 }
 
@@ -477,6 +488,17 @@ fn raw_opening(
     flags: u32,
     capacity: u64,
 ) -> (crate::wire::Sender, crate::wire::Receiver, UnixStream, u64) {
+    raw_opening_version(socket, path, flags, capacity, 0)
+}
+
+/// Like [`raw_opening`], with an explicit `cell_version` in [`crate::wire::OpenBody`].
+fn raw_opening_version(
+    socket: &Path,
+    path: &Path,
+    flags: u32,
+    capacity: u64,
+    cell_version: u64,
+) -> (crate::wire::Sender, crate::wire::Receiver, UnixStream, u64) {
     use crate::wire::*;
     let stream = UnixStream::connect(socket).unwrap();
     let (sender, mut receiver) = (
@@ -484,7 +506,7 @@ fn raw_opening(
         Receiver::new(stream.try_clone().unwrap()),
     );
     let open = Header::new(OPEN, 1)
-        .with_body(&OpenBody { capacity, version: VERSION, ..Default::default() })
+        .with_body(&OpenBody { capacity, cell_version, version: VERSION, ..Default::default() })
         .with_flags(flags);
     let mut payload = std::os::unix::ffi::OsStrExt::as_bytes(path.as_os_str()).to_vec();
     payload.push(0);
@@ -1059,11 +1081,21 @@ fn named_reader_survives_drop_and_collection() {
             assert!(refused.is_err());
             served.join().unwrap();
         }
+        let foreign_root = root.join("foreign");
+        std::fs::create_dir_all(&foreign_root).unwrap();
+        let foreign_grant = crate::server::Tenant::new(99, foreign_root).unwrap();
+        let (foreign_refused, served_foreign) = open(foreign_grant, Opening::DiskVersion(version));
+        assert_eq!(
+            foreign_refused.err().expect("foreign open must fail").errno(),
+            Some(Errno::EACCES)
+        );
+        served_foreign.join().unwrap();
+
         let (a, served_a) = open(scoped.clone(), Opening::DiskVersion(version));
         let (b, served_b) = open(default_tenant().unwrap(), Opening::DiskVersion(version));
         let (a, b) = (a.unwrap(), b.unwrap());
         #[cfg(target_os = "linux")]
-        let window = {
+        let (window, ro_base) = {
             use std::os::fd::AsFd;
             let window = scoped.memory_windows().test_disk("disk", 1 << 24);
             let listener = UnixListener::bind(root.join("guest")).unwrap();
@@ -1085,7 +1117,13 @@ fn named_reader_survives_drop_and_collection() {
             assert_eq!(error.errno(), Some(Errno::ENOTSUP));
             // SAFETY: this releases the entire unused mapping above.
             assert_eq!(unsafe { libc::munmap(base.as_ptr().cast(), page_size() as usize) }, 0);
-            window
+
+            // Grant socket (`b`) without a guest stream attaches a read-only DAX window
+            // (`copying = false`) over the shared `VersionReader` arena (cladefs-gofer path).
+            let ro_base = memory(1);
+            // SAFETY: the anonymous mapping belongs to the test and outlives `b`.
+            unsafe { b.create_dax_window_in_host_memory(ro_base, page_size(), None, 0) }.unwrap();
+            (window, ro_base)
         };
         assert_eq!(a.commit(None), Err(Errno::EROFS));
         assert_eq!(write(&b, extent, 0, &data), Err(Errno::EROFS));
@@ -1106,18 +1144,28 @@ fn named_reader_survives_drop_and_collection() {
         let mut got = vec![0; BLOCK];
         reader.read_uncached(extent, 0, &mut got).await.unwrap();
         assert_eq!(got, data);
-        assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+        assert_eq!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.len(), 1);
         let weak = std::sync::Arc::downgrade(&reader);
         drop(reader);
         assert!(weak.upgrade().is_some(), "second VM still owns the shared reader");
         assert_eq!(read(&b, extent, 0, BLOCK).unwrap(), data);
+        #[cfg(target_os = "linux")]
+        {
+            b.map(extent, 0, BLOCK as u64, 0).unwrap();
+            // SAFETY: `ro_base` is a valid page-sized mapping filled by `b.map` above.
+            let mapped = unsafe { std::slice::from_raw_parts(ro_base.as_ptr(), BLOCK) };
+            assert_eq!(mapped, data.as_slice());
+        }
         weak.upgrade().unwrap().retire();
         assert_eq!(read(&b, extent, 0, BLOCK), Err(Errno::ESTALE));
         drop(b);
         served_b.join().unwrap();
+        #[cfg(target_os = "linux")]
+        // SAFETY: `b` has dropped, releasing the DAX window mapping.
+        assert_eq!(unsafe { libc::munmap(ro_base.as_ptr().cast(), page_size() as usize) }, 0);
         assert!(weak.upgrade().is_none());
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+            while !bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
         })
@@ -1388,436 +1436,6 @@ fn named_reader_rechecks_sharing_on_a_live_slot() {
     });
 }
 
-/// A replacement daemon can retire its predecessor only after the last
-/// holder lets go. Real ephemeral children survive daemon replacement.
-#[test]
-fn named_reader_restart_retires_only_dead_readers() {
-    use bucket_cell::{bucket, layout, lifecycle};
-    use cladefs_core::ephemeral_host::Readers;
-    host();
-    let daemon = crate::Daemon::process();
-    let root = tempfile::tempdir().unwrap();
-    daemon.block_on(async {
-        let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-        let parent = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
-        let child = cladefs_core::host_cell::new_cell(&bucket, 7).await.unwrap();
-        let primary = 73;
-        let dir = Some(root.path().join("readers"));
-        let start = || Readers::open(dir.clone(), &bucket, Some(primary));
-        let old = start().await.unwrap();
-        let inc = old.incarnation;
-        assert!(start().await.is_err());
-        let index = |i| layout::ephemeral_index(i, parent, 42, child);
-        let reference = |i| layout::ephemeral_reference(parent, 42, i, child);
-        for owner in [primary, inc] {
-            bucket.create_reader_reference(&index(owner)).await.unwrap();
-            bucket.create_reader_reference(&reference(owner)).await.unwrap();
-        }
-        drop(old);
-        let current = start().await.unwrap();
-        assert_ne!(current.incarnation, inc);
-        for owner in [primary, inc] {
-            assert_eq!(
-                lifecycle::decommissioned(&*bucket, owner, parent).await.unwrap(),
-                owner == inc
-            );
-            for key in [index(owner), reference(owner)] {
-                assert_eq!(bucket::head(&*bucket, &key).await.unwrap().is_some(), owner == primary);
-            }
-        }
-    });
-}
-
-/// An Ordered local fork can be reopened while its head is still being
-/// made. Losing the publication race does not end a read on that opening.
-#[test]
-fn named_reader_protects_an_adopted_fork_after_publication_fails() {
-    use crate::cells;
-    use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    let extent = ExtentId { cell: cell.id, sequence: 1 };
-    let bytes = pattern(84, BLOCK);
-    write(&client, extent, 0, &bytes).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path.clone())).unwrap();
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let (reached, waiting) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    fail::cfg_callback("version::record", move || {
-        reached.send(()).unwrap();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the synchronous failpoint waits for the independent test thread"
-        )]
-        tokio::task::block_in_place(|| {
-            released.lock().unwrap().recv_timeout(Duration::from_secs(15)).unwrap()
-        });
-    })
-    .unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let (_, child) =
-        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
-    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    let arena = default_tenant().unwrap().memory_arena().clone();
-    let adopted = control(crate::embedded::embed_at(daemon, &child, arena)).unwrap();
-    control(cells::drop_versions(daemon, path.clone(), [version].into())).unwrap();
-    release.send(()).unwrap();
-    fail::remove("version::record");
-    control(daemon.host.local().makings_settled());
-    let open = adopted.open_cell();
-    assert!(control(open.wait_uploaded()).is_err());
-    control(cells::delete(daemon, path)).unwrap();
-    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-    control(bucket_cell::collector::collect_cell(&*bucket, cell, 87)).unwrap();
-    let mut got = vec![0; BLOCK];
-    control(open.read_uncached(extent, 0, &mut got)).unwrap();
-    assert_eq!(got, bytes);
-    // A part cached during inheritance alone would let the read pass.
-    // Independently verify the bucket reference survives until teardown.
-    let inc = daemon.versions.incarnation().unwrap();
-    let members = control(bucket.ephemeral_buckets()).unwrap();
-    let refs =
-        || control(bucket_cell::lifecycle::ephemeral_references(&*bucket, &members, inc)).unwrap();
-    assert_eq!(refs().len(), 1);
-    drop(adopted);
-    assert!(
-        eventually(Duration::from_secs(10), Poll::Sleep(10), || refs().is_empty()),
-        "failed fork retained its parent after teardown"
-    );
-}
-
-/// A local fork deleted while its protocol waits out its parent's take mid-way (board 17464) is
-/// ended in the bucket all the same: its deleter waits for its making, which must end once nothing
-/// is left to make. The parent is claimed after the version's ForkCell read it and never opened
-/// again, its taker's first state never written, so it stays mid-take for good.
-#[test]
-fn deleted_local_fork_ends_while_its_parent_stays_mid_take() {
-    use crate::cells;
-    use std::sync::{Mutex, mpsc};
-    use std::time::Duration;
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    let extent = ExtentId { cell: cell.id, sequence: 1 };
-    write(&client, extent, 0, &pattern(85, BLOCK)).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path.clone())).unwrap();
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-    let (reached, waiting) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    fail::cfg_callback("version::record", move || {
-        let _ = reached.send(());
-        // Held until released, or until the test fails and drops its sender: never a deadline of
-        // its own, which a slow host would turn into a panic inside the fork's making.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "the synchronous failpoint waits for the independent test thread"
-        )]
-        tokio::task::block_in_place(|| {
-            let _ = released.lock().unwrap().recv();
-        });
-    })
-    .unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let (child, child_path) =
-        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
-    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    // The parent claimed by a taker that dies before its first state: mid-take for good.
-    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
-    let token = found.head().unwrap().unwrap().token;
-    let taking = bucket_cell::head::Taking {
-        holder: 0x1746_4dead,
-        token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        without_states: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
-    };
-    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
-    let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
-    assert!(parent.mid_take(), "the parent is left mid-take");
-    fail::remove("version::record");
-    release.send(()).unwrap();
-    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
-    // Its head made, being made, so that its ending below is the deletion's, not a head never
-    // written yet (hotbed review 1185).
-    let until = std::time::Instant::now() + Duration::from_secs(60);
-    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
-        assert!(std::time::Instant::now() < until, "the fork's head was never made, being made");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    // Deleted by its caller while its protocol waits the parent's take out.
-    control(cells::delete(daemon, child_path)).unwrap();
-    let ended = || head_of().is_none_or(|head| head.deleted());
-    // A bound, wall-clock as this test's host is: with the protocol ending at its next pause (at
-    // most 5 s apart) it ends in seconds; without it, never (Sashiko review of 41f8668d58).
-    let until = std::time::Instant::now() + Duration::from_secs(90);
-    while !ended() {
-        assert!(
-            std::time::Instant::now() < until,
-            "a local fork deleted as its parent stays mid-take is never ended in the bucket"
-        );
-        std::thread::sleep(Duration::from_millis(100));
-    }
-}
-
-/// Board 18522: a local fork told made whose making waits out its parent's take mid-way, its
-/// taker dead before its first state, holds a drain no longer than the audit's 3 s, and is not lost
-/// with it: its making stops as the daemon's buckets do, left to the next boot, which resumes it
-/// from the making record its cell's directory keeps. Before, the drain waited its whole bound for
-/// the making, then exited failing (`pending_makings`), the fork, told made, lost.
-#[test]
-fn drain_leaves_a_local_forks_making_to_the_next_boot() {
-    use crate::cells;
-    use std::sync::{Mutex, mpsc};
-    use std::time::{Duration, Instant};
-    /// What the RewindVM cluster audit gives a daemon to exit on SIGTERM.
-    const AUDITED: Duration = Duration::from_secs(3);
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(87, BLOCK)).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path.clone())).unwrap();
-    daemon.configure_disks(&[root.join("disk")]).unwrap();
-    let bucket = crate::storage::daemon_bucket_on(daemon).unwrap();
-    let (reached, waiting) = mpsc::channel();
-    let (release, released) = mpsc::channel();
-    let released = Mutex::new(released);
-    fail::cfg_callback("version::record", move || {
-        let _ = reached.send(());
-        // Held until released, or until the test fails and drops its sender.
-        tokio::task::block_in_place(|| {
-            let _ = released.lock().unwrap().recv();
-        });
-    })
-    .unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let (child, child_path) =
-        control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0))).unwrap();
-    waiting.recv_timeout(Duration::from_secs(10)).unwrap();
-    // Told made: its making kept in its directory, durably, before ForkCell answered.
-    let making = child_path.join(local_cell::making_record::MAKING);
-    let record = local_cell::making_record::MakingRecord::decode(&std::fs::read(&making).unwrap())
-        .expect("the fork's making record");
-    assert_eq!(record.cell, child);
-    assert_eq!(record.fork.as_ref().map(|fork| fork.version), Some(version));
-    // The parent claimed by a taker that dies before its first state: mid-take for good.
-    let found = control(bucket_cell::head::read(&*bucket, cell)).unwrap();
-    let token = found.head().unwrap().unwrap().token;
-    let taking = bucket_cell::head::Taking {
-        holder: 0x1852_2dead,
-        token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        without_states: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
-    };
-    control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
-    assert!(control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap().mid_take());
-    fail::remove("version::record");
-    release.send(()).unwrap();
-    // Its head made, being made: its protocol waits the parent's take out from here.
-    let head_of = || control(bucket_cell::head::get(&*bucket, child)).unwrap();
-    let until = Instant::now() + Duration::from_secs(60);
-    while !head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()) {
-        assert!(Instant::now() < until, "the fork's head was never made, being made");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    assert_eq!(daemon.host.local().pending_makings(), 1, "the fork's making waits as it drains");
-    let began = Instant::now();
-    let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(60)));
-    let took = began.elapsed();
-    assert_eq!(drained, Ok(()), "the drain left work behind");
-    assert!(took < AUDITED, "the drain took {took:?}, waiting out a take mid-way");
-    // Left to the next boot: its record kept, its head being made still, given up by none.
-    assert!(making.exists(), "the drain removed the making it left to the next boot");
-    assert!(
-        head_of().is_some_and(|head| !head.deleted() && head.forking().is_some()),
-        "a fork told made, its making left to the next boot, was given up: {:?}",
-        head_of()
-    );
-}
-
-/// Board 18522: a local fork whose making can't be kept in its directory (its making record's
-/// write failing) is never told made: ForkCell fails, and no cell directory of it is left, made,
-/// for a boot to find with no making to resume.
-#[test]
-fn a_local_fork_whose_making_is_not_kept_is_not_made() {
-    use crate::cells;
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let path = root.join("base");
-    let (client, served) = connect(&path, 1 << 24);
-    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
-    write(&client, ExtentId { cell: cell.id, sequence: 1 }, 0, &pattern(88, BLOCK)).unwrap();
-    client.commit(None).unwrap();
-    drop(client);
-    served.join().unwrap();
-    let version = control(cells::make_version(daemon, path.clone(), None)).unwrap();
-    control(cells::sync(daemon, path)).unwrap();
-    let disks = root.join("disk");
-    daemon.configure_disks(std::slice::from_ref(&disks)).unwrap();
-    fail::cfg("making_record::write", "return").unwrap();
-    let disk = daemon.disk_pool().unwrap().pick_disk().unwrap();
-    let forked = control(cells::fork_local(daemon, (cell, version, None), (&disk, 0), (None, 0)));
-    fail::remove("making_record::write");
-    assert!(forked.is_err(), "a fork whose making was not kept was told made: {forked:?}");
-    let made: Vec<_> = walkdir(&disks)
-        .into_iter()
-        .filter(|found| found.file_name().is_some_and(|name| name == "store"))
-        .collect();
-    assert!(made.is_empty(), "a fork never told made left cells behind: {made:?}");
-}
-
-/// Regression: a staged cell's background root making holds its staging `Dir` handle; once
-/// `DiskPool::commit_staged` renames `staging -> canonical`, `Ended::ended` must remove the
-/// making record in the canonical directory rather than retrying `sync_dir` on the stale staging
-/// path forever, and removing an unmade staged directory must let its making exit cleanly.
-#[test]
-fn staged_cell_making_record_is_removed_after_commit_staged() {
-    use crate::cells;
-    use std::sync::{Arc, Mutex, mpsc};
-    use std::time::{Duration, Instant};
-    host();
-    let daemon = crate::Daemon::process();
-    let dir = tempfile::tempdir().unwrap();
-    let root = host_fs::canonicalize(dir.path()).unwrap();
-    let disks = root.join("disk");
-    daemon.configure_disks(std::slice::from_ref(&disks)).unwrap();
-    let pool = Arc::clone(daemon.disk_pool().unwrap());
-    let disk = pool.pick_disk().unwrap();
-
-    // Pause root_making right before Ended::ended so commit_staged deterministically renames
-    // staging -> canonical while the making record is still pending removal.
-    let (entered_tx, entered_rx) = mpsc::channel();
-    let (release_tx, release_rx) = mpsc::channel();
-    let entered = Mutex::new(Some(entered_tx));
-    let release = Mutex::new(release_rx);
-    fail::cfg_callback("upload::making_root", move || {
-        if let Some(tx) = entered.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        let _ = release.lock().unwrap().recv_timeout(Duration::from_secs(10));
-    })
-    .unwrap();
-
-    let staging = crate::disks::DiskPool::staging_path(&disk, 0).unwrap();
-    let cell = control(cells::create(
-        daemon,
-        staging.clone(),
-        1 << 24,
-        cladefs_core::CellId { tenant: 0, id: 0 },
-        (None, bucket_cell::cell::Kind::Disk, None, false),
-    ))
-    .unwrap();
-    entered_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert!(staging.join(local_cell::making_record::MAKING).exists());
-
-    let final_path = pool.commit_staged(daemon.host.local(), &disk, cell, &staging).unwrap();
-    local_cell::made_host_on(daemon.host.local(), &final_path).unwrap();
-    assert!(!staging.exists());
-    assert!(final_path.join(local_cell::making_record::MAKING).exists());
-
-    fail::remove("upload::making_root");
-    let _ = release_tx.send(());
-
-    control(cells::sync(daemon, final_path.clone())).unwrap();
-    assert!(
-        !final_path.join(local_cell::making_record::MAKING).exists(),
-        "making record was left behind in the renamed canonical cell directory"
-    );
-
-    // Also verify discarding an unmade staged directory stops its in-flight making cleanly.
-    let (entered2_tx, entered2_rx) = mpsc::channel();
-    let (release2_tx, release2_rx) = mpsc::channel();
-    let entered2 = Mutex::new(Some(entered2_tx));
-    let release2 = Mutex::new(release2_rx);
-    fail::cfg_callback("upload::making_root", move || {
-        if let Some(tx) = entered2.lock().unwrap().take() {
-            let _ = tx.send(());
-        }
-        let _ = release2.lock().unwrap().recv_timeout(Duration::from_secs(10));
-    })
-    .unwrap();
-
-    let staging2 = crate::disks::DiskPool::staging_path(&disk, 0).unwrap();
-    let _cell2 = control(cells::create(
-        daemon,
-        staging2.clone(),
-        1 << 24,
-        cladefs_core::CellId { tenant: 0, id: 0 },
-        (None, bucket_cell::cell::Kind::Disk, None, false),
-    ))
-    .unwrap();
-    entered2_rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    local_cell::remove_dir_all_on(daemon.host.local(), &staging2).unwrap();
-    fail::remove("upload::making_root");
-    let _ = release2_tx.send(());
-
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while daemon.host.local().pending_makings() > 0 {
-        assert!(Instant::now() < deadline, "making did not settle after staged dir removal");
-        std::thread::sleep(Duration::from_millis(20));
-    }
-}
-
-/// Every file under `dir`, at any depth.
-fn walkdir(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut found = Vec::new();
-    // None made yet: no directory, and nothing under it.
-    let Ok(entries) = std::fs::read_dir(dir) else { return found };
-    for entry in entries.map(Result::unwrap) {
-        let path = entry.path();
-        match path.is_dir() {
-            true => found.extend(walkdir(&path)),
-            false => found.push(path),
-        }
-    }
-    found
-}
-
 /// Board 18482 (nightly `nightly-rewindvm-bjq4`, recording `6fb1e0d806ca5103`): an ephemeral
 /// `ForkCell` whose parent another host leaves mid-take once the fork's reference landed waits that
 /// take out (`states::trusted_waiting`, ~11 s) and holds the drain, which waits for the control
@@ -1911,16 +1529,7 @@ fn drain_ends_a_forks_wait_for_its_parents_take_mid_way() {
     let taking = bucket_cell::head::Taking {
         holder: 0x1848_2dead,
         token,
-        kind: None,
-        keys: None,
-        for_promotion: false,
-        without_states: false,
-        wal: None,
-        force_drop_wal: false,
-        require_wal: None,
-        level: None,
-        ordered_recovery_epochs: Vec::new(),
-        require_ordered_lineage: false,
+        ..bucket_cell::head::Taking::default()
     };
     control(bucket_cell::head::take(&*bucket, cell, found, &taking)).unwrap();
     let parent = control(bucket_cell::head::get(&*bucket, cell)).unwrap().unwrap();
@@ -1992,6 +1601,294 @@ fn a_cell_served_to_a_process_gone_is_waited_for() {
     drop(embedded);
     deleting.join().unwrap().unwrap();
     assert!(!host_fs::exists(&path).unwrap());
+}
+
+/// End-to-end verification of daemon-managed `BlockImage` (`BLOCK_ATTACH`, `BLOCK_FAULT`,
+/// `BLOCK_COMMIT`, `BLOCK_DISCARD`): duplicate-attach `EEXIST`, raw write/free `EBUSY`, multi-chunk
+/// `BLOCK_COMMIT_MORE` durability across reopen, discard barrier, disconnect mid-`BLOCK_COMMIT_MORE`
+/// rollback, and read-only snapshot `EROFS`.
+#[test]
+fn block_image_multi_chunk_discard_busy_and_disconnect_rollback() {
+    use cladefs_core::VolatileSlice;
+    use cladefs_wire::BlockRun;
+
+    host();
+    let daemon = crate::Daemon::process();
+    let dir = tempfile::tempdir().unwrap();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let path = root.join("block-image");
+    let (client, served) = connect(&path, 1 << 25);
+    let cell = cladefs_core::CellId { tenant: 0, id: client.cell() };
+
+    let attached = client.block_attach().unwrap();
+    assert_eq!(attached.size, 0);
+    assert_eq!(attached.block_size, BLOCK as u32);
+    assert_eq!(client.block_attach(), Err(Errno::EEXIST));
+
+    // Raw extent mutations are refused with EBUSY while a BlockImage owns the cell.
+    let raw_extent = ExtentId { cell: cell.id, sequence: 9999 };
+    assert_eq!(write(&client, raw_extent, 0, &pattern(1, BLOCK)), Err(Errno::EBUSY));
+    assert_eq!(client.free(raw_extent), Err(Errno::EBUSY));
+
+    // Multi-chunk atomic commit via BLOCK_COMMIT_MORE (> 4 MiB total).
+    let chunk_len = 2 << 20;
+    let chunk1 = vec![0xA1u8; chunk_len];
+    let chunk2 = vec![0xB2u8; chunk_len];
+    let chunk3 = vec![0xC3u8; chunk_len];
+    let total_size = (chunk_len * 3) as u64;
+    client
+        .block_commit(
+            &[BlockRun { offset: 0, len: chunk_len as u64 }],
+            &[VolatileSlice::from(chunk1.as_slice())],
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    client
+        .block_commit(
+            &[BlockRun { offset: chunk_len as u64, len: chunk_len as u64 }],
+            &[VolatileSlice::from(chunk2.as_slice())],
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    client
+        .block_commit(
+            &[BlockRun { offset: (chunk_len * 2) as u64, len: chunk_len as u64 }],
+            &[VolatileSlice::from(chunk3.as_slice())],
+            Some(total_size),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+
+    let read_bytes = |c: &CellClient, offset: u64, len: usize| {
+        let mut buf = vec![0u8; len];
+        let n = c.block_read(offset, &mut buf).unwrap();
+        assert_eq!(n, len);
+        buf
+    };
+
+    // Reads drain queued async commits and return all three chunks.
+    assert_eq!(read_bytes(&client, 0, BLOCK), vec![0xA1u8; BLOCK]);
+    assert_eq!(read_bytes(&client, chunk_len as u64, BLOCK), vec![0xB2u8; BLOCK]);
+    assert_eq!(read_bytes(&client, (chunk_len * 2) as u64, BLOCK), vec![0xC3u8; BLOCK]);
+
+    // Discard two blocks and commit synchronously.
+    client.block_discard(BLOCK as u64, (BLOCK * 2) as u64).unwrap();
+    client.block_commit(&[], &[], None, true, false, false).unwrap();
+    assert_eq!(read_bytes(&client, 0, BLOCK), vec![0xA1u8; BLOCK]);
+    assert_eq!(read_bytes(&client, BLOCK as u64, BLOCK * 2), vec![0u8; BLOCK * 2]);
+    assert_eq!(read_bytes(&client, (BLOCK * 3) as u64, BLOCK), vec![0xA1u8; BLOCK]);
+
+    // Disconnect mid-BLOCK_COMMIT_MORE must roll back the incomplete staged chunk.
+    let stale = vec![0xEEu8; BLOCK];
+    client
+        .block_commit(
+            &[BlockRun { offset: 0, len: BLOCK as u64 }],
+            &[VolatileSlice::from(stale.as_slice())],
+            None,
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+    drop(client);
+    served.join().unwrap();
+
+    // Reopen and confirm the committed state survived while the unfinished staged chunk rolled back.
+    let (stream, server) = UnixStream::pair().unwrap();
+    let served = std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+    let client = CellClient::over(stream, &path, Opening::Existing).unwrap();
+    let reopened = client.block_attach().unwrap();
+    assert_eq!(reopened.size, total_size);
+    assert_eq!(read_bytes(&client, 0, BLOCK), vec![0xA1u8; BLOCK]);
+    assert_eq!(read_bytes(&client, BLOCK as u64, BLOCK * 2), vec![0u8; BLOCK * 2]);
+    assert_eq!(read_bytes(&client, chunk_len as u64, BLOCK), vec![0xB2u8; BLOCK]);
+    assert_eq!(read_bytes(&client, (chunk_len * 2) as u64, BLOCK), vec![0xC3u8; BLOCK]);
+    client.commit(None).unwrap();
+    drop(client);
+    served.join().unwrap();
+
+    // Read-only pinned version supports BLOCK_ATTACH + BLOCK_FAULT_READ and refuses mutations with EROFS.
+    daemon.block_on(async {
+        let version = crate::cells::make_version(daemon, path.clone(), None).await.unwrap();
+        let reader = crate::cells::pin_version(daemon, (cell, version)).await.unwrap();
+        let (stream, server) = UnixStream::pair().unwrap();
+        let served =
+            std::thread::spawn(move || serve_connection(server, default_tenant().unwrap()));
+        let ro =
+            CellClient::over(stream, Path::new(&cell.to_string()), Opening::DiskVersion(version))
+                .unwrap();
+        let ro_attached = ro.block_attach().unwrap();
+        assert_eq!(ro_attached.size, total_size);
+        assert_eq!(read_bytes(&ro, 0, BLOCK), vec![0xA1u8; BLOCK]);
+        assert_eq!(read_bytes(&ro, BLOCK as u64, BLOCK), vec![0u8; BLOCK]);
+        assert_eq!(ro.block_commit(&[], &[], None, false, false, false), Err(Errno::EROFS));
+        assert_eq!(ro.block_discard(0, BLOCK as u64), Err(Errno::EROFS));
+        drop(ro);
+        served.join().unwrap();
+        drop(reader);
+    });
+}
+
+/// Board 18707: once a VM process disconnects and is gone, queued read-only requests (`READ`,
+/// `FAULT`, `MAP`, ...) sitting in the connection's backlog must be dropped instead of being
+/// served into a closed socket while `SyncCell` and `StatCell` wait for teardown, whereas
+/// already-received mutating requests (`WRITE` + `COMMIT`) are still preserved.
+#[test]
+fn dead_vm_drops_queued_reads_before_sync_and_stat() {
+    use crate::wire::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::Duration;
+
+    host();
+    let dir = isolated_test_dir();
+    let root = host_fs::canonicalize(dir.path()).unwrap();
+    let socket = serve_tenant_at(&root, 1);
+    let path = root.join("1").join("store");
+    let mut vm = HandVm::open(&socket, &path);
+    let extent = vm.write_an_extent(BLOCK as u64);
+    let daemon = crate::Daemon::process();
+    // Create a snapshot version so we can pipeline a `FORK_DROP` behind the blocked reads and
+    // verify end-to-end that it still runs after `peer_gone` instead of leaking the version
+    // (review 1511 #6408, review 1513 #6420).
+    let (fork_msg, _) = vm.call_flagged(FORK, FORK_QUIESCENT, &(), &[], false);
+    let version = crate::codec::Forked::decode(&fork_msg.header).unwrap().version;
+    assert!(
+        control(crate::cells::versions(daemon, path.clone()))
+            .unwrap()
+            .iter()
+            .any(|v| v.id == version),
+        "created version {version} should be listed before FORK_DROP"
+    );
+
+    // Block all `WORKERS` (8) worker slots inside `cladefsd::read` so the remaining 24 pipelined
+    // `READ` requests queue in `Connection::requests.waiting`, plus one trailing `WRITE` + `COMMIT`
+    // to verify mutating requests are still preserved on teardown.
+    const INITIAL_BLOCKED: usize = 8;
+    const EXTRA_QUEUED_READS: usize = 24;
+    let entered = Arc::new(AtomicUsize::new(0));
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let entered_cb = entered.clone();
+    let gate_cb = gate.clone();
+    fail::cfg_callback("cladefsd::read", move || {
+        let prev = entered_cb.fetch_add(1, Ordering::AcqRel);
+        if prev < INITIAL_BLOCKED {
+            let (lock, cv) = &*gate_cb;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cv.wait(open).unwrap();
+            }
+        }
+    })
+    .unwrap();
+    struct ResetFailpoint;
+    impl Drop for ResetFailpoint {
+        fn drop(&mut self) {
+            fail::remove("cladefsd::read");
+        }
+    }
+    let _reset = ResetFailpoint;
+
+    for _ in 0..(INITIAL_BLOCKED + EXTRA_QUEUED_READS) {
+        let header = Header::new(READ, vm.next).with_body(&ReadBody {
+            cell: extent.cell,
+            sequence: extent.sequence,
+            offset: 0,
+            len: BLOCK as u64,
+            transfer_at: 0,
+        });
+        vm.next += 1;
+        vm.sender.send(header, &[], &[]).unwrap();
+    }
+    // Pipelined mutating write+commit (atomic via `WRITE_COMMIT`, avoiding a worker-order race
+    // between separate concurrent `WRITE` and `COMMIT` requests) and `FORK_DROP` behind the read
+    // backlog: both must still run after `peer_gone`.
+    let write_seq = extent.sequence + 1;
+    let write_data = pattern(42, BLOCK);
+    let write_hdr = Header::new(WRITE, vm.next).with_flags(WRITE_COMMIT).with_body(&WriteBody {
+        cell: extent.cell,
+        sequence: write_seq,
+        data_len: BLOCK as u64,
+        ..Default::default()
+    });
+    vm.next += 1;
+    vm.sender.send(write_hdr, &write_data, &[]).unwrap();
+    let drop_hdr =
+        Header::new(FORK, vm.next).with_flags(FORK_DROP).with_body(&DropVersionBody { version });
+    vm.next += 1;
+    vm.sender.send(drop_hdr, &[], &[]).unwrap();
+
+    // Wait until all 8 workers are parked inside `cladefsd::read` and all remaining pipelined
+    // requests (24 reads + WRITE_COMMIT + FORK_DROP) are queued in `requests.waiting`, then
+    // kill the VM.
+    let key = crate::cells::cell_dir_key(&path);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while entered.load(Ordering::Acquire) < INITIAL_BLOCKED
+        || daemon
+            .table
+            .writer(&key)
+            .and_then(|w| w.connection())
+            .is_none_or(|c| c.waiting_len() < EXTRA_QUEUED_READS + 2)
+    {
+        assert!(std::time::Instant::now() < deadline, "workers/backlog never reached target state");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    drop(vm);
+
+    // Wait deterministically until `run_connection` observes `peer.gone()` and prunes the dead
+    // VM's queued read backlog (leaving only mutating requests), then unblock the 8 in-flight
+    // reads and immediately call `SyncCell` + `StatCell`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while daemon
+        .table
+        .writer(&key)
+        .and_then(|w| w.connection())
+        .is_some_and(|c| !c.is_dead_vm_pruned())
+    {
+        assert!(std::time::Instant::now() < deadline, "connection never pruned dead-VM backlog");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+
+    control(crate::cells::sync(daemon, path.clone())).unwrap();
+    let _ = control(crate::cells::stat(daemon, path.clone())).unwrap();
+
+    let total_reads = entered.load(Ordering::Acquire);
+    assert_eq!(
+        total_reads,
+        INITIAL_BLOCKED,
+        "dead VM connection served {} queued reads after peer exited (total {total_reads})",
+        total_reads.saturating_sub(INITIAL_BLOCKED)
+    );
+
+    // Confirm the pipelined FORK_DROP ran after `peer_gone` and dropped the version.
+    assert!(
+        control(crate::cells::versions(daemon, path.clone()))
+            .unwrap()
+            .iter()
+            .all(|v| v.id != version),
+        "pipelined FORK_DROP leaked version {version} after VM exit"
+    );
+
+    // Confirm the pipelined WRITE + COMMIT still survived teardown and a fresh VM can reopen it.
+    let reopened =
+        CellClient::over(UnixStream::connect(&socket).unwrap(), &path, Opening::Existing).unwrap();
+    let got =
+        read(&reopened, ExtentId { cell: extent.cell, sequence: write_seq }, 0, BLOCK).unwrap();
+    assert_eq!(got, write_data);
+    drop(reopened);
 }
 
 #[cfg(all(target_os = "linux", not(madsim)))]

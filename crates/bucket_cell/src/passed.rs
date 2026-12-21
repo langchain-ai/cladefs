@@ -202,6 +202,10 @@ pub(crate) struct Listed {
     /// cladefs: how many references of forks of the cell it listed, the stale among
     /// them: none but those, a pass deleting them leaves none (TASK-455).
     pub references: usize,
+    /// Unmarked fork references (`Kind::Reference`) whose retired mark was absent in this listing,
+    /// used by `select_dead_keepers_at` to retire orphaned headless fork references over lost
+    /// origins without an extra listing.
+    pub unmarked_forks: Vec<String>,
     /// cladefs: the `(cell, at)` origins whose reference prefixes (`<C>refs/<at>/...`) were
     /// present in this listing, used to detect references that appeared between `first_listing`
     /// and the post-read `referenced()` relist (board 16736).
@@ -250,10 +254,24 @@ pub(crate) async fn list(bucket: &impl Bucket, cell: CellId) -> Result<Listed, b
         }
     }
     let count = references.len();
-    let stale = (references.into_iter())
-        .filter(|key| layout::retired_of(key).is_some_and(|mark| objects.contains_key(&mark)))
-        .collect();
-    Ok(Listed { objects, digest, usage, stale, references: count, referenced_origins })
+    let mut stale = Vec::new();
+    let mut unmarked_forks = Vec::new();
+    for key in references {
+        if layout::retired_of(&key).is_some_and(|mark| objects.contains_key(&mark)) {
+            stale.push(key);
+        } else if matches!(layout::kind(&key), layout::Kind::Reference { .. }) {
+            unmarked_forks.push(key);
+        }
+    }
+    Ok(Listed {
+        objects,
+        digest,
+        usage,
+        stale,
+        references: count,
+        unmarked_forks,
+        referenced_origins,
+    })
 }
 
 /// The digest of a listing of `cell`, `listed`, in the order of their keys ([`Listed::digest`]):
@@ -347,7 +365,7 @@ pub(crate) async fn take(
 ) -> Result<LeaseTaking, Error> {
     let start = lifecycle::Start::Found(found);
     let decode = |bytes: &[u8]| CollectorLease::decode(cell, bytes);
-    let lease_format = crate::layout::format_for_storage(bucket.storage_for(cell).await?);
+    let lease_format = crate::layout::format_for_storage(bucket.ratchet().storage())?;
     lifecycle::transition(bucket, &layout::collector_lease(cell), start, decode, |found| {
         // The time as it decides, after its read: a lease's expiry is never taken for later than
         // the read found it.
@@ -417,58 +435,6 @@ mod tests {
     use super::*;
     use crate::bucket::Version;
     use crate::layout::TEST_CELL;
-
-    /// Board 8467's review: a lease of a cell of another bucket, taken through a host's routed
-    /// bucket, whose home bucket's backend is an hour ahead of that bucket's, ends by that bucket's
-    /// clock, as its own hosts read it: taken by them once its backend's clock passed the lease's
-    /// length, not an hour after. Its time is the least of the clocks of the buckets it reached.
-    #[test]
-    fn routed_leases_end_by_their_buckets_clock() {
-        use crate::client::Client;
-        use crate::object_bucket::ObjectBucket;
-        use crate::object_bucket::tests::{runtime, s3};
-        use crate::routed::{Resolve, RoutedBucket};
-        use crate::s3_server::S3Server;
-        use std::sync::Arc;
-        struct Other(Arc<ObjectBucket>);
-        impl Resolve for Other {
-            fn open<'a>(
-                &'a self,
-                _: &'a ObjectBucket,
-                _: u16,
-            ) -> futures::future::BoxFuture<'a, Result<Arc<ObjectBucket>, Error>> {
-                Box::pin(std::future::ready(Ok(self.0.clone())))
-            }
-        }
-        let serving = runtime();
-        let (ahead, behind) =
-            serving.block_on(async { (S3Server::start(None), S3Server::start(None)) });
-        ahead.clock_ahead(3_600_000);
-        let home = s3(&ahead, "home", &Client::DEFAULT);
-        let other = s3(&behind, "other", &Client::DEFAULT);
-        let details = crate::identity::Details::default();
-        serving.block_on(crate::identity::format(&*home, &details)).unwrap();
-        let routed = RoutedBucket::new(home, Arc::new(Other(other.clone())));
-        let cell = layout::test_cell(2 << 48 | 1);
-        serving.block_on(lifecycle::create(&*other, cell, 0)).unwrap();
-        let holding = Holding { lease: 60_000, since: None };
-        let through = |holder| {
-            serving.block_on(async {
-                let lease = super::found(&routed, cell).await.unwrap();
-                super::take(&routed, cell, lease, holder, holding).await.map(|taken| taken.epoch)
-            })
-        };
-        let direct = |holder| {
-            serving.block_on(async {
-                let lease = super::found(&*other, cell).await.unwrap();
-                super::take(&*other, cell, lease, holder, holding).await.map(|taken| taken.epoch)
-            })
-        };
-        assert_eq!(through(1).unwrap(), 1);
-        assert!(matches!(direct(2), Err(Error::Left(Left::Held))));
-        behind.clock_ahead(62_000);
-        assert_eq!(direct(2).unwrap(), 2);
-    }
 
     /// Board 8471's AC #2: a lease whose holder's host is gone, its own clock an hour ahead of its
     /// bucket's backend, another host takes once the backend's clock passed the lease's length since

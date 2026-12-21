@@ -80,7 +80,7 @@ pub(super) fn mount_9p(
         let flags = libc::MS_NODEV | libc::MS_NOSUID | if read_only { libc::MS_RDONLY } else { 0 };
         // Avoid `cache=loose` on shared live RW exports so concurrent mounts observe coherent
         // updates; use `cache=loose` only for immutable/RO mounts, and `access=user` to match
-        // `cladefs-9pd`'s per-`n_uname` credential policy (review 575 #3703, #3706).
+        // `cladefs-guest 9pd`'s per-`n_uname` credential policy (review 575 #3703, #3706).
         let cache_opt = if read_only { "cache=loose" } else { "cache=none" };
         let target_c =
             CString::new(mountpoint.as_os_str().as_bytes()).context("mountpoint contains NUL")?;

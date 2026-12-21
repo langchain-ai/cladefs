@@ -72,7 +72,7 @@ def packages():
 class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
-        self.assertEqual(sorted(installed), sorted(["workspace", "sim", "madsim", "shuttle",
+        self.assertEqual(sorted(installed), sorted(["workspace", "madsim", "shuttle",
                                                     "clippy", "fuzz", "scripts", "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
@@ -239,7 +239,7 @@ class Ci(unittest.TestCase):
         self.assertTrue(deny_pr["run_deny"])
         self.assertFalse(deny_pr["run_firecracker_lock"])
 
-        proto_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs/proto/cladefsd.proto"])
+        proto_pr = CI_MATRIX.compute("pull_request", ["crates/cladefs_proto/proto/cladefsd.proto"])
         self.assertTrue(proto_pr["run_proto_compat"])
         self.assertFalse(proto_pr["run_ops_examples"])
 
@@ -285,7 +285,6 @@ class Ci(unittest.TestCase):
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)
         self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
-        self.assertIn("sim", main_by_name)
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
         self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")
@@ -614,7 +613,7 @@ class Ci(unittest.TestCase):
         self.assertEqual(expected_fuchsia, [], "no copied Fuchsia crates should remain under crates/")
         self.assertEqual(
             sorted(libmachine_listed),
-            ["libmachine", "libmachine-agent", "libmachine-firecracker", "machine_net", "machined"],
+            ["libmachine", "libmachine_agent", "libmachine_firecracker", "machine_net", "machined"],
         )
 
         bazelrc = (ROOT / ".bazelrc").read_text()
@@ -842,7 +841,8 @@ class AptInstall(unittest.TestCase):
                 users.append(path.relative_to(github).as_posix())
         self.assertEqual(users, ["actions/bazel/action.yml", "actions/e2fsprogs/action.yml",
                                  "actions/guest-host/action.yml", "workflows/ci.yml",
-                                 "workflows/nightly.yml", "workflows/release.yml"])
+                                 "workflows/hunt.yml", "workflows/nightly.yml",
+                                 "workflows/release.yml"])
 
     def install(self, resolves, sources=None, update_status=0, *,
                 packages=("clang", "lld"), tools=None, env=None):
@@ -1012,8 +1012,11 @@ RUNS_BAZEL = re.compile(r"^[^#\n]*\bbazel\s+(?:build|test|run|query|cquery|aquer
 
 def named_files(text):
     """The texts of the scripts and local actions `text` names (not those they name in turn)."""
+    non_comments = "\n".join(
+        line for line in text.splitlines() if not line.lstrip().startswith("#")
+    )
     for name in dict.fromkeys(re.findall(r"(scripts/[\w./-]+\.(?:sh|py)|\.github/actions/[\w-]+)",
-                                         text)):
+                                         non_comments)):
         path = ROOT / name
         path = path / "action.yml" if path.is_dir() else path
         if path.is_file():

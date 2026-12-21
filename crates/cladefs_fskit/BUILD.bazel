@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@cladefs_crate_deps//:defs.bzl", "aliases", "all_crate_deps")
 load(
     "//tools/bazel:rust.bzl",
     "cladefs_rust_binary",
@@ -54,10 +54,7 @@ _SRCS = glob(
     ["src/**/*.rs"],
     exclude = ["src/setup.rs"],
 )
-_COMPILE_DATA = [
-    "src/ext4_seed.bin",
-    "src/xfs_seed.bin",
-]
+_COMPILE_DATA = ["src/xfs_seed.bin"]
 
 cladefs_rust_library(
     name = "cladefs_fskit",

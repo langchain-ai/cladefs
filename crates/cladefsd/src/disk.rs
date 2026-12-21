@@ -430,10 +430,6 @@ async fn govern_disks(
     errors: &mut std::collections::HashSet<u64>,
 ) {
     let cache = crate::storage::opened_cache(daemon);
-    // Refresh per-disk POSIX WAL byte accounting before computing disk allowances and spare space
-    // so WAL segments living on a managed disk's filesystem count toward `held()` and caps
-    // (board 16996).
-    daemon.refresh_host_disk_wal_bytes();
     // Sample every disk first so global cap apportioning uses each disk's effective capacity
     // fairly without one busy disk starving its JBOD peers.
     let mut sampled: Vec<(&Arc<HostDisk>, u64, host_disk::Sample)> =
@@ -528,7 +524,6 @@ async fn govern_disks(
     if let Some(cache) = &cache {
         cache.probe_unhealthy().await;
     }
-    daemon.sample_wal_devices();
 }
 
 /// cladefs: each host's disk's gauges on `daemon`, by name.

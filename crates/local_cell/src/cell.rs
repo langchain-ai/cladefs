@@ -249,9 +249,10 @@ pub struct LocalCell<D: Dir> {
     cuts: Mutex<BTreeMap<u64, NewVersion>>,
     /// cladefs: the URL of the bucket its cell is kept in, if its description names one.
     bucket: Option<String>,
-    /// Active storage ratchet version of this cell's owning bucket (board 15225), overriding
-    /// `dir.host().bucket().ratchet().storage()` for routed member buckets.
-    bucket_storage: Option<u32>,
+    /// Live storage-version ratchet of this cell's owning bucket (board 15225), overriding
+    /// `dir.host().bucket().ratchet()` for routed member buckets and observing runtime ratchet
+    /// advances without closing or reopening the cell.
+    bucket_ratchet: Option<Arc<formats::Ratchet>>,
     /// Its directory, taken for this process ([`Dir::take`]), and claimed for its opening
     /// ([`Dir::claim`]): closing it lets go of both, but of the taking what holds it still
     /// ([`LocalCell::hold_dir`]).
@@ -312,6 +313,14 @@ pub struct LocalCell<D: Dir> {
     /// cladefs: the simulated host incarnation this cell was opened on, so dropping it as its
     /// host dies skips `close()` just as a killed process does (doc-24, board 16323).
     incarnation: node_local::Incarnation,
+    /// When `true` (`Fsync::Wal` Peer WAL cells), `flush` writes `Runs::Held` records without
+    /// local `fdatasync` and stages [`crate::peer_wal::ReplicaRecord`]s into `peer_wal_outbox`
+    /// for replication to the active backup peer.
+    peer_wal_capture: std::sync::atomic::AtomicBool,
+    /// Pending [`crate::peer_wal::ReplicaRecord`]s captured during `flush` and awaiting shipment
+    /// to the active backup peer (pruned as S3 acknowledges commits).
+    peer_wal_outbox:
+        std::sync::Mutex<std::collections::VecDeque<Arc<crate::peer_wal::ReplicaRecord>>>,
     /// cladefs: told as each commit is ordered ([`LocalCell::listen_ordered`]): what a daemon's
     /// flusher of an idle cell sleeps on, with no timer (board 16889).
     ordered: event_listener::Event,
@@ -321,8 +330,15 @@ pub struct LocalCell<D: Dir> {
 /// [`LocalCell`] (board 17309).
 pub(crate) enum AckSpec {
     /// Single local segment uploaded verbatim (or restamped at a shifted `(bucket_segment,
-    /// bucket_epoch)` after an earlier coalesced group).
-    Single { number: u64, shifted: Option<(u64, u64)> },
+    /// bucket_epoch)` after an earlier coalesced group, or lazily re-encoded from
+    /// `Encryption::Sectors` to compressed `Encryption::Encrypted` inside its upload body —
+    /// `reencoded` records whether the body actually re-encoded so incompressible segments still
+    /// adopt their local file into `part-cache` with zero copy).
+    Single {
+        number: u64,
+        shifted: Option<(u64, u64)>,
+        reencoded: Option<Arc<std::sync::atomic::AtomicBool>>,
+    },
     /// Intermediate `Continued` bucket segment of a coalesced upload group (its local segments
     /// release atomically when the group's ending `Coalesced` spec is acknowledged).
     Continued,
@@ -871,9 +887,9 @@ pub struct Recovering<D: Dir> {
     claim: Claim<D>,
     file: CellFile,
     wal: Recovered,
-    /// Owning bucket's active storage gate version, when known from `Bucket::storage_for`
+    /// Owning bucket's live storage ratchet, when known from `Bucket::ratchet_shared`
     /// (board 15225).
-    bucket_storage: Option<u32>,
+    bucket_ratchet: Option<Arc<formats::Ratchet>>,
 }
 
 /// Metadata observed by strictly read-only inspection of a closed bucket-backed cell
@@ -930,7 +946,7 @@ struct Assembled<D: Dir> {
     keys: Arc<Ring>,
     ephemeral: Option<ephemeral::Ephemeral>,
     checkpoint_bytes: u64,
-    bucket_storage: Option<u32>,
+    bucket_ratchet: Option<Arc<formats::Ratchet>>,
     /// cladefs: its cell's paths ([`LocalCell::paths`]).
     paths: bucket_cell::layout::Paths,
     local_punch_enabled: bool,
@@ -972,7 +988,7 @@ impl<D: Dir> LocalCell<D> {
             keys,
             ephemeral,
             checkpoint_bytes,
-            bucket_storage,
+            bucket_ratchet,
             paths,
             local_punch_enabled,
             local_punch,
@@ -1014,7 +1030,7 @@ impl<D: Dir> LocalCell<D> {
             block_size,
             cell,
             bucket,
-            bucket_storage,
+            bucket_ratchet,
             kind,
             version,
             cuts: Mutex::new(cuts),
@@ -1075,6 +1091,8 @@ impl<D: Dir> LocalCell<D> {
             local_punch_enabled,
             local_punch: std::sync::Mutex::new(local_punch),
             incarnation: node_local::Incarnation::now(),
+            peer_wal_capture: std::sync::atomic::AtomicBool::new(false),
+            peer_wal_outbox: std::sync::Mutex::new(std::collections::VecDeque::new()),
             ordered: event_listener::Event::new(),
         }
     }
@@ -1136,16 +1154,23 @@ pub struct Relocating {
     pub data: bucket_cell::fetch::ReadChunks,
 }
 
-fn bucket_layout_format(host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> u32 {
-    let storage = crate::layout::storage_for(|| host, storage);
+fn bucket_layout_format(
+    host: Option<&Arc<crate::Host>>,
+    ratchet: Option<&formats::Ratchet>,
+) -> Result<u32, formats::gates::GateError> {
+    let storage = crate::layout::storage_for(|| host, ratchet);
     bucket_cell::layout::format_for_storage(storage)
 }
 
 /// cladefs: the footer of `extent`'s own file, the object it is in the bucket: it names the extent,
 /// so that one copied to another's key is refused (`bucket_cell::layout::own_extent`,
 /// TASK-411.3).
-fn own_footer(extent: ExtentId, host: Option<&Arc<crate::Host>>, storage: Option<u32>) -> Vec<u8> {
-    bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, storage))
+fn own_footer(
+    extent: ExtentId,
+    host: Option<&Arc<crate::Host>>,
+    ratchet: Option<&formats::Ratchet>,
+) -> Result<Vec<u8>, formats::gates::GateError> {
+    Ok(bucket_cell::layout::own_extent_footer_as(extent, bucket_layout_format(host, ratchet)?))
 }
 
 /// Removes local files that are already landed in the bucket without adopting them into the host's
@@ -1280,8 +1305,8 @@ impl<D: Dir> LocalCell<D> {
 
     /// cladefs: active storage format ratchet version governing this cell's bucket (doc-28).
     pub fn storage_version(&self) -> u32 {
-        if let Some(storage) = self.bucket_storage {
-            return storage;
+        if let Some(ratchet) = &self.bucket_ratchet {
+            return ratchet.storage();
         }
         let opened = self.opened.with(Mutex::lock);
         match opened.as_ref() {
@@ -2021,39 +2046,43 @@ impl<D: Dir> LocalCell<D> {
         self.read_into_entry(extent, offset, buf, Reader::Kept)
     }
 
-    /// Durably records the `wal-attached` marker file in this cell's directory before attaching
-    /// `<C>head.wal = Some(volume_id)` so O(cells) startup discovery always finds the cell even if
-    /// all local segments finish uploading before a crash or fast `SIGTERM` shutdown.
-    ///
-    /// Serialized under `self.opened` (`Option<Claim<D>>`) so it never touches the directory after
-    /// `LocalCell::close` has released the directory claim (C3).
-    pub(crate) fn mark_wal_attached(&self) -> Result<(), Error> {
-        let opened = self.opened.with(Mutex::lock);
-        ensure!(opened.is_some(), "cannot mark wal-attached on closed cell {}", self.cell);
-        self.dir.replace(crate::wal_volume::WAL_ATTACHED, &[])?;
-        self.dir.sync_dir("")?;
-        Ok(())
-    }
-
-    /// Removes the `wal-attached` marker file after `<C>head.wal = None` has been cleared in the
-    /// bucket (best-effort; leaving the marker on error only causes a harmless check on reboot).
-    ///
-    /// Serialized under `self.opened` (`Option<Claim<D>>`): if this opening has already closed and
-    /// released its directory claim, returns without unlinking so an outliving detach future can
-    /// NEVER delete a replacement opening's `wal-attached` marker (C3).
-    pub(crate) fn clear_wal_attached(&self) {
-        let opened = self.opened.with(Mutex::lock);
-        if opened.is_some() {
-            // Best-effort cleanup after bucket `set_wal(None)`: leaving the marker only triggers a
-            // harmless metadata check on the next startup.
-            let _ = self.dir.remove(crate::wal_volume::WAL_ATTACHED);
-        }
-    }
-
     /// cladefs: whether this local cell has entered a permanent failed state (`state.fail()`,
     /// review 288 finding 1655).
     pub fn is_failed(&self) -> bool {
         self.lock().standing.failed()
+    }
+
+    /// Enables Peer WAL capture on this cell: `flush` produces `Runs::Held` records without
+    /// blocking on local `fdatasync` and queues [`crate::peer_wal::ReplicaRecord`]s for shipment
+    /// to the active backup peer.
+    pub(crate) fn enable_peer_wal_capture(&self) {
+        self.peer_wal_capture.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Drains all captured [`crate::peer_wal::ReplicaRecord`]s with `commit_seq <= through` in
+    /// order.
+    pub(crate) fn take_peer_wal_records(
+        &self,
+        through: u64,
+    ) -> Vec<Arc<crate::peer_wal::ReplicaRecord>> {
+        let mut outbox =
+            self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut taken = Vec::new();
+        while outbox.front().is_some_and(|r| r.commit_seq <= through) {
+            if let Some(rec) = outbox.pop_front() {
+                taken.push(rec);
+            }
+        }
+        taken
+    }
+
+    /// Prunes any captured [`crate::peer_wal::ReplicaRecord`]s already acknowledged in S3.
+    pub(crate) fn trim_peer_wal_outbox(&self, cold_acked: u64) {
+        let mut outbox =
+            self.peer_wal_outbox.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while outbox.front().is_some_and(|r| r.commit_seq <= cold_acked) {
+            outbox.pop_front();
+        }
     }
 
     /// Reads `buf.len()` bytes at `offset` in `extent`, as `locate` finds them.

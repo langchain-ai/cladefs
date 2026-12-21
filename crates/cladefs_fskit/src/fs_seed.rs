@@ -2,15 +2,15 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Shared sparse filesystem seed utilities (RLE block decoder, Castagnoli CRC32C, and RFC 4122 v4
-//! UUID generation) used by [`crate::xfs_seed`] and [`crate::ext4_seed`].
+//! Sparse filesystem seed utilities (RLE block decoder, Castagnoli CRC32C, and RFC 4122 v4 UUID
+//! generation) used by [`crate::xfs_seed`].
 
 use anyhow::{Context as _, Result, ensure};
 use std::collections::BTreeMap;
 
-/// Pure-Rust Castagnoli CRC32C WITHOUT final inversion (polynomial `0x82F6_3B78`, initial
-/// `0xFFFF_FFFF`), matching Linux kernel `crc32c_le(~0, ...)` used by ext4 `metadata_csum`.
-pub fn crc32c_raw(data: &[u8]) -> u32 {
+/// Pure-Rust Castagnoli CRC32C (polynomial `0x82F6_3B78`, initial `0xFFFF_FFFF`, final XOR
+/// `0xFFFF_FFFF`), matching Linux `xfs_cksum` (`crc32c`).
+pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc = 0xffff_ffff_u32;
     for &byte in data {
         crc ^= u32::from(byte);
@@ -19,13 +19,7 @@ pub fn crc32c_raw(data: &[u8]) -> u32 {
             crc = (crc >> 1) ^ (0x82f6_3b78 & mask);
         }
     }
-    crc
-}
-
-/// Pure-Rust Castagnoli CRC32C (polynomial `0x82F6_3B78`, initial `0xFFFF_FFFF`, final XOR
-/// `0xFFFF_FFFF`), matching Linux `xfs_cksum` (`crc32c`).
-pub fn crc32c(data: &[u8]) -> u32 {
-    !crc32c_raw(data)
+    !crc
 }
 
 /// Generates a random RFC 4122 version 4 UUID using OS cryptographic entropy.

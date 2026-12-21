@@ -7,7 +7,7 @@
 use super::device::MadsimGuestDevice;
 use super::{CreateCellRequest, Ended, connect, guest, hosts, manager, restart_host, world};
 use block_device::BlockDevice;
-use cladefs::cladefsd::control::proto::CellKind;
+use cladefs::cladefsd::control::proto::{CellKind, MakeVersionRequest};
 use cladefs::cladefsd::guest::Guest;
 use cladefs::{CellId, Commit};
 use extent_device::DeviceHolder;
@@ -19,7 +19,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::task::Poll;
 
-const CAPACITY: u64 = 16 << 20;
+pub(super) const CAPACITY: u64 = 16 << 20;
 
 fn device(g: &Arc<Guest>, cell: CellId, read_only: bool) -> DeviceHolder {
     DeviceHolder::new(MadsimGuestDevice::new(
@@ -46,9 +46,9 @@ fn check(db: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-async fn read_snapshot(cell: CellId) {
+async fn read_snapshot(cell: CellId, version: u64) {
     let g = Arc::new(guest().await);
-    g.open_sqlite_cell_read_only(cell).await.unwrap();
+    g.open_sqlite_version(cell, version).await.unwrap();
     let bytes = run(device(&g, cell, true), Options::default(), |db| {
         check(db)?;
         let error = db.execute("DELETE FROM items", []).unwrap_err();
@@ -70,7 +70,7 @@ async fn read_snapshot(cell: CellId) {
     Arc::into_inner(g).unwrap().close();
 }
 
-async fn write(cell: CellId) {
+pub(super) async fn seed_database(cell: CellId) -> Arc<Guest> {
     let g = Arc::new(guest().await);
     g.open_sqlite_cell(cell).await.unwrap();
     run(device(&g, cell, false), Options::default(), |db| {
@@ -93,6 +93,46 @@ async fn write(cell: CellId) {
     })
     .await
     .unwrap();
+    g
+}
+
+// Commit on either side of the last live round. An older but internally
+// consistent database would also pass integrity_check.
+pub(super) async fn migration_marker(g: &Arc<Guest>, cell: CellId, first: bool) {
+    run(device(g, cell, false), Options::default(), move |db| {
+        if first {
+            db.execute_batch("CREATE TABLE migration(n INTEGER); INSERT INTO migration VALUES(1)")
+        } else {
+            db.execute_batch("UPDATE migration SET n = n + 1")
+        }
+    })
+    .await
+    .unwrap();
+}
+
+pub(super) async fn check_migration_marker(cell: CellId) {
+    let g = Arc::new(guest().await);
+    g.open_sqlite_cell(cell).await.unwrap();
+    run(device(&g, cell, false), Options::default(), |db| {
+        check(db)?;
+        let n: i64 = db.query_row("SELECT n FROM migration", [], |row| row.get(0))?;
+        assert_eq!(n, 2);
+        Ok(())
+    })
+    .await
+    .unwrap();
+    Arc::into_inner(g).unwrap().close();
+}
+
+pub(super) async fn check_migrated_database(cell: CellId) {
+    let g = Arc::new(guest().await);
+    g.open_sqlite_cell(cell).await.unwrap();
+    run(device(&g, cell, false), Options::default(), check).await.unwrap();
+    Arc::into_inner(g).unwrap().close();
+}
+
+async fn write(cell: CellId) {
+    let g = seed_database(cell).await;
     g.commit(Commit::Uploaded).await.unwrap();
 
     // Drop the SQL future at the first pending I/O inside COMMIT. The daemon cannot
@@ -130,7 +170,8 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
     faults.set(bucket_cell::faults::Odds::NONE);
     let (nodes, _roots) = hosts(3, &bucket);
     let ended = Ended(nodes.iter().map(|n| n.id()).collect());
-    let cell = manager()
+    let mgr = manager();
+    let cell = mgr
         .spawn(async {
             let made = connect(1)
                 .await
@@ -153,6 +194,22 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
         .spawn(async move { madsim::task::spawn_local(write(cell)).await.unwrap() })
         .await
         .unwrap();
+    let version = mgr
+        .spawn(async move {
+            connect(1)
+                .await
+                .make_version(MakeVersionRequest {
+                    tenant: cell.tenant,
+                    cell: cell.id,
+                    keep_last: 0,
+                })
+                .await
+                .unwrap()
+                .into_inner()
+                .version
+        })
+        .await
+        .unwrap();
     restart_host(nodes[0].id()).await;
     let writer = madsim::runtime::Handle::current().get_node(nodes[0].id()).unwrap();
     let recovered = writer.spawn(async move {
@@ -165,12 +222,12 @@ async fn sqlite_transactions_survive_cancel_and_restart() {
         .await
         .unwrap();
     });
-    // Interleave independent SQLite stacks, including two cold bucket readers.
+    // Interleave independent SQLite stacks, including two cold immutable version readers.
     let readers = nodes[1..]
         .iter()
         .map(|node| {
             node.spawn(async move {
-                madsim::task::spawn_local(read_snapshot(cell)).await.unwrap();
+                madsim::task::spawn_local(read_snapshot(cell, version)).await.unwrap();
             })
         })
         .collect::<Vec<_>>();

@@ -7,7 +7,7 @@
 //! Every `extern "C"` entrypoint wraps its body in [`std::panic::catch_unwind`] so a Rust panic
 //! can never unwind across the C/Swift FFI boundary.
 
-use crate::backing::{CallbackBacking, ResourceTarget, open_target};
+use crate::backing::{CallbackBacking, FileBacking, ResourceTarget, open_target};
 use crate::daemon::{EmbeddedDaemon, SaveConfigParams, import_config_dir, save_config};
 use crate::volume::{MountConfig, MountedVolume, mode_to_fskit_type};
 use cladefs_lisafs_guest::wire::{SetStatReq, StatFs, Statx};
@@ -26,7 +26,6 @@ pub struct CladefsVolume {
 #[repr(C)]
 pub struct CladefsMountConfig {
     pub kernel_path: *const c_char,
-    pub lisafsd_path: *const c_char,
     pub memory_mib: u64,
     pub read_only: bool,
 }
@@ -151,9 +150,7 @@ unsafe fn parse_mount_config(cfg: *const CladefsMountConfig) -> anyhow::Result<M
     if kernel.is_empty() && !unkernel_host::w2c_lib::is_available() {
         anyhow::bail!("missing kernel_path");
     }
-    let lisafsd = unsafe { cstr_to_str(c.lisafsd_path) }
-        .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
-    let mut out = MountConfig::new(PathBuf::from(kernel), PathBuf::from(lisafsd));
+    let mut out = MountConfig::new(PathBuf::from(kernel));
     if c.memory_mib > 0 {
         out.memory_mib = c.memory_mib;
     }
@@ -234,6 +231,36 @@ pub unsafe extern "C" fn cladefs_fskit_mount_target(
         Err(_) => {
             write_err(err_buf, err_cap, "panic inside cladefs_fskit_mount_target");
             ptr::null_mut()
+        }
+    }
+}
+
+/// Makes a new XFS filling the existing image file `image_path` (its size is the XFS's):
+/// [`crate::xfs_seed::make_xfs`], the embedded seed grown in the fused guest `kernel_path`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_fskit_make_xfs(
+    image_path: *const c_char,
+    kernel_path: *const c_char,
+    err_buf: *mut c_char,
+    err_cap: usize,
+) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<()> {
+        let image = unsafe { cstr_to_str(image_path) }
+            .ok_or_else(|| anyhow::anyhow!("missing image_path"))?;
+        let kernel = unsafe { cstr_to_str(kernel_path) }
+            .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
+        let backing = Arc::new(FileBacking::open(std::path::Path::new(image), false)?);
+        crate::xfs_seed::make_xfs(backing, std::path::Path::new(kernel))
+    })) {
+        Ok(Ok(())) => 0,
+        Ok(Err(err)) => {
+            write_err(err_buf, err_cap, &format!("{err:#}"));
+            libc::EIO
+        }
+        // Convert panic to an FFI failure without unwinding across the boundary.
+        Err(_) => {
+            write_err(err_buf, err_cap, "panic in cladefs_fskit_make_xfs");
+            libc::EIO
         }
     }
 }
@@ -1138,15 +1165,12 @@ pub unsafe extern "C" fn cladefs_daemon_status(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn daemon_create_formatted_cell(
-    fs: crate::daemon::CellFilesystem,
-    fn_name: &str,
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
     daemon: *const CladefsDaemon,
     tenant: u64,
     capacity_bytes: u64,
     kernel_path: *const c_char,
-    lisafsd_path: *const c_char,
     cell_id_buf: *mut c_char,
     cell_id_cap: usize,
     err_buf: *mut c_char,
@@ -1159,15 +1183,11 @@ unsafe fn daemon_create_formatted_cell(
     match catch_unwind(AssertUnwindSafe(|| -> anyhow::Result<cladefs_core::CellId> {
         let kernel = unsafe { cstr_to_str(kernel_path) }
             .ok_or_else(|| anyhow::anyhow!("missing kernel_path"))?;
-        let lisafsd = unsafe { cstr_to_str(lisafsd_path) }
-            .ok_or_else(|| anyhow::anyhow!("missing lisafsd_path"))?;
         // SAFETY: Checked non-null; caller guarantees valid daemon handle for the call duration.
-        unsafe { &*daemon }.inner.create_formatted_cell(
-            fs,
+        unsafe { &*daemon }.inner.create_xfs_cell(
             tenant,
             capacity_bytes,
             std::path::Path::new(kernel),
-            std::path::Path::new(lisafsd),
         )
     })) {
         Ok(Ok(cell_id)) => {
@@ -1180,67 +1200,9 @@ unsafe fn daemon_create_formatted_cell(
         }
         // Convert panic to an FFI failure without unwinding across the boundary.
         Err(_) => {
-            write_err(err_buf, err_cap, &format!("panic in {fn_name}"));
+            write_err(err_buf, err_cap, "panic in cladefs_daemon_create_xfs_cell");
             libc::EIO
         }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cladefs_daemon_create_xfs_cell(
-    daemon: *const CladefsDaemon,
-    tenant: u64,
-    capacity_bytes: u64,
-    kernel_path: *const c_char,
-    lisafsd_path: *const c_char,
-    cell_id_buf: *mut c_char,
-    cell_id_cap: usize,
-    err_buf: *mut c_char,
-    err_cap: usize,
-) -> i32 {
-    unsafe {
-        daemon_create_formatted_cell(
-            crate::daemon::CellFilesystem::Xfs,
-            "cladefs_daemon_create_xfs_cell",
-            daemon,
-            tenant,
-            capacity_bytes,
-            kernel_path,
-            lisafsd_path,
-            cell_id_buf,
-            cell_id_cap,
-            err_buf,
-            err_cap,
-        )
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn cladefs_daemon_create_ext4_cell(
-    daemon: *const CladefsDaemon,
-    tenant: u64,
-    capacity_bytes: u64,
-    kernel_path: *const c_char,
-    lisafsd_path: *const c_char,
-    cell_id_buf: *mut c_char,
-    cell_id_cap: usize,
-    err_buf: *mut c_char,
-    err_cap: usize,
-) -> i32 {
-    unsafe {
-        daemon_create_formatted_cell(
-            crate::daemon::CellFilesystem::Ext4,
-            "cladefs_daemon_create_ext4_cell",
-            daemon,
-            tenant,
-            capacity_bytes,
-            kernel_path,
-            lisafsd_path,
-            cell_id_buf,
-            cell_id_cap,
-            err_buf,
-            err_cap,
-        )
     }
 }
 

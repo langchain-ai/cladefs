@@ -1,0 +1,506 @@
+// Copyright 2026 The cladefs Authors. All rights reserved.
+// Use of this source code is governed by a BSD-style license that can be
+// found in the LICENSE file.
+
+// What the extent daemons of hosts sharing a bucket serve each other (TASK-406.2): parts of the
+// bucket's objects, each owned by one of them, which a host asks its owner for before the bucket,
+// so that a part many hosts read comes from the bucket about once for them all. Served over TCP at
+// each daemon's CLADEFSD_PEER_ADDRESS, the service and its clients authenticating each other by
+// mutual TLS, each certificate the hosts' CA's, for cladefs-peer (CLADEFSD_PEER_TLS, board 8437):
+// no call of an unauthenticated peer's is served, GetPart's neither, each a fetch from the bucket
+// this host makes for it. A host holds so many connections of a peer, so many streams on each, and
+// each call's messages to what it needs (OUT_OF_RANGE past it). A refusal names nothing of this
+// host's bucket. A part is asked for by its object's key and its
+// number alone, which name it for good, as the bucket's keys are written once (TASK-407). The
+// asker checks each part against the CRC its own tail of the object gives it, and fetches it from
+// the bucket on any failure.
+//
+// Formats (doc-28, board 10054; boards 8455, 8457): two daemons of different builds serve each
+// other whenever the receiver reads the sender's format family versions. A part is the bucket's
+// bytes, the same to every build, checked against the asker's own tail: GetPart names no format. A
+// live migration hands over a cell directory: its prepare names the source's format versions
+// (MigratePrepareRequest.versions: cell_directory, cell_records, extent_frame, bucket_layout), each
+// checked against the target's readable range (`formats::Format::check`) before it notes or stages
+// anything (FAILED_PRECONDITION outside range, or when versions is absent as an older build sends);
+// and its hand-over opens the cell it staged, as its opening would, before taking it into place,
+// answering no (the source serving the cell again) if it does not open.
+//
+// Wire compatibility: this proto only grows, enforced by `buf breaking` in CI (board 10054).
+
+syntax = "proto3";
+
+package cladefs.peer.v1;
+
+service Peer {
+  // A reserved closed cell. The source never accepts a path from the peer.
+  rpc ReadCellTail(ReadCellTailRequest) returns (stream CellTailChunk);
+  rpc CheckCellHandover(CheckCellHandoverRequest) returns (CheckCellHandoverResponse);
+  // Read a paused guest RAM range. The initial zero-length request checks the
+  // entire guest layout and binds one receiver before any vCPU can run.
+  rpc ReadGuestRam(ReadGuestRamRequest) returns (ReadGuestRamResponse);
+
+  // The stored bytes of a part of an object of the bucket: from this host's memory or part cache,
+  // or fetched from the bucket once, however many hosts ask at once, and kept. NOT_FOUND if this
+  // host has no such part: the object gone, or holding no part of that number. INVALID_ARGUMENT
+  // for an object whose parts are not served (a branch's record, a head, a cell's object, a
+  // reference); FAILED_PRECONDITION if the asker is of another cloud region than this host (its
+  // home bucket another, or its root bucket's: peers never serve across regions, TASK-633.4), or,
+  // either of no region yet, its bucket's URL not this host's; UNAVAILABLE if fetching it failed.
+  // The object may be of any bucket of the system: the host fetches it from its cell's bucket.
+  rpc GetPart(GetPartRequest) returns (GetPartResponse);
+
+  // Live migration of an ephemeral cell to this host (backlog doc-25, TASK-698.4;
+  // spec_models::ephemeral): the source prepares it here, which writes this host's reference to the
+  // cell's origin before taking anything (targetRefersFirst); sends its cell's files, kept
+  // segments first, as rounds while its guest runs, the rest once it gave the cell up; then asks
+  // this host to take it over, naming every file it sent. FAILED_PRECONDITION on a host keeping no
+  // ephemeral cells (CLADEFSD_EPHEMERAL), or none migrated to it (CLADEFSD_EPHEMERAL_CELLS), or
+  // whose formats are not the source's (board 8455), or whose bucket is another than the one the
+  // prepare names (board 8443): each before anything is noted, made or opened. INVALID_ARGUMENT for
+  // a `to` other than a new name in CLADEFSD_EPHEMERAL_CELLS (board 8447). This host serves one
+  // request of a cell's migrations at a time (board 5732). Asked again, it prepares again, answering
+  // as before. A migration older than one of the cell it takes, by the cell's epoch, it refuses
+  // (ABORTED); one it takes it gives up for a newer (supersedes), unless that one goes to another
+  // path (FAILED_PRECONDITION). UNAVAILABLE if its bucket calls timed out, what it noted undone.
+  rpc MigratePrepare(MigratePrepareRequest) returns (MigratePrepareResponse);
+  // Streams a file (or directory) of the cell being migrated as chunks of up to 1 MiB and hole
+  // batches on a single client stream (hotbed question 710). What each chunk adds to the disk is
+  // admitted by the disk governor first (RESOURCE_EXHAUSTED if there is no room, board 8451), its
+  // length, holes and all, among it.
+  rpc MigrateFile(stream MigrateFileRequest) returns (MigrateFileResponse);
+  // Takes the migrated cell over, if this host holds every file named whole (openAtNamed), and the
+  // cell they make opens as the cell prepared, of this build's format, its origin and bucket the
+  // prepare's (board 8455): its cell put at its path, durably, and the migration remembered as accepted (remembersAccepted)
+  // until its source releases it, so that this answers yes to it again, however often asked.
+  // Otherwise no, what it took dropped and its reference retired, so that it never takes that
+  // migration after (refuseFinal): a hand-over naming another take of it than its prepare's answer
+  // (boundToPrepare) among them. No to a migration it never prepared. FAILED_PRECONDITION, neither
+  // yes nor no, asked of another incarnation of this host's, which alone knows the migration.
+  rpc MigrateHandOver(MigrateHandOverRequest) returns (MigrateHandOverResponse);
+  // Gives a migration up before its hand-over: what it took dropped, its reference retired.
+  rpc MigrateAbort(MigrateAbortRequest) returns (MigrateAbortResponse);
+  // Says the migration goes on, its source there still: one this host heard nothing of for
+  // CLADEFSD_MIGRATION_IDLE it gives up (board 5734). NOT_FOUND if it gave it up.
+  rpc MigrateRenew(MigrateRenewRequest) returns (MigrateRenewResponse);
+  // Forgets this host accepted the migration: its source let the cell go, and asks no more
+  // (board 5734).
+  rpc MigrateRelease(MigrateReleaseRequest) returns (MigrateReleaseResponse);
+
+  // Storage v11 unified ephemeral handover peer RPCs (backing the MigrateEphemeralCell /
+  // HandOverEphemeralCell / AbortEphemeralMigration facade over bucket-fenced Transfer CAS).
+  rpc PeerIncarnation(PeerIncarnationRequest) returns (PeerIncarnationResponse);
+  rpc PreCopyEphemeralHandover(PreCopyEphemeralHandoverRequest) returns (PreCopyEphemeralHandoverResponse);
+  rpc CancelEphemeralPreCopy(CancelEphemeralPreCopyRequest) returns (CancelEphemeralPreCopyResponse);
+  rpc ReceiveEphemeralHandover(ReceiveEphemeralHandoverRequest) returns (ReceiveEphemeralHandoverResponse);
+
+  // Storage v12 process-scoped NVMe Peer WAL RPCs (`f = 1`, `docs/design/peer-wal.md`).
+  // Bidirectional replication stream for one `(cell, writer_epoch)` session: Open -> Opened,
+  // Append -> Ack, Trim, Drop, and server-pushed DrainRequested for zero-pause controlled
+  // shutdown handoff (`B1 -> B2`).
+  rpc PeerWalStream(stream PeerWalClientMsg) returns (stream PeerWalServerMsg);
+  // Preflight check before `Take` (`check_peer_before_take`): verifies this backup is live with
+  // the incarnation named by `<C>head.wal_peer`.
+  rpc PeerWalCheck(PeerWalCheckRequest) returns (PeerWalCheckResponse);
+  // Atomically fences `cell` at `new_epoch` (`fence_before_read`) and streams back every stored
+  // `ReplicaRecord` in segment/append order.
+  rpc PeerWalFenceAndRead(PeerWalFenceAndReadRequest) returns (stream PeerWalRecordChunk);
+  // Explicitly drops a replica after clearing or replacing `<C>head.wal_peer`.
+  rpc PeerWalDrop(PeerWalDropRequest) returns (PeerWalDropResponse);
+}
+
+// The versions of the format families a peer's calls carry (doc-28, board 10054): each family
+// names both the sender's current (write) version and its oldest readable version, so for source
+// -> target migration (MigratePrepare), the receiver checks that it reads the sender's write
+// versions. Zero means absent and is refused for every family the call checks.
+message Formats {
+  // Cell directory format (`local_cell::FORMAT`: store, WAL, segment logs, local checkpoints):
+  // the version the sender writes (and newest it reads).
+  uint32 cell_directory = 1;
+  // cladefs's records in a cell directory (`cladefs::cell_dir::FORMAT`). Checked by migration
+  // targets.
+  uint32 cell_records = 2;
+  // Retired with peer-replicated commits (doc-21, hotbed question 592).
+  reserved 3, 8;
+  reserved "replica_directory", "replica_directory_oldest";
+  // Extent frame format (`extent_frame::FORMAT`).
+  uint32 extent_frame = 4;
+  // Bucket layout format (`bucket_cell::layout::FORMAT`).
+  uint32 bucket_layout = 5;
+  // Oldest cell directory format version the sender reads (board 10054, hotbed review 89 finding 325).
+  uint32 cell_directory_oldest = 6;
+  // Oldest cell records format version the sender reads.
+  uint32 cell_records_oldest = 7;
+  // Oldest extent frame format version the sender reads.
+  uint32 extent_frame_oldest = 9;
+  // Oldest bucket layout format version the sender reads.
+  uint32 bucket_layout_oldest = 10;
+}
+
+// A migration of an ephemeral cell to prepare.
+message MigratePrepareRequest {
+  // The migration's ID, unique to it, the source's to give.
+  uint64 migration = 1;
+  // The cell's tenant.
+  uint64 tenant = 2;
+  // The cell's ID.
+  uint64 cell = 3;
+  // The tenant of the cell its version was forked from.
+  uint64 parent_tenant = 4;
+  // The cell its version was forked from.
+  uint64 parent_cell = 5;
+  // The segment of the parent's its version is at: its origin.
+  uint64 at = 6;
+  // The URL of the bucket its parent is kept in: this host's, as CLADEFSD_BUCKET names it, or the
+  // prepare is refused (board 8443). A cell of another bucket of the system is reached through it,
+  // by its registry of buckets.
+  string bucket = 7;
+  // Where it goes on this host: a new name in its directory of migrated ephemeral cells
+  // (CLADEFSD_EPHEMERAL_CELLS), an absolute path, of no name beginning with `.` (board 8447).
+  string to = 8;
+  // The cell's epoch, as of this migration: greater than every migration's of the cell before it
+  // (board 5732).
+  uint64 epoch = 9;
+  // The epoch of the parent's writer that wrote segment `at` (board 6017).
+  uint64 parent_epoch = 10;
+  // Before board 10054: one opaque string compared whole. Unused now; replaced by `versions`.
+  string formats = 11 [deprecated = true];
+  // The source's format family versions (doc-28, board 10054): each checked against the target's
+  // readable range, refused (FAILED_PRECONDITION) if absent or outside range.
+  Formats versions = 12;
+  // Deprecated: peer live migration serves ephemeral cells only. Bucket-backed requests are
+  // refused (FAILED_PRECONDITION); move bucket-backed cells through the bucket instead.
+  bool bucket_backed = 13 [deprecated = true];
+  // The source host's peer site (`[peers].site`): live migration is strictly intra-site, refused
+  // (FAILED_PRECONDITION) if different from this host's. Empty for the default unscoped site.
+  string site = 14;
+  // Set true by sources using client-streaming `MigrateFile` (hotbed question 710, review 868
+  // #5097): targets refuse `false` (older unary-MigrateFile sources) with FAILED_PRECONDITION.
+  bool streaming_migrate_file = 15;
+}
+
+// A migration prepared.
+message MigratePrepareResponse {
+  // This host's incarnation, which its reference to the cell names, and the hand-over must name.
+  uint64 incarnation = 1;
+  // This host's token for its take of the migration, new to it, which the hand-over must name
+  // (spec_models::ephemeral, boundToPrepare).
+  uint64 token = 2;
+  // This target host's peer site (`[peers].site`), echoed so a site-scoped source can verify the
+  // target enforced intra-site admission even during rolling upgrades against older daemons.
+  string site = 3;
+  // Set true by targets serving client-streaming `MigrateFile` (hotbed question 710, review 868
+  // #5097): sources abort before sending any files if `false` (older unary-MigrateFile target
+  // that would silently drop chunks after the first frame).
+  bool streaming_migrate_file = 4;
+}
+
+// A range of a file.
+message Range {
+  // Where it starts.
+  uint64 offset = 1;
+  // Its bytes.
+  uint64 len = 2;
+}
+
+// A piece of a file of the cell being migrated.
+message MigrateFileRequest {
+  // The migration.
+  uint64 migration = 1;
+  // The file's path in the cell; a directory's, made if it is not there, ends with `/`.
+  string path = 2;
+  // Where `bytes` go in it.
+  uint64 offset = 3;
+  // What goes there.
+  bytes bytes = 4;
+  // The file's length.
+  uint64 len = 5;
+  // The ranges of it the source gave back: holes.
+  repeated Range holes = 6;
+}
+
+// A piece written.
+message MigrateFileResponse {}
+
+// A file of the cell a hand-over names.
+message FileDigest {
+  // Its path in the cell.
+  string path = 1;
+  // Its length.
+  uint64 len = 2;
+  // The CRC32C of its bytes, but for a kept segment's, whose bytes never change once kept.
+  optional uint32 crc = 3;
+}
+
+// A migration's hand-over.
+message MigrateHandOverRequest {
+  // The migration.
+  uint64 migration = 1;
+  // The incarnation of this host's its preparation answered.
+  uint64 incarnation = 2;
+  // Every file of the cell.
+  repeated FileDigest files = 3;
+  // The token its preparation answered.
+  uint64 token = 4;
+  // Deprecated: peer live migration serves ephemeral cells only and takes no fencing token.
+  optional uint64 placement_token = 5 [deprecated = true];
+  // Deprecated: peer live migration serves ephemeral cells only. Refused (FAILED_PRECONDITION).
+  bool bucket_backed = 6 [deprecated = true];
+}
+
+// A hand-over's answer.
+message MigrateHandOverResponse {
+  // Whether this host took the cell over.
+  bool accepted = 1;
+}
+
+// A migration to give up.
+message MigrateAbortRequest {
+  // The migration.
+  uint64 migration = 1;
+}
+
+// A migration given up.
+message MigrateAbortResponse {}
+
+// A migration going on.
+message MigrateRenewRequest {
+  // The migration.
+  uint64 migration = 1;
+}
+
+// A migration renewed.
+message MigrateRenewResponse {}
+
+// A migration accepted, its cell let go of by its source.
+message MigrateReleaseRequest {
+  // The migration.
+  uint64 migration = 1;
+}
+
+// A migration released.
+message MigrateReleaseResponse {}
+
+// A part asked for.
+message GetPartRequest {
+  // The URL of the asker's bucket, as it names it (CLADEFSD_BUCKET): compared with this host's
+  // only while either has no region.
+  string bucket = 1;
+  // The object's key.
+  string key = 2;
+  // The part's number, from 0.
+  uint64 part = 3;
+  // Where, how long and how its stored bytes were, as the asker's tail said, before TASK-407.
+  reserved 4, 5, 6, 7;
+  reserved "offset", "len", "crc", "encoding";
+  // The asker's region (TASK-633.4): its home bucket's number, 0 if it has none yet.
+  uint32 home = 8;
+  // The asker's root bucket's identity's ID, naming its system of buckets: 0 if it has none yet.
+  fixed64 root = 9;
+  // True when requested by background prefetch/hydration (`Priority::Ahead`, `PartCacheOnly` on
+  // the owner so cold peer hydration never consumes foreground Demand budget or evicts PartMemory;
+  // review 372 #2215).
+  bool ahead = 10;
+  // The asker's peer site (`[peers].site`): peers never serve across sites (FAILED_PRECONDITION).
+  // Empty for the default unscoped site.
+  string site = 11;
+}
+
+// A part's stored bytes, as asked for.
+message GetPartResponse {
+  // Its stored bytes.
+  bytes bytes = 1;
+}
+
+message RamRegion {
+  uint64 offset = 1;
+  uint64 size = 2;
+  optional uint64 guest_phys_addr = 3;
+}
+
+message ReadGuestRamRequest {
+  bytes transfer = 1;
+  bytes receiver = 2;
+  string site = 3;
+  uint64 tenant = 4;
+  repeated RamRegion layout = 5;
+  uint64 offset = 6;
+  uint32 length = 7;
+  bool omit_zero_blocks = 8;
+}
+
+message ReadGuestRamResponse {
+  bytes data = 1;
+  // Bit i omits the i-th 4096-byte block from data. A missing bit means
+  // the corresponding block must be present, including in older replies.
+  uint32 zero_blocks = 2;
+}
+
+message ReadCellTailRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  bytes secret = 4;
+  bool live = 5; // granted by AllowCellPreCopy, never authoritative
+  bytes have = 6; // concatenated SHA-256 fingerprints of staged chunks
+}
+message CellTailChunk {
+  Formats versions = 1;
+  MigrateFileRequest piece = 2;
+  bytes digest = 3;
+  uint32 reused = 4; // length of a matching chunk, no payload
+}
+message CheckCellHandoverRequest {
+  string site = 1;
+  uint64 tenant = 2;
+  uint64 cell = 3;
+  uint64 token = 4;
+  bytes receiver = 5;
+}
+message CheckCellHandoverResponse {}
+
+message PeerIncarnationRequest {
+  string site = 1;
+}
+message PeerIncarnationResponse {
+  uint64 incarnation = 1;
+  string site = 2;
+}
+message PreCopyEphemeralHandoverRequest {
+  string site = 1;
+  bytes plan = 2;
+  string peer = 3;
+  uint32 max_rounds = 4;
+  uint64 stop_below_bytes = 5;
+}
+message PreCopyEphemeralHandoverResponse {
+  uint32 rounds = 1;
+  uint64 transferred_bytes = 2;
+  uint64 last_round_bytes = 3;
+  uint64 reused_bytes = 4;
+}
+message CancelEphemeralPreCopyRequest {
+  string site = 1;
+  bytes plan = 2;
+}
+message CancelEphemeralPreCopyResponse {}
+message ReceiveEphemeralHandoverRequest {
+  string site = 1;
+  bytes plan = 2;
+  string peer = 3;
+  repeated bytes digests = 4;
+}
+message ReceiveEphemeralHandoverResponse {
+  bytes receipt = 1;
+  uint64 transferred_bytes = 2;
+  uint64 reused_bytes = 3;
+}
+
+// One own-extent `(sequence, framed_bytes)` carried alongside a Peer WAL commit record.
+message PeerWalOwnExtent {
+  uint64 sequence = 1;
+  bytes framed_bytes = 2;
+}
+
+// Client-to-server message on a bidirectional `PeerWalStream`.
+message PeerWalClientMsg {
+  oneof body {
+    PeerWalOpen open = 1;
+    PeerWalAppend append = 2;
+    PeerWalTrim trim = 3;
+    PeerWalStreamDrop drop = 4;
+  }
+}
+
+message PeerWalOpen {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  uint64 writer_epoch = 7;
+  uint64 base_commit = 8;
+}
+
+message PeerWalAppend {
+  uint64 commit_seq = 1;
+  uint64 segment = 2;
+  bytes log_header = 3;
+  bytes framed_record = 4;
+  repeated PeerWalOwnExtent own_extents = 5;
+}
+
+message PeerWalTrim {
+  uint64 through_segment = 1;
+}
+
+message PeerWalStreamDrop {}
+
+// Server-to-client message on a bidirectional `PeerWalStream`.
+message PeerWalServerMsg {
+  oneof body {
+    PeerWalOpened opened = 1;
+    PeerWalAck ack = 2;
+    PeerWalDrainRequested drain_requested = 3;
+  }
+}
+
+message PeerWalOpened {
+  // Backup daemon's 16-byte RFC 9562 UUIDv7 process incarnation.
+  bytes incarnation = 1;
+  string site = 2;
+}
+
+message PeerWalAck {
+  uint64 commit_seq = 1;
+}
+
+// Pushed by the backup peer when it enters controlled shutdown (`SIGTERM`) so active writers
+// perform a zero-pause make-before-break handoff (`B1 -> B2`).
+message PeerWalDrainRequested {}
+
+message PeerWalCheckRequest {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  bytes expected_incarnation = 7;
+}
+
+message PeerWalCheckResponse {
+  bool matches = 1;
+}
+
+message PeerWalFenceAndReadRequest {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  uint64 new_epoch = 7;
+  bytes expected_incarnation = 8;
+}
+
+message PeerWalRecordChunk {
+  uint64 commit_seq = 1;
+  uint64 segment = 2;
+  bytes log_header = 3;
+  bytes framed_record = 4;
+  repeated PeerWalOwnExtent own_extents = 5;
+}
+
+message PeerWalDropRequest {
+  string site = 1;
+  string bucket = 2;
+  uint32 home = 3;
+  fixed64 root = 4;
+  uint64 tenant = 5;
+  uint64 cell = 6;
+  uint64 writer_epoch = 7;
+  bytes expected_incarnation = 8;
+}
+
+message PeerWalDropResponse {}

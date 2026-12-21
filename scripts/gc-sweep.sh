@@ -93,45 +93,50 @@ case $(uname) in
     *) echo "$(uname): no way to copy a bucket cheaply" >&2; exit 2 ;;
 esac
 
-# build TREE TARGET builds TREE's cladefs-gc and cladefs-gc-fill into TARGET, unless the sweeps run
-# what --prepare built. On Linux, release cladefs-gc builds target musl only.
-release_sub=release
+# build TREE BIN_DIR builds TREE's cladefs-gc and cladefs-gc-fill with Bazel into BIN_DIR, unless
+# the sweeps run what --prepare built. On Linux, release cladefs-gc builds target musl only.
+bazel_cfg=release
 if [[ $(uname) == Linux ]]; then
-    release_sub="$(uname -m)-unknown-linux-musl/release"
+    bazel_cfg="musl-$(uname -m)"
 fi
 build() {
     [[ $phase != prepared ]] || return 0
     measurement_refuses "Building cladefs-gc"
     echo "== building cladefs-gc and cladefs-gc-fill of $1" >&2
+    local tree=$1 dest=$2 gc fill
+    (cd "$tree" && bazel build --config="$bazel_cfg" \
+        //crates/bucket_cell:cladefs-gc //crates/bucket_cell:cladefs-gc-fill)
+    gc=$(cd "$tree" && bazel cquery --config="$bazel_cfg" --output=files //crates/bucket_cell:cladefs-gc 2>/dev/null | head -n 1)
+    fill=$(cd "$tree" && bazel cquery --config="$bazel_cfg" --output=files //crates/bucket_cell:cladefs-gc-fill 2>/dev/null | head -n 1)
+    [[ $gc == /* ]] || gc="$tree/$gc"
+    [[ $fill == /* ]] || fill="$tree/$fill"
     if [[ $(uname) == Linux ]]; then
         source "$repo/scripts/lib/musl.sh"
-        musl_setup
-        CARGO_TARGET_DIR=$2 env "${MUSL_ENV[@]}" cargo build --release -q \
-            --manifest-path "$1/Cargo.toml" --target "$MUSL_TARGET" -p bucket_cell \
-            --bin cladefs-gc --bin cladefs-gc-fill
-    else
-        CARGO_TARGET_DIR=$2 cargo build --release -q --manifest-path "$1/Cargo.toml" -p bucket_cell \
-            --bin cladefs-gc --bin cladefs-gc-fill
+        musl_verify_static "$gc" "$fill"
     fi
+    mkdir -p "$dest"
+    cp -f "$gc" "$dest/cladefs-gc"
+    cp -f "$fill" "$dest/cladefs-gc-fill"
+    chmod 0755 "$dest/cladefs-gc" "$dest/cladefs-gc-fill"
 }
 
 # The sides, and the directory each's binaries are in.
 sides=()
 bins=()
 if (( $# == 0 )); then
-    build "$repo" "${CARGO_TARGET_DIR:-$repo/target}"
+    build "$repo" "$work/bins-this"
     sides=(this)
-    bins=("${CARGO_TARGET_DIR:-$repo/target}/$release_sub")
+    bins=("$work/bins-this")
 fi
 for pair in "$@"; do
     side=${pair%%=*}
     [[ $pair == *=* && $side =~ ^[a-z0-9][a-z0-9-]*$ ]] ||
         { echo "$pair: SIDE=TREE, SIDE in lower-case letters, digits and -" >&2; exit 2; }
     tree=$(cd "${pair#*=}" && pwd)
-    # A target of its own, as two trees sharing one would link each other's crates.
-    build "$tree" "$work/target-$side"
+    # A bin directory of its own, so two trees never overwrite each other's binaries.
+    build "$tree" "$work/bins-$side"
     sides+=("$side")
-    bins+=("$work/target-$side/$release_sub")
+    bins+=("$work/bins-$side")
 done
 for bin in "${bins[@]}"; do
     [[ -x $bin/cladefs-gc && -x $bin/cladefs-gc-fill ]] ||

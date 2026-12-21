@@ -19,7 +19,11 @@ mod host_runtime;
 mod kept;
 mod rounds;
 
-use kept::{CUT_ROUNDS, KEPT_ROUNDS, cut, kept, kept_crashing};
+use kept::{
+    CUT_ROUNDS, KEPT_ROUNDS, cut, kept, kept_crashing,
+    reused_segment_number_after_unsynced_unlink_survives_power_loss,
+    stale_acknowledged_framed_segment_does_not_shadow_newer_log,
+};
 use local_cell::MemDir;
 use rounds::{First, ROUNDS, recovering, recovering_after, same, twice, versioning};
 
@@ -60,25 +64,38 @@ async fn keeps_what_it_recovered_after_a_kill_through_a_power_loss() {
 #[tokio::test(flavor = "multi_thread")]
 async fn recovers_from_its_bucket_with_and_without_its_disk() {
     let (mut uploaded, mut ahead, mut cut, mut deleted) = (0, 0, 0, 0);
+    // The rounds whose writers leave their cells' dead objects to the collector's passes
+    // (`kept::inline_cleanup`), and how many of them saw a pass delete.
+    let (mut left_to_passes, mut deleted_alone) = (0, 0);
     for round in 0..KEPT_ROUNDS {
         let found = kept(round).await;
         uploaded += found.acknowledged as u64;
         ahead += found.ahead as u64;
         cut += found.cut as u64;
         deleted += found.deleted as u64;
+        if !found.inline_cleanup {
+            left_to_passes += 1;
+            deleted_alone += found.deleted as u64;
+        }
     }
     eprintln!(
-        "{KEPT_ROUNDS} kept rounds: {uploaded} uploaded, {ahead} ahead, {cut} cut, {deleted} deleted"
+        "{KEPT_ROUNDS} kept rounds: {uploaded} uploaded, {ahead} ahead, {cut} cut, {deleted} \
+         deleted, {deleted_alone} of the {left_to_passes} whose writers left it to the passes"
     );
     // The crashes hit uploads under way, and cells whose disks held more than the bucket; the
-    // collector's cuts, passes under way; and its passes deleted what the cells had uploaded.
+    // collector's cuts, passes under way; and its passes deleted what the cells had uploaded,
+    // where the cells' writers left it to them: a writer cleaning up after itself, as every other
+    // round's does, leaves a pass little (board 19164).
     // cladefs: each round waits for an upload early in its workload, so that most
     // acknowledge a commit whatever the build's speed (board 1738): 82 to 88 of 100 did on the
     // Mac, debug or optimized.
     assert!(uploaded > KEPT_ROUNDS / 2, "{uploaded} rounds acknowledged a commit");
     assert!(ahead > KEPT_ROUNDS / 10, "{ahead} rounds held commits the bucket lacked");
     assert!(cut > KEPT_ROUNDS / 4, "{cut} rounds cut a pass before the crash");
-    assert!(deleted > KEPT_ROUNDS / 3, "{deleted} rounds' passes deleted");
+    assert!(
+        deleted_alone > left_to_passes / 3,
+        "{deleted_alone} of {left_to_passes} rounds' passes deleted"
+    );
     // cladefs: and commits spanning segments uploaded, acknowledged with the segments ending them,
     // and recovered (TASK-92.41): each round's waited-for commit spans segments by construction,
     // a burst's (board 1852), and its workload makes more: 188 to 211 in 100 rounds on the Mac.
@@ -126,4 +143,14 @@ async fn recovers_from_its_bucket_with_and_without_its_torn_disk() {
     for round in 0..KEPT_ROUNDS {
         kept_crashing(round, true).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reused_segment_number_survives_power_loss() {
+    reused_segment_number_after_unsynced_unlink_survives_power_loss().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_acknowledged_framed_segment_does_not_shadow_log() {
+    stale_acknowledged_framed_segment_does_not_shadow_newer_log().await;
 }

@@ -1,0 +1,91 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@cladefs_crate_deps//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+load("//tools/bazel:opt_binary.bzl", "opt_binary")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_library", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
+)
+
+cladefs_rust_library(
+    name = "spec_models",
+    srcs = glob(["src/**/*.rs"], exclude = ["src/bin/**"]),
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = all_crate_deps(normal = True),
+)
+
+cladefs_rust_binary(
+    name = "spec_models_runner",
+    srcs = ["src/bin/spec_models.rs"],
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [":spec_models"] + all_crate_deps(normal = True),
+)
+
+opt_binary(
+    name = "spec_models_runner_opt",
+    src = ":spec_models_runner",
+)
+
+cladefs_rust_test(
+    name = "spec_models_test",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    crate = ":spec_models",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = all_crate_deps(normal_dev = True),
+)
+
+cladefs_rust_test(
+    name = "spec_models_runner_test",
+    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    crate = ":spec_models_runner",
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    deps = [":spec_models"] + all_crate_deps(normal_dev = True),
+)
+
+_SPECS = [
+    "placed-parts",
+    "fdisk-reclaim",
+    "promote",
+    "host-migration",
+    "part-slabs",
+    "dax-revocation",
+    "peer-wal",
+    "reader-pins",
+    "ephemeral",
+    "bucket",
+]
+
+[
+    sh_test(
+        name = spec.replace("-", "_") + "_spec_test",
+        srcs = ["//tools/bazel:run_spec_model.sh"],
+        args = [spec],
+        data = [":spec_models_runner_opt"],
+        env = {
+            "SPEC_MODELS_BIN": "$(rootpath :spec_models_runner_opt)",
+        },
+        local = True,
+        tags = ["manual", "spec_models"] + (
+            ["exclusive"] if spec in ["bucket", "ephemeral", "part-slabs", "reader-pins"] else []
+        ),
+        timeout = "eternal" if spec == "bucket" else ("long" if spec in ["ephemeral", "part-slabs"] else "moderate"),
+    )
+    for spec in _SPECS
+]
+
+test_suite(
+    name = "all_specs",
+    tags = ["manual", "spec_models"],
+    tests = [":" + spec.replace("-", "_") + "_spec_test" for spec in _SPECS],
+)

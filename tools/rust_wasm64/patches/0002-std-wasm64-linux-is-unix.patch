@@ -1,0 +1,71 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# std: wasm64 Linux (cladefs's fused guests, wasm64-unknown-linux-musl) is a unix with musl's
+# pthread keys for its thread-locals, which std otherwise refuses every wasm target; its
+# arguments come as a unix's do, not from WALI's host calls (which are wasm32's); and it has
+# aarch64's struct stat (std::os::linux::raw), as unkernel's musl takes aarch64's ABI.
+
+diff --git a/std/src/os/linux/raw.rs b/std/src/os/linux/raw.rs
+index 6f2da15..daf08a7 100644
+--- a/std/src/os/linux/raw.rs
++++ b/std/src/os/linux/raw.rs
+@@ -247,7 +247,9 @@ mod arch {
+ #[cfg(any(
+     target_arch = "aarch64",
+     // Arm64EC is Windows-only, but docs are always build as Linux, so re-use AArch64 for Arm64EC.
+-    all(doc, target_arch = "arm64ec")
++    all(doc, target_arch = "arm64ec"),
++    // wasm64 Linux (cladefs's fused guests) takes aarch64's ABI, as unkernel's musl does.
++    target_arch = "wasm64"
+ ))]
+ mod arch {
+     use crate::os::raw::{c_int, c_long};
+diff --git a/std/src/sys/args/mod.rs b/std/src/sys/args/mod.rs
+index c8011a6..20f9bdc 100644
+--- a/std/src/sys/args/mod.rs
++++ b/std/src/sys/args/mod.rs
+@@ -18,7 +18,9 @@ cfg_select! {
+         all(
+             target_family = "unix",
+             not(any(
+-                all(target_family = "wasm", target_os = "linux"),
++                // WALI's (wasm32): wasm64 Linux (cladefs's fused guests) takes its arguments as
++                // a unix does, from what its musl's entry hands main.
++                all(target_family = "wasm", target_os = "linux", target_arch = "wasm32"),
+                 target_os = "espidf",
+                 target_os = "vita"
+             ))
+@@ -52,7 +54,7 @@ cfg_select! {
+         mod wasi;
+         pub use wasi::*;
+     }
+-    all(target_family = "wasm", target_os = "linux") => {
++    all(target_family = "wasm", target_os = "linux", target_arch = "wasm32") => {
+         mod wali;
+         pub use wali::*;
+     }
+diff --git a/std/src/sys/thread_local/mod.rs b/std/src/sys/thread_local/mod.rs
+index f86d25e..a1d9a9d 100644
+--- a/std/src/sys/thread_local/mod.rs
++++ b/std/src/sys/thread_local/mod.rs
+@@ -106,7 +106,8 @@ pub(crate) mod guard {
+             pub(crate) use windows::enable;
+         }
+         any(
+-            all(target_family = "wasm", not(target_os = "wasi")),
++            // wasm64 Linux (cladefs's fused guests) has pthread keys' destructors, as unix does.
++            all(target_family = "wasm", not(target_os = "wasi"), not(target_os = "linux")),
+             target_os = "uefi",
+             target_os = "zkvm",
+             target_os = "trusty",
+@@ -152,6 +153,8 @@ pub(crate) mod key {
+     cfg_select! {
+         any(
+             all(not(target_vendor = "apple"), not(target_family = "wasm"), target_family = "unix"),
++            // wasm64 Linux (cladefs's fused guests): unix's pthread keys, as its musl has them.
++            all(target_family = "wasm", target_os = "linux"),
+             all(not(target_thread_local), target_vendor = "apple"),
+             target_os = "teeos",
+             target_os = "wasi",

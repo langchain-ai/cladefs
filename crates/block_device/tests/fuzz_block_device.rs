@@ -7,8 +7,8 @@
 //! - Root (v2 & v3 delta-journal), radix-tree node, extent owners list, and dying-list decoding
 //!   seeded from `formats/block-device`.
 //! - Stateful write/read/discard/zero/resize/stage/abort_staged/flush/crash+reopen sequences
-//!   (both unmapped and mapped with `CopyingWindow`, both v2 and v3 storage versions) verified
-//!   byte-for-byte against an exact in-memory byte vector model.
+//!   (both unmapped and mapped with `CopyingWindow`) verified byte-for-byte against an exact
+//!   in-memory byte vector model.
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,24 +51,21 @@ fn repair_block_device_headers(buf: &mut Vec<u8>, rng: &mut Rng) {
 
 fn build_format_seeds() -> Vec<Vec<u8>> {
     let mut seeds = Vec::new();
-    for storage_version in [3u32, 4u32] {
-        let dev = FakeDevice::new(4096, 512).with_storage_version(storage_version);
-        let bd = BlockDevice::open(DeviceHolder::new(dev), Options { max_extent_blocks: 8 })
-            .expect("open seed device");
-        bd.write(0, &[0x11; 512]).expect("write 0");
-        bd.write(1536, &[0x22; 1024]).expect("write 1");
-        bd.flush().expect("flush 1");
-        bd.write(512, &[0x33; 512]).expect("write 2");
-        bd.flush().expect("flush 2");
-        let root = futures::executor::block_on(bd.device().root()).expect("seed root");
-        seeds.push(root);
-        for extent in bd.device().extents().into_iter().take(4) {
-            if let Some(len) = bd.device().extent_len(extent) {
-                let mut buf =
-                    futures::executor::block_on(bd.device().allocate_buffer(len as usize));
-                if futures::executor::block_on(bd.device().read(extent, 0, buf.as_mut())).is_ok() {
-                    seeds.push(buf.as_slice().to_vec());
-                }
+    let dev = FakeDevice::new(4096, 512);
+    let bd = BlockDevice::open(DeviceHolder::new(dev), Options { max_extent_blocks: 8 })
+        .expect("open seed device");
+    bd.write(0, &[0x11; 512]).expect("write 0");
+    bd.write(1536, &[0x22; 1024]).expect("write 1");
+    bd.flush().expect("flush 1");
+    bd.write(512, &[0x33; 512]).expect("write 2");
+    bd.flush().expect("flush 2");
+    let root = futures::executor::block_on(bd.device().root()).expect("seed root");
+    seeds.push(root);
+    for extent in bd.device().extents().into_iter().take(4) {
+        if let Some(len) = bd.device().extent_len(extent) {
+            let mut buf = futures::executor::block_on(bd.device().allocate_buffer(len as usize));
+            if futures::executor::block_on(bd.device().read(extent, 0, buf.as_mut())).is_ok() {
+                seeds.push(buf.as_slice().to_vec());
             }
         }
     }
@@ -138,9 +135,9 @@ fn fuzz_block_device_formats() {
             // 1. Direct root size decode.
             let _ = block_device::root_image_size(input);
 
-            // 2. Untrusted root opened read-only and read-write (exercises Root::decode_with_version
+            // 2. Untrusted root opened read-only and read-write (exercises Root::decode
             //    and journal validation across v2 and v3).
-            let dev_ro = FakeDevice::new(4096, 512).with_storage_version(4);
+            let dev_ro = FakeDevice::new(4096, 512);
             dev_ro.corrupt(|_, root| *root = input.to_vec());
             if let Ok(bd) = BlockDevice::open_read_only(DeviceHolder::new(dev_ro), opts) {
                 let _ = bd.size();
@@ -151,7 +148,7 @@ fn fuzz_block_device_formats() {
                 let _ = bd.populated_ranges(0, 2048);
             }
 
-            let dev_rw = FakeDevice::new(4096, 512).with_storage_version(4);
+            let dev_rw = FakeDevice::new(4096, 512);
             dev_rw.corrupt(|_, root| *root = input.to_vec());
             if let Ok(bd) = BlockDevice::open(DeviceHolder::new(dev_rw), opts) {
                 let _ = bd.size();
@@ -165,7 +162,7 @@ fn fuzz_block_device_formats() {
             let copy_len = input.len().min(512);
             node_block[..copy_len].copy_from_slice(&input[..copy_len]);
             let node_root = synthetic_v3_root(10, None, 512, 1, Some((node_ext, 0, 1)), &[]);
-            let dev_node = FakeDevice::new(4096, 512).with_storage_version(4);
+            let dev_node = FakeDevice::new(4096, 512);
             dev_node.corrupt(|extents, root| {
                 extents.insert(node_ext, node_block);
                 *root = node_root;
@@ -180,7 +177,7 @@ fn fuzz_block_device_formats() {
             let list_ext = ExtentId::new(1, 2);
             let list_count = ((input.len() / 16) as u64).clamp(1, 64);
             let list_root = synthetic_v3_root(10, Some((list_ext, list_count)), 0, 0, None, &[]);
-            let dev_list = FakeDevice::new(4096, 512).with_storage_version(4);
+            let dev_list = FakeDevice::new(4096, 512);
             dev_list.corrupt(|extents, root| {
                 extents.insert(list_ext, pad_to_block(input, 512));
                 *root = list_root;
@@ -192,7 +189,7 @@ fn fuzz_block_device_formats() {
             let mut extent_bytes = vec![0u8; 512];
             extent_bytes.extend_from_slice(&pad_to_block(input, 512));
             let owners_root = synthetic_v3_root(10, None, 0, 0, None, &[(owners_ext, 1)]);
-            let dev_owners = FakeDevice::new(4096, 512).with_storage_version(3);
+            let dev_owners = FakeDevice::new(4096, 512);
             dev_owners.corrupt(|extents, root| {
                 extents.insert(owners_ext, extent_bytes);
                 *root = owners_root;
@@ -254,7 +251,7 @@ fn fuzz_block_device_stateful_reference_model() {
     let seeds = vec![
         // Exercise v3 delta journal + write + read + discard + flush + crash + reopen.
         vec![0, 1, 0, 0, 0, 0, 10, 5, 1, 0, 5, 2, 0, 1, 5, 8, 1, 0, 3, 5],
-        // Exercise v2 + stage + abort_staged + resize + flush + reopen.
+        // Exercise stage + abort_staged + resize + flush + reopen.
         vec![1, 0, 0, 1, 0, 1, 8, 6, 0, 2, 7, 1, 0, 4, 20, 5, 8, 2],
         // Exercise mapped window + writes + discard + flush + fetch + reopen.
         vec![0, 1, 1, 0, 4, 16, 0, 0, 12, 5, 9, 2, 0, 2, 5, 8, 3],
@@ -268,7 +265,6 @@ fn fuzz_block_device_stateful_reference_model() {
     let stats = fuzz_engine::run(cfg, |input| {
         let mut cur = InputCursor::new(input);
         let block_size: u32 = if cur.bool() { 512 } else { 4096 };
-        let storage_version: u32 = if cur.bool() { 4 } else { 3 };
         let mapped = cur.bool();
         let max_extent_blocks: u32 = match cur.u8() % 3 {
             0 => 4,
@@ -281,7 +277,7 @@ fn fuzz_block_device_stateful_reference_model() {
         let max_size: usize = max_blocks * block_usize;
         let options = Options { max_extent_blocks };
 
-        let device = FakeDevice::new(4096, block_size).with_storage_version(storage_version);
+        let device = FakeDevice::new(4096, block_size);
         let mut blocks =
             open_device(DeviceHolder::new(device), options, mapped, max_size as u64, block_size);
 

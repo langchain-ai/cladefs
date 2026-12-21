@@ -148,7 +148,7 @@ impl StartFile {
                 .context("writing the WAL's start"))
         });
         let serial = self.serial.checked_add(1).context("WAL start serial overflow")?;
-        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)), 0);
+        let record = frame_salted(&versioned_as(&Slot { serial, start }, format_for_dir(dir)?), 0);
         assert!(record.len() as u64 <= SLOT, "a start's record fits its slot");
         let offset = (serial & 1).checked_mul(SLOT).context("WAL start slot offset overflow")?;
         file.write_at(&record, offset).context("writing the WAL's start")?;
@@ -703,6 +703,37 @@ impl<F: File> SegmentLog<F> {
         }
         Ok(())
     }
+
+    /// Peer WAL variant of [`Self::append`]: writes salted, MAC-authenticated `Runs::Held` records
+    /// into the local segment log file **without** calling `fdatasync` (durability comes from the
+    /// backup peer's NVMe copy), returning `(optional_4k_log_header, per_record_framed_bytes)`.
+    pub fn append_no_sync<'a>(
+        &mut self,
+        segment: SegmentId,
+        records: impl IntoIterator<Item = &'a LogRecord>,
+    ) -> Result<(Vec<u8>, Vec<Vec<u8>>), Error> {
+        let start = self.end;
+        let mut at = start;
+        let mut batch = Vec::new();
+        let mut each = Vec::new();
+        for record in records {
+            let framed = framed_as(record, at, self.salt, &self.encryption, self.format);
+            batch.extend_from_slice(&framed);
+            at += framed.len() as u64;
+            each.push(framed);
+        }
+        if !batch.is_empty() {
+            self.file.write_at(&batch, start)?;
+            crate::written::wrote(crate::written::Kind::Log, batch.len());
+            self.end = at;
+        }
+        let header = if start == LOG_RECORDS && !each.is_empty() {
+            log_header_as(self.salt, segment, &self.encryption, self.format)
+        } else {
+            Vec::new()
+        };
+        Ok((header, each))
+    }
 }
 
 /// `record` as a log holds it at `at`: encoded at cell-directory version `format`, MACed at `at`
@@ -827,7 +858,7 @@ impl Recovered {
         cell: CellId,
         keys: &bucket_cell::keys::Ring,
         sectors: bool,
-        bucket_storage: Option<u32>,
+        bucket_ratchet: Option<&formats::Ratchet>,
     ) -> Result<(), Error> {
         if self.closing.is_empty() {
             return Ok(());
@@ -872,10 +903,10 @@ impl Recovered {
             let path = segment_path(segment);
             remove(dir, &path)?;
             let file = dir.create(&path, true)?;
-            let storage = crate::layout::storage_for(|| dir.host(), bucket_storage);
+            let storage = crate::layout::storage_for(|| dir.host(), bucket_ratchet);
             let encoded_footer = bucket_cell::layout::encode_segment_footer_as(
                 &footer,
-                bucket_cell::layout::format_for_storage(storage),
+                bucket_cell::layout::format_for_storage(storage)?,
             );
             if sectors {
                 let mut packer = extent_frame::Packer::in_place(encryption.sectors().clone());
@@ -1053,10 +1084,13 @@ fn recover_mode<D: Dir>(
     let mut refusing = BTreeSet::new();
     let mut ending = BTreeSet::new();
     let mut past_start = start.is_none();
+    // cladefs: whether the start acknowledged a segment's commits, its whole.
+    let acknowledged =
+        |footer: &Footer| start.is_some_and(|start| footer_last(footer) <= epoch_of(start));
     for number in numbers {
         let segment = SegmentId { cell: cell.id, number };
         let again = broken && raw.contains(&number) && own.contains(&number);
-        let footer = match framed.contains(&number) && !again {
+        let mut footer = match framed.contains(&number) && !again {
             true => whole_footer(dir, segment, left(number), read_only_keys)?,
             false => None,
         };
@@ -1067,6 +1101,24 @@ fn recover_mode<D: Dir>(
                     refusing.insert(number);
                 }
                 records
+            }
+            // Defense-in-depth (board 19208): an acknowledged framed segment (`<= start`) can
+            // never belong to the same generation as a segment log holding commits past `start`.
+            // If a crash on an older binary resurrected an unsynced-unlinked acknowledged
+            // `segments/<n>` beside a reused segment `<n>`'s `open-segments/<n>` + `logs/<n>`,
+            // prefer the newer log over the stale framed file instead of discarding durable
+            // commits.
+            (Some(found_footer), true) if acknowledged(found_footer) && own.contains(&number) => {
+                let Logged { records, refused, .. } = log_records(dir, segment, read_only_keys)?;
+                if after_start(&records) {
+                    footer = None;
+                    if refused {
+                        refusing.insert(number);
+                    }
+                    records
+                } else {
+                    Vec::new()
+                }
             }
             _ => Vec::new(),
         };
@@ -1088,9 +1140,6 @@ fn recover_mode<D: Dir>(
             None => (number, Found::Nothing),
         });
     }
-    // cladefs: whether the start acknowledged a segment's commits, its whole.
-    let acknowledged =
-        |footer: &Footer| start.is_some_and(|start| footer_last(footer) <= epoch_of(start));
     // cladefs: whether the commit the segment found at `at` goes on with past it, `commit`, ends:
     // the segments after it, one after another, each going on with it, to one ending it
     // (TASK-92.41). A flush appends a commit's records to its segments' logs in their order, the

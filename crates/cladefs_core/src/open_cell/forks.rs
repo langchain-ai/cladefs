@@ -2,18 +2,9 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Local, ephemeral and quiescent forks of an open cell.
+//! Local and ephemeral forks of an immutable cell version.
 
 use super::*;
-
-/// Result of [`OpenCell::fork_live_local`] (board 16541): either opened locally on this host with
-/// its fork bucket protocol running in the background (`Local`), or materialized synchronously via
-/// `fork_through_on` when the writer did not retain an in-memory snapshot for the scratch version
-/// (`Synced`).
-pub enum LiveForked {
-    Local(OpenCell),
-    Synced,
-}
 
 impl OpenCell {
     /// cladefs: forks the open cell, as of its last commit, made uploaded first, and returns the
@@ -124,7 +115,7 @@ impl OpenCell {
     pub async fn fork_to(&self, path: impl AsRef<Path>, cell: CellId) -> Result<(), Error> {
         let forking = async {
             let admitted = self.admit(Changing::Cell)?;
-            self.fork_at_version(&admitted, path.as_ref(), cell, false).await
+            self.fork_at_version(&admitted, path.as_ref(), cell).await
         };
         self.fork_span(cell).run_async(forking).await
     }
@@ -137,48 +128,7 @@ impl OpenCell {
             let admitted = self.admit(Changing::Cell)?;
             let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
             host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
-            self.fork_at_version(&admitted, path.as_ref(), cell, false).await
-        };
-        self.fork_span(cell).run_async(forking).await
-    }
-
-    /// cladefs: forks the open cell, at a version, to `cell`, as [`OpenCell::fork_into`] does, its
-    /// child made on this host and opened at once, as `opening` says, placed at `token` if given
-    /// (board 16305, doc-33 "Cells made off the bucket path"): on the version's state as this host
-    /// holds it, the fork's protocol in the background, nothing of the child uploaded before its
-    /// head is made ([`host_cell::fork_local_on`]). Returns the child, open. `EINVAL` of an open
-    /// cell at no version.
-    pub async fn fork_local(
-        &self,
-        path: impl AsRef<Path>,
-        (cell, token): (CellId, Option<u64>),
-        opening: crate::Opening,
-    ) -> Result<OpenCell, Error> {
-        let path = path.as_ref();
-        let forking = async {
-            let admitted = self.admit(Changing::Cell)?;
-            let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
-            if !uploader.is_at_version() {
-                return Err(Errno::EINVAL.into());
-            }
-            let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
-            let child = bucket_cell::layout::Child { cell, owner };
-            let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
-                Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
-            };
-            let keeping = opening.keeping.clone();
-            let forked = (path, child, token);
-            let opened = host_cell::fork_local_on(
-                &self.host,
-                admitted.local(),
-                uploader,
-                forked,
-                inherited,
-                keeping,
-            );
-            // Boxed (board 16216): an opening's future is large.
-            let opened = Box::pin(opened).await?;
-            Box::pin(OpenCell::new(path, opened, opening)).await
+            self.fork_at_version(&admitted, path.as_ref(), cell).await
         };
         self.fork_span(cell).run_async(forking).await
     }
@@ -191,128 +141,6 @@ impl OpenCell {
         host_cell::may_fork_into(self.cell(), uploader, tenant)
     }
 
-    /// cladefs: forks this writable live open cell to `cell` at `path`, placed at `token` if
-    /// given, making the child on this host and running its fork bucket protocol in the background
-    /// when the writer retains the scratch version's in-memory state (board 16541). Returns
-    /// [`LiveForked::Local`] with the open child when started locally, or [`LiveForked::Synced`]
-    /// if it fell back to synchronous `fork_with_on`. Rejects at-version cells with `EINVAL`
-    /// (at-version forks must use [`Self::fork_local`] after trusted-head authorization; review
-    /// 897 #5261).
-    pub async fn fork_live_local(
-        &self,
-        path: impl AsRef<Path>,
-        (cell, token): (CellId, Option<u64>),
-        quiescent: bool,
-        opening: crate::Opening,
-    ) -> Result<LiveForked, Error> {
-        let path = path.as_ref();
-        let forking = async {
-            let admitted = self.admit(Changing::Cell)?;
-            let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
-            if uploader.is_at_version() {
-                return Err(Errno::EINVAL.into());
-            }
-            let owner = node_local::sim_random_u64().unwrap_or_else(rand::random);
-            let child = bucket_cell::layout::Child { cell, owner };
-            let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
-                Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
-            };
-            host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
-            let keeping = opening.keeping.clone();
-            // Serialize scratch-version reservation and commit with `drop_versions` / `make_version`
-            // (`versions_ops.read`, matching `make_version`'s `versions_ops` -> `opening` lock
-            // order) and pin the scratch ID in `pending_drops.held` BEFORE `LocalCell` publishes
-            // the cut so neither a concurrent `MakeVersion(keep_last)` nor an explicit
-            // `DropVersions` can prune or race it during commit/upload (review 897 #5259/#5260,
-            // review 902 #5307/#5308).
-            let committed: Result<
-                Result<
-                    (u64, local_cell::upload::ScratchVersionHold),
-                    (Error, local_cell::upload::ScratchVersionHold),
-                >,
-                Error,
-            > = {
-                let _versions_ops = self.versions_ops.read(&self.halt).await?;
-                if quiescent {
-                    self.at_rest(&admitted, async {
-                        self.within_versions(None).await?;
-                        let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
-                        let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
-                        match self.commit_version_with_id(&admitted, id, None, true).await {
-                            Ok(()) => Ok(Ok((id, scratch))),
-                            Err(err) if err.errno() == Some(Errno::EBUSY) => {
-                                scratch.discard_uncommitted();
-                                Err(err)
-                            }
-                            Err(err) => Ok(Err((err, scratch))),
-                        }
-                    })
-                    .await
-                } else {
-                    // Serialize scratch-version admission with `make_version` and quiescent forks
-                    // so writer forks cannot bypass `MAX_VERSIONS` (board 15830, review 460 #2932).
-                    let _opening = self.opening.write(&self.halt).await?;
-                    self.within_versions(None).await?;
-                    let id = node_local::sim_random_u64().unwrap_or_else(rand::random).max(1);
-                    let scratch = uploader.hold_scratch_version(id).map_err(Error::from)?;
-                    match self.commit_version_with_id(&admitted, id, None, false).await {
-                        Ok(()) => Ok(Ok((id, scratch))),
-                        Err(err) => Ok(Err((err, scratch))),
-                    }
-                }
-            };
-            let (id, scratch) = match committed? {
-                Ok(committed) => committed,
-                Err((err, scratch)) => {
-                    if let Err(drop_err) = uploader.drop_held_scratch_version(scratch).await {
-                        log::error!(
-                            "cladefs: live fork of {:?} failed while committing scratch version, \
-                             undo drop failed: {drop_err}",
-                            self.cell(),
-                        );
-                    }
-                    return Err(err);
-                }
-            };
-            let uploaded = async {
-                self.make_uploaded().await?;
-                failpoint!("fork::uploaded");
-                Ok::<(), Error>(())
-            }
-            .await;
-            if let Err(err) = uploaded {
-                // Atomically transfer `scratch` from `pending_drops.held` to tracked synchronous
-                // undo so `make_version(keep_last)` cannot prune an older user version before the
-                // scratch version is removed (board 5546, TASK-639, review 902 #5307).
-                if let Err(drop_err) = uploader.drop_held_scratch_version(scratch).await {
-                    log::error!(
-                        "cladefs: live fork of {:?} failed before fork_local_version, its version \
-                         {id:x} not dropped: {drop_err}",
-                        self.cell(),
-                    );
-                }
-                return Err(err);
-            }
-            let opened = host_cell::fork_local_version_on(
-                &self.host,
-                admitted.local(),
-                uploader,
-                (id, path, child, token),
-                scratch,
-                inherited,
-                keeping,
-            );
-            // Boxed (board 16216): an opening's future is large.
-            match Box::pin(opened).await? {
-                Some(opened) => {
-                    Ok(LiveForked::Local(Box::pin(OpenCell::new(path, opened, opening)).await?))
-                }
-                None => Ok(LiveForked::Synced),
-            }
-        };
-        self.fork_span(cell).run_async(forking).await
-    }
-
     /// cladefs: the span of a fork of it to `cell`.
     pub(super) fn fork_span(&self, cell: CellId) -> trace::Span {
         let span = trace::Span::start("store.fork");
@@ -321,19 +149,18 @@ impl OpenCell {
         span
     }
 
-    /// cladefs: forks the open cell, as [`OpenCell::fork`] says, to `cell` at `path`: an open cell
-    /// at a version forks itself; any other, a version of its last commit, made (of it quiescent,
-    /// if `quiescent`) and uploaded, an open cell at which, among the host cache's cells at
-    /// versions ([`host_cell::version_dir`]), forks, then dropped, its child keeping what it
-    /// inherits by its reference. Forks are of versions alone (TASK-508.3).
+    /// Forks this open cell, which must be opened at an immutable version (`EINVAL` for a live
+    /// writable cell), to `cell` at `path`.
     pub(super) async fn fork_at_version(
         &self,
         admitted: &Admitted<'_>,
         path: &Path,
         cell: CellId,
-        quiescent: bool,
     ) -> Result<(), Error> {
         let uploader = admitted.uploader().ok_or(Errno::EROFS)?;
+        if !uploader.is_at_version() {
+            return Err(Errno::EINVAL.into());
+        }
         // cladefs: the child's owner, which every record of it in object storage names, whoever
         // writes it, so that another fork to its ID, whose owner differs, is told apart
         // (TASK-79.82, TASK-153.9).
@@ -346,92 +173,7 @@ impl OpenCell {
         let inherited = |making: &mut local_cell::Making<'_, HostDir>| -> anyhow::Result<()> {
             Ok(cell_dir::inherit(&self.path, self.cell().id, &self.forked_from, making)?)
         };
-        // Refused before anything is made, the version among it.
         host_cell::may_fork_into(self.cell(), uploader, cell.tenant)?;
-        // cladefs: at rest, if `quiescent`, until its version is committed, no write coming
-        // between: what follows forks the version, its writes after it its own (TASK-685.3).
-        let id = match (uploader.is_at_version(), quiescent) {
-            (true, quiescent) => {
-                if quiescent {
-                    self.at_rest(admitted, async { Ok(()) }).await?;
-                }
-                return host_cell::fork_on(
-                    &self.host,
-                    admitted.local(),
-                    uploader,
-                    path,
-                    child,
-                    inherited,
-                )
-                .await;
-            }
-            (false, true) => {
-                self.at_rest(admitted, async {
-                    self.within_versions(None).await?;
-                    self.commit_version(admitted, None, true).await
-                })
-                .await?
-            }
-            (false, false) => {
-                // Serialize scratch-version admission with `make_version` and quiescent forks so
-                // writer forks cannot bypass `MAX_VERSIONS` (board 15830, review 460 #2932).
-                let _opening = self.opening.write(&self.halt).await?;
-                self.within_versions(None).await?;
-                self.commit_version(admitted, None, false).await?
-            }
-        };
-        let uploaded = async {
-            self.make_uploaded().await?;
-            failpoint!("fork::uploaded");
-            Ok::<(), Error>(())
-        }
-        .await;
-        if let Err(err) = uploaded {
-            // cladefs: undo the scratch version committed for this fork when uploading or the
-            // handoff fails before `fork_through_on` takes ownership of it (board 5546, TASK-639).
-            if let Err(drop_err) =
-                uploader.drop_versions(&std::collections::BTreeSet::from([id])).await
-            {
-                log::error!(
-                    "cladefs: fork of {:?} failed before fork_through, its version {id:x} not dropped: {drop_err}",
-                    self.cell(),
-                );
-            }
-            return Err(err);
-        }
-        host_cell::fork_through_on(
-            &self.host,
-            admitted.local(),
-            uploader,
-            id,
-            path,
-            child,
-            inherited,
-        )
-        .await
-    }
-
-    /// Forks the open cell as [`OpenCell::fork`] does, but only once nothing is open
-    /// ([`OpenCell::is_quiescent`]), and no write comes between that and the fork, which would
-    /// seal it under its writer: `EBUSY` otherwise. So a running VM's open cell forks,
-    /// its guest's filesystem frozen (TASK-39.3), as a snapshot of the VM does (TASK-39.1).
-    pub async fn fork_quiescent(
-        &self,
-        path: impl AsRef<Path>,
-        tenant: u64,
-    ) -> Result<CellId, Error> {
-        let cell = self.new_child(tenant).await?;
-        self.fork_at_rest(path.as_ref(), cell).await?;
-        Ok(cell)
-    }
-
-    /// cladefs: forks the open cell as [`OpenCell::fork_quiescent`] says. A VM process whose window
-    /// holds private pages, whose bytes are the VM's, held by no extent, asks for no fork: it, or
-    /// a VM snapshot's version, would name their sources, and a VM restored from it read their old
-    /// bytes (TASK-203, backlog doc-13, doc-26). The guest's freeze writes them back and rebinds
-    /// them first.
-    pub(super) async fn fork_at_rest(&self, path: &Path, cell: CellId) -> Result<(), Error> {
-        let admitted = self.admit(Changing::Cell)?;
-        self.fork_span(cell).run_async(self.fork_at_version(&admitted, path, cell, true)).await
+        host_cell::fork_on(&self.host, admitted.local(), uploader, path, child, inherited).await
     }
 }

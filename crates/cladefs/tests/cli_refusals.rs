@@ -14,24 +14,30 @@ fn refuses(bin: &str, args: &[&str], code: i32, reason: &str) {
 
 #[test]
 fn malformed_arguments_are_rejected_before_startup() {
-    for server in [
-        env!("CARGO_BIN_EXE_cladefs-9pd"),
-        env!("CARGO_BIN_EXE_cladefs-lisafsd"),
-        env!("CARGO_BIN_EXE_cladefs-nfsd"),
-        env!("CARGO_BIN_EXE_cladefs-gofer"),
-    ] {
-        refuses(server, &["--invalid"], 2, "unknown argument: --invalid");
+    // The fused guest program (board 18848): each server by its subcommand, and none without one.
+    let guest = env!("CARGO_BIN_EXE_cladefs-guest");
+    for server in ["lisafsd", "9pd", "nfsd"] {
+        refuses(guest, &[server, "--invalid"], 2, "unknown argument: --invalid");
     }
+    refuses(guest, &["--invalid"], 2, "usage: cladefs-guest");
+    refuses(env!("CARGO_BIN_EXE_cladefs-gofer"), &["--invalid"], 2, "unknown argument: --invalid");
     // The gofer runs confined but for an explicit opt-out (board 17799): serving a host directory,
     // which it can't confine itself to, needs it; its removed code cache is refused by name.
     let gofer = env!("CARGO_BIN_EXE_cladefs-gofer");
     refuses(gofer, &["--root", "/", "--io-fd", "3"], 2, "--root serves a host directory");
     refuses(gofer, &["--wasm-cache", "/tmp/cache"], 2, "--wasm-cache was removed");
+    // Its guest is fused into its helper: the binary and initrd it was handed are refused by name.
+    refuses(gofer, &["--lisafsd-bin", "/tmp/lisafsd"], 2, "--lisafsd-bin was removed");
+    refuses(gofer, &["--initrd", "/tmp/initrd"], 2, "--initrd was removed");
     refuses(env!("CARGO_BIN_EXE_machined"), &["--invalid"], 2, "unexpected argument");
     refuses(env!("CARGO_BIN_EXE_libmachine-agent"), &["--port", "4294967296"], 2, "usage:");
     refuses(env!("CARGO_BIN_EXE_cladefs-setup"), &["format"], 1, "expected probe|format DIR");
     refuses(env!("CARGO_BIN_EXE_cladefs-gets"), &["unused", "-1"], 1, "usage:");
     refuses(env!("CARGO_BIN_EXE_cladefs-gc-fill"), &["unused", "1", "0", "1"], 1, "usage:");
+    // The fused guest build's localizer (board 18847) names what is missing before reading an object.
+    let localize = env!("CARGO_BIN_EXE_fused-guest-localize");
+    refuses(localize, &["in.o", "out.o", "ctors.S"], 1, "missing --runner SYMBOL");
+    refuses(localize, &["--runner", "r", "in.o"], 1, "usage: fused-guest-localize");
     // RewindVM exploration's harness (tools/rewind): its guests start these by hand, so a renamed
     // subcommand or flag must fail here, not as a night of branches that never start. Each call
     // tools/rewind/guest/*.sh makes is made here with the flags it passes, then a bad one: the
@@ -89,50 +95,54 @@ fn cladefs_gofer_keeps_handed_binary_fds() {
     const F_SETFD: i32 = 2;
 
     let gofer = env!("CARGO_BIN_EXE_cladefs-gofer");
+    let guest = env!("CARGO_BIN_EXE_cladefs-guest");
     let dir = std::env::temp_dir().join(format!("cladefs-gofer-fds-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let fake_bin = dir.join("fake-lisafsd");
-    std::fs::write(&fake_bin, b"not-an-elf").unwrap();
-    let file = std::fs::File::open(&fake_bin).unwrap();
+    let file = std::fs::File::open(guest).unwrap();
     let fd = file.as_raw_fd();
     let fd_path = format!("/proc/self/fd/{fd}");
-    let listen = dir.join("gofer.sock");
     let vm_sock = dir.join("vm.sock");
 
-    // Passing `--kernel` and `--lisafsd-bin` as `/proc/self/fd/N` (as an unprivileged launcher
-    // does when handing open binaries over ExtraFiles) must survive `close_inherited`: the gofer
-    // must read the handed file and reject it as a non-ELF rather than failing ENOENT.
-    let mut cmd = Command::new(gofer);
-    cmd.args([
-        "--vm-socket",
-        vm_sock.to_str().unwrap(),
-        "--cell",
-        "0/1",
-        "--kernel",
-        &fd_path,
-        "--lisafsd-bin",
-        &fd_path,
-        "--listen",
-        listen.to_str().unwrap(),
-    ]);
-    // SAFETY: clears FD_CLOEXEC on `fd` in the forked child before exec.
-    unsafe {
-        cmd.pre_exec(move || {
-            if fcntl(fd, F_SETFD, 0) != 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+    // Passing `--kernel` as `/proc/self/fd/N` or `/dev/fd/N` (as an unprivileged launcher does
+    // when handing open binaries over ExtraFiles) must survive `close_inherited`: the gofer must
+    // execute the handed ELF binary (`cladefs-guest`, which rejects `--mem` with its usage line)
+    // rather than reporting the descriptor missing.
+    for (i, prefix) in ["/proc/self/fd", "/dev/fd"].into_iter().enumerate() {
+        let fd_path = format!("{prefix}/{fd}");
+        let listen = dir.join(format!("gofer-{i}.sock"));
+        let mut cmd = Command::new(gofer);
+        cmd.args([
+            "--vm-socket",
+            vm_sock.to_str().unwrap(),
+            "--cell",
+            "0/1",
+            "--kernel",
+            &fd_path,
+            "--listen",
+            listen.to_str().unwrap(),
+        ]);
+        // SAFETY: clears FD_CLOEXEC on `fd` in the forked child before exec.
+        unsafe {
+            cmd.pre_exec(move || {
+                if fcntl(fd, F_SETFD, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = cmd.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{prefix}: {stderr}");
+        assert!(
+            !stderr.contains("binary not found") && !stderr.contains("No such file or directory"),
+            "{prefix}: gofer closed handed binary fd before spawning it: {stderr}"
+        );
+        assert!(
+            stderr.contains("usage: cladefs-guest"),
+            "{prefix}: expected handed ELF binary to execute, got: {stderr}"
+        );
     }
-    let output = cmd.output().unwrap();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(
-        !stderr.contains("No such file or directory"),
-        "gofer closed handed binary fd before reading it: {stderr}"
-    );
-    assert!(stderr.contains("ELF"), "expected ELF validation error, got: {stderr}");
 
     // `--io-fd` cannot collide with a `/proc/self/fd/N` binary argument.
     let fd_str = fd.to_string();
@@ -144,8 +154,6 @@ fn cladefs_gofer_keeps_handed_binary_fds() {
             "--cell",
             "0/1",
             "--kernel",
-            &fd_path,
-            "--lisafsd-bin",
             &fd_path,
             "--io-fd",
             &fd_str,

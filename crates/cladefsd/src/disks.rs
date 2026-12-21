@@ -37,7 +37,7 @@ pub(crate) struct ManagedDisk {
     /// cladefs: its root, locked for the daemon's life: one extent daemon owns a disk, and its
     /// cells, which nothing else opens beside it (the user, 2026-11-26, board 14305).
     #[allow(dead_code, reason = "held for its lock")]
-    owned: host_fs::Flock,
+    owned: host_fs::aio::Flock,
 }
 
 impl ManagedDisk {
@@ -125,8 +125,10 @@ impl CommitStagedError {
     }
 }
 
-/// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` calls
-/// so retries cannot race on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk` across disks.
+/// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` or
+/// handover calls so retries receive `EBUSY` instead of racing on `find_cell`,
+/// `removed_if_unmade_marked_on`, or `pick_disk` (or falsely reporting `EEXIST` for a cell not yet
+/// published on disk where `DropCell` returns `ENOENT`).
 pub(crate) struct CellReservation {
     pool: Arc<DiskPool>,
     cell: CellId,
@@ -145,9 +147,9 @@ impl Drop for CellReservation {
 /// cladefs: the disk at `root` owned by this daemon: its root locked, exclusively, as long as the
 /// daemon runs; refused while another process owns it, another extent daemon, which a host has
 /// one of (board 14305).
-fn own(root: &std::path::Path) -> Result<host_fs::Flock, String> {
-    let dir = host_fs::File::open(root).map_err(|err| format!("opening it: {err}"))?;
-    host_fs::Flock::try_lock(dir).map_err(|err| match err.kind() {
+async fn own(root: &std::path::Path) -> Result<host_fs::aio::Flock, String> {
+    let dir = host_fs::aio::File::open(root).await.map_err(|err| format!("opening it: {err}"))?;
+    host_fs::aio::Flock::try_lock(dir).await.map_err(|err| match err.kind() {
         std::io::ErrorKind::WouldBlock => {
             "another extent daemon owns it: a host has one, which its cells are opened through"
                 .to_owned()
@@ -187,7 +189,7 @@ pub(crate) struct DiskPool {
 impl DiskPool {
     /// Opens and validates all configured `[[disks]]`, creating `cells/` and (when requested)
     /// `part-cache/` inside each root and applying each disk's [`DiskPolicy`].
-    pub(crate) fn open(
+    pub(crate) async fn open(
         host: &Arc<bucket_cell::Host>,
         entries: &[DiskEntryConfig],
         defaults: &DiskDefaultsConfig,
@@ -207,14 +209,14 @@ impl DiskPool {
         for (i, entry) in entries.iter().enumerate() {
             let id = entry.effective_id(i);
             let policy = entry.to_policy(i, defaults);
-            let open_one = || -> Result<
-                (String, PathBuf, PathBuf, Arc<HostDisk>, DiskPolicy, host_fs::Flock, PathBuf),
+            let opened: Result<
+                (String, PathBuf, PathBuf, Arc<HostDisk>, DiskPolicy, host_fs::aio::Flock, PathBuf),
                 (bool, String),
-            > {
-                host_fs::create_dir_all(&entry.path).map_err(|err| {
+            > = async {
+                host_fs::aio::create_dir_all(&entry.path).await.map_err(|err| {
                     (is_eio(&err), format!("disk {id} ({}): {err}", entry.path.display()))
                 })?;
-                let root = host_fs::canonicalize(&entry.path).map_err(|err| {
+                let root = host_fs::aio::canonicalize(&entry.path).await.map_err(|err| {
                     (is_eio(&err), format!("disk {id} ({}): {err}", entry.path.display()))
                 })?;
                 // cladefs: one directory named twice, as by a symlink, is refused as such, not
@@ -226,26 +228,46 @@ impl DiskPool {
                         format!("disk {id} ({}): the directory of disk {other}", root.display()),
                     ));
                 }
-                let owned = own(&root).map_err(|err| {
+                let owned = own(&root).await.map_err(|err| {
                     let eio = err.contains("Input/output error") || err.contains("os error 5");
                     (eio, format!("disk {id} ({}): {err}", root.display()))
                 })?;
                 let cells_dir = root.join(CELLS_SUBDIR);
                 let part_cache_dir = root.join(PART_CACHE_SUBDIR);
-                host_fs::create_dir_all(&cells_dir).map_err(|err| {
+                match host_fs::aio::symlink_metadata(&cells_dir).await {
+                    Ok(meta) if meta.file_type().is_symlink() => {
+                        return Err((
+                            false,
+                            format!(
+                                "disk {id} ({}): cells directory cannot be a symlink",
+                                cells_dir.display()
+                            ),
+                        ));
+                    }
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => {
+                        return Err((
+                            is_eio(&err),
+                            format!("disk {id} ({}): {err}", cells_dir.display()),
+                        ));
+                    }
+                }
+                host_fs::aio::create_dir_all(&cells_dir).await.map_err(|err| {
                     (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
                 })?;
                 if enable_part_cache {
-                    host_fs::create_dir_all(&part_cache_dir).map_err(|err| {
+                    host_fs::aio::create_dir_all(&part_cache_dir).await.map_err(|err| {
                         (is_eio(&err), format!("disk {id} ({}): {err}", part_cache_dir.display()))
                     })?;
                 }
-                let host_disk = HostDisk::of_on(host, &cells_dir).map_err(|err| {
+                let host_disk = HostDisk::of_on_async(host, &cells_dir).await.map_err(|err| {
                     (is_eio(&err), format!("disk {id} ({}): {err}", cells_dir.display()))
                 })?;
                 Ok((id.clone(), cells_dir, part_cache_dir, host_disk, policy.clone(), owned, root))
-            };
-            match open_one() {
+            }
+            .await;
+            match opened {
                 Ok((id, cells_dir, part_cache_dir, host_disk, policy, owned, root)) => {
                     roots.insert(root.clone(), id.clone());
                     if let Some(dev) = host_disk.dev() {
@@ -304,12 +326,13 @@ impl DiskPool {
         for dev in shared_devs {
             pool.sync_shared_host_disk(dev);
         }
-        pool.scan_existing();
+        pool.scan_existing().await;
         Ok(pool)
     }
 
     /// Creates a [`DiskPool`] from legacy root directories (for tests or env-var boot).
-    pub(crate) fn from_roots(
+    #[cfg(any(test, not(madsim)))]
+    pub(crate) async fn from_roots(
         host: &Arc<bucket_cell::Host>,
         roots: &[PathBuf],
     ) -> Result<Self, String> {
@@ -324,40 +347,65 @@ impl DiskPool {
                 cache_cap: None,
                 dirty_budget: None,
                 placement: cladefs_core::config::PlacementSpec::ReadWrite,
-                durable: false,
             })
             .collect();
-        Self::open(host, &entries, &DiskDefaultsConfig::default(), false)
+        Self::open(host, &entries, &DiskDefaultsConfig::default(), false).await
     }
 
     /// Scans `<disk>/cells/<TENANT>/<CELL>` on boot to warm the in-memory cell index.
-    fn scan_existing(&self) {
-        let mut index = self.index.lock().unwrap();
+    async fn scan_existing(&self) {
+        let mut found: HashMap<CellId, PathBuf> = HashMap::new();
         for disk in &self.disks {
-            let Ok(tenants) = host_fs::read_dir(&disk.cells_dir) else { continue };
-            for tenant_entry in tenants.flatten() {
+            let Ok(mut tenants) = host_fs::aio::read_dir(&disk.cells_dir).await else { continue };
+            loop {
+                let tenant_entry = match tenants.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("cladefsd: reading {}: {err}", disk.cells_dir.display());
+                        continue;
+                    }
+                };
                 let tenant_name = tenant_entry.file_name();
                 let Some(tenant_str) = tenant_name.to_str() else { continue };
                 let Some(tenant) = base32_id::parse_padded(tenant_str) else { continue };
                 let tenant_dir = tenant_entry.path();
-                let Ok(cells) = host_fs::read_dir(&tenant_dir) else { continue };
-                for cell_entry in cells.flatten() {
+                let Ok(mut cells) = host_fs::aio::read_dir(&tenant_dir).await else { continue };
+                loop {
+                    let cell_entry = match cells.next_entry().await {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!("cladefsd: reading {}: {err}", tenant_dir.display());
+                            continue;
+                        }
+                    };
                     let cell_name = cell_entry.file_name();
                     let Some(cell_str) = cell_name.to_str() else { continue };
                     let Some(id) = base32_id::parse_padded(cell_str) else { continue };
                     let path = cell_entry.path();
                     // Warming an index of what `find_cell` stats again: an entry a stat failed for
                     // is left out of it, `find_cell` failing on it then (board 14795).
-                    let stat = |path: &Path| {
-                        host_fs::exists(path).inspect_err(|err| {
-                            log::warn!("cladefsd: a stat of {}: {err}", path.display())
-                        })
-                    };
-                    if host_fs::is_dir(&path).is_ok_and(|dir| dir) {
+                    if host_fs::aio::is_dir(&path).await.is_ok_and(|dir| dir) {
                         let cell_id = CellId { tenant, id };
-                        if let Some(prev) = index.get(&cell_id) {
-                            let (Ok(prev_unmade), Ok(next_unmade)) =
-                                (stat(&prev.join("unmade")), stat(&path.join("unmade")))
+                        if let Some(prev) = found.get(&cell_id) {
+                            let prev_unmade = host_fs::aio::exists(prev.join("unmade"))
+                                .await
+                                .inspect_err(|err| {
+                                    log::warn!(
+                                        "cladefsd: a stat of {}: {err}",
+                                        prev.join("unmade").display()
+                                    )
+                                });
+                            let next_unmade = host_fs::aio::exists(path.join("unmade"))
+                                .await
+                                .inspect_err(|err| {
+                                    log::warn!(
+                                        "cladefsd: a stat of {}: {err}",
+                                        path.join("unmade").display()
+                                    )
+                                });
+                            let (Ok(prev_unmade), Ok(next_unmade)) = (prev_unmade, next_unmade)
                             else {
                                 continue;
                             };
@@ -367,15 +415,16 @@ impl DiskPool {
                                 path.display()
                             );
                             if prev_unmade && !next_unmade {
-                                index.insert(cell_id, path);
+                                found.insert(cell_id, path);
                             }
                         } else {
-                            index.insert(cell_id, path);
+                            found.insert(cell_id, path);
                         }
                     }
                 }
             }
         }
+        self.index.lock().unwrap().extend(found);
     }
 
     /// All healthy managed disks in configuration order.
@@ -444,9 +493,12 @@ impl DiskPool {
     }
 
     /// Ensures `<disk.cells_dir>/<TENANT_PADDED>` exists durably on `disk` and returns it.
-    pub(crate) fn ensure_tenant_dir(disk: &ManagedDisk, tenant: u64) -> Result<PathBuf, Errno> {
+    pub(crate) async fn ensure_tenant_dir(
+        disk: &ManagedDisk,
+        tenant: u64,
+    ) -> Result<PathBuf, Errno> {
         let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
-        host_fs::create_dir_all_durably(&dir).map_err(|err| {
+        host_fs::aio::create_dir_all_durably(&dir).await.map_err(|err| {
             log::warn!("cladefsd: creating tenant dir {}: {err}", dir.display());
             Errno::EIO
         })?;
@@ -456,13 +508,13 @@ impl DiskPool {
     /// Ensures `<disk.cells_dir>/<TENANT_PADDED>` exists on every managed disk and returns them all
     /// (for `Grant` per-disk allotments). Stable across `Drain`/`ReadOnly` placement changes so
     /// re-granting remains idempotent.
-    pub(crate) fn ensure_tenant_dirs(&self, tenant: u64) -> Result<Vec<PathBuf>, Errno> {
+    pub(crate) async fn ensure_tenant_dirs(&self, tenant: u64) -> Result<Vec<PathBuf>, Errno> {
         let mut dirs = Vec::with_capacity(self.disks.len());
         for disk in &self.disks {
             let dir = disk.cells_dir.join(base32_id::Padded(tenant).to_string());
-            if host_fs::is_dir(&dir).is_ok_and(|dir| dir) {
+            if host_fs::aio::is_dir(&dir).await.is_ok_and(|dir| dir) {
                 dirs.push(dir);
-            } else if let Ok(created) = Self::ensure_tenant_dir(disk, tenant) {
+            } else if let Ok(created) = Self::ensure_tenant_dir(disk, tenant).await {
                 dirs.push(created);
             }
         }
@@ -475,8 +527,8 @@ impl DiskPool {
     /// Returns a unique staging path inside `<disk.cells_dir>/<TENANT_PADDED>/.staging-<rand>`
     /// (not yet created on disk) so a cell being created/forked/imported is attributed to `tenant`'s
     /// allotment on `disk` immediately and renames atomically into `<CELL_PADDED>` on the same FS.
-    pub(crate) fn staging_path(disk: &ManagedDisk, tenant: u64) -> Result<PathBuf, Errno> {
-        let tenant_dir = Self::ensure_tenant_dir(disk, tenant)?;
+    pub(crate) async fn staging_path(disk: &ManagedDisk, tenant: u64) -> Result<PathBuf, Errno> {
+        let tenant_dir = Self::ensure_tenant_dir(disk, tenant).await?;
         let nonce: u64 = node_local::sim_random_u64().unwrap_or_else(rand::random);
         Ok(tenant_dir.join(format!(".staging-{nonce:016x}")))
     }
@@ -484,17 +536,17 @@ impl DiskPool {
     /// Atomically moves a newly constructed cell from `staging` into its canonical `<TENANT>/<CELL>`
     /// path on `disk`, syncs the parent tenant directory so the rename is durable before any RPC
     /// acknowledges the cell, registers it in the index, and returns the final path.
-    pub(crate) fn commit_staged(
+    pub(crate) async fn commit_staged(
         &self,
-        local: &local_cell::Host,
         disk: &ManagedDisk,
         cell: CellId,
         staging: &Path,
     ) -> Result<PathBuf, CommitStagedError> {
-        let tenant_dir =
-            Self::ensure_tenant_dir(disk, cell.tenant).map_err(CommitStagedError::NotPublished)?;
+        let tenant_dir = Self::ensure_tenant_dir(disk, cell.tenant)
+            .await
+            .map_err(CommitStagedError::NotPublished)?;
         let final_path = Self::cell_path(disk, cell);
-        host_fs::rename(staging, &final_path).map_err(|err| {
+        host_fs::aio::rename(staging, &final_path).await.map_err(|err| {
             log::warn!(
                 "cladefsd: renaming staged cell {} -> {}: {err}",
                 staging.display(),
@@ -502,11 +554,10 @@ impl DiskPool {
             );
             CommitStagedError::NotPublished(Errno::EIO)
         })?;
-        local_cell::move_making_dir_on(local, cell, staging, &final_path);
         if bucket_cell::buggify_fault!("disks::commit_staged_sync", 0.10) {
             return Err(CommitStagedError::PublishedSyncFailed { final_path, errno: Errno::EIO });
         }
-        if let Err(err) = host_fs::sync_dir(&tenant_dir) {
+        if let Err(err) = host_fs::aio::sync_dir(&tenant_dir).await {
             log::warn!("cladefsd: syncing tenant dir {}: {err}", tenant_dir.display());
             return Err(CommitStagedError::PublishedSyncFailed { final_path, errno: Errno::EIO });
         }
@@ -514,14 +565,23 @@ impl DiskPool {
         Ok(final_path)
     }
 
-    /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` calls so retries
-    /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk`.
+    /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` or handover calls
+    /// so retries receive `EBUSY` instead of racing on `find_cell`, `removed_if_unmade_marked_on`,
+    /// or `pick_disk`. Returns `EBUSY` (not `EEXIST`) so `EEXIST` / `AlreadyExists` strictly means
+    /// an on-disk cell directory exists in `DiskPool` — matching `DropCell` (`find_managed_cell`)
+    /// rather than answering `AlreadyExists` while `DropCell` answers `ENOENT`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !inflight.insert(cell) {
-            return Err(Errno::EEXIST);
+            return Err(Errno::EBUSY);
         }
         Ok(CellReservation { pool: Arc::clone(self), cell })
+    }
+
+    /// Whether `cell` currently holds an active in-flight reservation in this pool.
+    #[cfg(test)]
+    pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
+        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&cell)
     }
 
     /// Finds the host directory of `cell` across the disk pool, checking the in-memory index first
@@ -529,15 +589,48 @@ impl DiskPool {
     /// A `stat` that fails is `EIO`, never taken for no cell there: a cell taken for absent would
     /// be made anew on another disk (board 14795). If any disk booted degraded (offline), an
     /// inconclusive miss also returns `EIO` (review 424 #2633, review 427 #2663).
-    pub(crate) fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
-        let entry_exists = |path: &Path| match host_fs::symlink_metadata(path) {
-            Ok(_) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-            Err(err) => Err(crate::cells::stat_failed(path, err)),
-        };
+    pub(crate) async fn find_cell(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        self.find_cell_with(cell, async |path: &Path| {
+            match host_fs::aio::symlink_metadata(path).await {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(crate::cells::stat_failed(path, err)),
+            }
+        })
+        .await
+    }
+
+    /// Synchronous counterpart to [`Self::find_cell`] for synchronous FUSE handlers and white-box
+    /// tests (`Daemon::cell_path`). Shares the lookup, eviction, and degraded-disk logic with
+    /// [`Self::find_cell`] via [`Self::find_cell_with`] using immediately-ready futures.
+    pub(crate) fn find_cell_sync(&self, cell: CellId) -> Result<Option<PathBuf>, Errno> {
+        let mut fut = std::pin::pin!(self.find_cell_with(cell, |path: &Path| {
+            // sync host_fs: synchronous lookup for the FUSE kernel thread and white-box test
+            // helper `Daemon::cell_path`.
+            std::future::ready(match host_fs::symlink_metadata(path) {
+                Ok(_) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(crate::cells::stat_failed(path, err)),
+            })
+        }));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(fut.as_mut(), &mut cx) {
+            std::task::Poll::Ready(res) => res,
+            std::task::Poll::Pending => unreachable!("find_cell_with only awaits ready futures"),
+        }
+    }
+
+    async fn find_cell_with<F>(
+        &self,
+        cell: CellId,
+        mut entry_exists: F,
+    ) -> Result<Option<PathBuf>, Errno>
+    where
+        F: AsyncFnMut(&Path) -> Result<bool, Errno>,
+    {
         let cached = self.index.lock().unwrap().get(&cell).cloned();
         if let Some(cached) = cached {
-            if entry_exists(&cached)? {
+            if entry_exists(&cached).await? {
                 return Ok(Some(cached));
             }
             bucket_cell::buggify::maybe_yield_sync("disks::find_cell_evict");
@@ -545,7 +638,7 @@ impl DiskPool {
         }
         for disk in &self.disks {
             let candidate = Self::cell_path(disk, cell);
-            if entry_exists(&candidate)? {
+            if entry_exists(&candidate).await? {
                 self.index.lock().unwrap().insert(cell, candidate.clone());
                 return Ok(Some(candidate));
             }
@@ -708,38 +801,82 @@ impl DiskPool {
     /// returning `(removed_count, pending_owned)` where `pending_owned` holds any `.staging-*`
     /// directories carrying `store` plus an owned (or unreadable) `unmade` marker so startup can
     /// reconcile bucket retirement before removing them (review 444 #2816).
-    pub(crate) fn reap_staging_with_pending(
+    pub(crate) async fn reap_staging_with_pending(
         &self,
         local: &local_cell::Host,
     ) -> (usize, Vec<PathBuf>) {
         let mut removed = 0;
         let mut pending_owned = Vec::new();
         for disk in &self.disks {
-            let Ok(tenants) = host_fs::read_dir(&disk.cells_dir) else { continue };
-            for tenant_entry in tenants.flatten() {
-                let Ok(entries) = host_fs::read_dir(tenant_entry.path()) else { continue };
-                for entry in entries.flatten() {
+            let Ok(mut tenants) = host_fs::aio::read_dir(&disk.cells_dir).await else { continue };
+            loop {
+                let tenant_entry = match tenants.next_entry().await {
+                    Ok(Some(entry)) => entry,
+                    Ok(None) => break,
+                    Err(err) => {
+                        log::warn!("cladefsd: reading {}: {err}", disk.cells_dir.display());
+                        continue;
+                    }
+                };
+                let tenant_dir = tenant_entry.path();
+                let Ok(mut entries) = host_fs::aio::read_dir(&tenant_dir).await else {
+                    continue;
+                };
+                loop {
+                    let entry = match entries.next_entry().await {
+                        Ok(Some(entry)) => entry,
+                        Ok(None) => break,
+                        Err(err) => {
+                            log::warn!("cladefsd: reading {}: {err}", tenant_dir.display());
+                            continue;
+                        }
+                    };
                     let name = entry.file_name();
                     if name.to_str().is_some_and(|s| s.starts_with(".staging-")) {
                         let path = entry.path();
                         let has_store = !matches!(
-                            host_fs::exists(path.join(local_cell::DESCRIPTION)),
+                            host_fs::aio::exists(path.join(local_cell::DESCRIPTION)).await,
                             Ok(false)
                         );
-                        let preserve = has_store
-                            && !matches!(
-                                local_cell::unmade_ownership_host(&path),
+                        let preserve = if has_store {
+                            !matches!(
+                                host_fs::blocking_async(|| local_cell::unmade_ownership_host(
+                                    &path
+                                ))
+                                .await,
                                 Ok(local_cell::UnmadeOwnership::Absent
                                     | local_cell::UnmadeOwnership::Unmarked)
-                            );
+                            )
+                        } else {
+                            false
+                        };
                         if preserve {
                             pending_owned.push(path);
                             continue;
                         }
-                        if let Err(err) = local_cell::remove_dir_all_on(local, &path) {
+                        if let Err(err) =
+                            host_fs::blocking_async(|| local_cell::remove_dir_all_on(local, &path))
+                                .await
+                        {
                             log::warn!("cladefsd: reaping staging {}: {err}", path.display());
                         } else {
                             removed += 1;
+                        }
+                    } else if name.to_str().is_some_and(|s| !s.starts_with('.')) {
+                        // A crash-interrupted ephemeral fork/create written directly into its
+                        // canonical `cells/<tenant>/<cell>` directory leaves `UNMADE` marked
+                        // `OwnedUntaken` alongside `store` (`ephemeral = true`): retire its v11
+                        // `<child>head` and remove the unmade directory on boot (board 19197).
+                        let path = entry.path();
+                        let owned_ephemeral = host_fs::blocking_async(|| {
+                            matches!(
+                                local_cell::unmade_ownership_host(&path),
+                                Ok(local_cell::UnmadeOwnership::OwnedUntaken)
+                            ) && matches!(local_cell::host_ephemeral(&path), Ok(true))
+                        })
+                        .await;
+                        if owned_ephemeral {
+                            pending_owned.push(path);
                         }
                     }
                 }

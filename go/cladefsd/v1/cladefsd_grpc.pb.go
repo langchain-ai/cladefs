@@ -100,6 +100,19 @@ const (
 	Cladefsd_ForkCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/ForkCell"
 	Cladefsd_WarmVersion_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/WarmVersion"
 	Cladefsd_ServeMemory_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/ServeMemory"
+	Cladefsd_StartMemoryPostCopy_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/StartMemoryPostCopy"
+	Cladefsd_ServePostCopyMemory_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ServePostCopyMemory"
+	Cladefsd_WaitMemoryPostCopy_FullMethodName        = "/cladefs.cladefsd.v1.Cladefsd/WaitMemoryPostCopy"
+	Cladefsd_AllowCellPreCopy_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/AllowCellPreCopy"
+	Cladefsd_CancelCellPreCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/CancelCellPreCopy"
+	Cladefsd_PreCopyCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/PreCopyCellHandover"
+	Cladefsd_QuiesceCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/QuiesceCellHandover"
+	Cladefsd_StartCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/StartCellHandover"
+	Cladefsd_ReceiveCellHandover_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/ReceiveCellHandover"
+	Cladefsd_AbortCellHandover_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/AbortCellHandover"
+	Cladefsd_FinishVmMigration_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/FinishVmMigration"
+	Cladefsd_FinishHostMigration_FullMethodName       = "/cladefs.cladefsd.v1.Cladefsd/FinishHostMigration"
+	Cladefsd_EndMemoryPostCopy_FullMethodName         = "/cladefs.cladefsd.v1.Cladefsd/EndMemoryPostCopy"
 	Cladefsd_DeleteCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/DeleteCell"
 	Cladefsd_DropCell_FullMethodName                  = "/cladefs.cladefsd.v1.Cladefsd/DropCell"
 	Cladefsd_ResizeCell_FullMethodName                = "/cladefs.cladefsd.v1.Cladefsd/ResizeCell"
@@ -141,9 +154,6 @@ const (
 	Cladefsd_PrepareEphemeralPromotion_FullMethodName = "/cladefs.cladefsd.v1.Cladefsd/PrepareEphemeralPromotion"
 	Cladefsd_PromoteEphemeralCell_FullMethodName      = "/cladefs.cladefsd.v1.Cladefsd/PromoteEphemeralCell"
 	Cladefsd_AbortEphemeralPromotion_FullMethodName   = "/cladefs.cladefsd.v1.Cladefsd/AbortEphemeralPromotion"
-	Cladefsd_MountDisk_FullMethodName                 = "/cladefs.cladefsd.v1.Cladefsd/MountDisk"
-	Cladefsd_UnmountDisk_FullMethodName               = "/cladefs.cladefsd.v1.Cladefsd/UnmountDisk"
-	Cladefsd_ListMountedDisks_FullMethodName          = "/cladefs.cladefsd.v1.Cladefsd/ListMountedDisks"
 	Cladefsd_Serve9P_FullMethodName                   = "/cladefs.cladefsd.v1.Cladefsd/Serve9p"
 	Cladefsd_Stop9P_FullMethodName                    = "/cladefs.cladefsd.v1.Cladefsd/Stop9p"
 	Cladefsd_List9PExports_FullMethodName             = "/cladefs.cladefsd.v1.Cladefsd/List9pExports"
@@ -162,19 +172,21 @@ const (
 type CladefsdClient interface {
 	// Makes an empty cell: a new one; or one kept in the daemon's bucket, which the daemon
 	// takes once it opens it (a VM on another host than the cell's). RESOURCE_EXHAUSTED (ENOMEM)
-	// while the host's memory is full: the VMs here need what is left (board 5662).
+	// while the host's memory is full: the VMs here need what is left (board 5662). For a take
+	// (`cell != 0`), ALREADY_EXISTS (EEXIST) means a published local copy exists on this host (call
+	// DropCell first); FAILED_PRECONDITION with EBUSY means another take or handover of this cell is
+	// currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
+	// by a later placement.
 	CreateCell(ctx context.Context, in *CreateCellRequest, opts ...grpc.CallOption) (*CreateCellResponse, error)
 	// Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
 	ImportImage(ctx context.Context, in *ImportImageRequest, opts ...grpc.CallOption) (*ImportImageResponse, error)
 	// Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
 	// zeros discarded as holes, committed at once, and optionally a version made of it.
 	ImportMemory(ctx context.Context, in *ImportMemoryRequest, opts ...grpc.CallOption) (*ImportMemoryResponse, error)
-	// Forks a cell to a new cell sharing its data: live, if a VM has it open, at a
-	// moment nothing is open on it (as with its guest's filesystem frozen), FAILED_PRECONDITION
-	// (EBUSY) otherwise. A fork of a cell with a writer is a commit of it, made where that
-	// writer is, one host at a time; a fork of a version (`version`) is its child's record alone,
-	// made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
-	// full, as CreateCell.
+	// Forks an immutable version (`version`, required non-zero) of `(tenant, cell)` to a new cell
+	// sharing its data on any host; live forks of mutable cells (`version == 0`) are refused with
+	// INVALID_ARGUMENT (EINVAL) — call MakeVersion first. RESOURCE_EXHAUSTED (ENOMEM) while the
+	// host's memory is full, as CreateCell.
 	ForkCell(ctx context.Context, in *ForkCellRequest, opts ...grpc.CallOption) (*ForkCellResponse, error)
 	// Best-effort hint: schedules background Stage 2 whole-segment hydration of a version's parent
 	// segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
@@ -195,6 +207,40 @@ type CladefsdClient interface {
 	// other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
 	// otherwise). ENOTSUP outside Linux.
 	ServeMemory(ctx context.Context, in *ServeMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
+	// Export the RAM of one paused Linux Mappings VM after a post_copy snapshot.
+	// Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
+	// These calls transfer volatile RAM only. They do not transfer disk ownership.
+	StartMemoryPostCopy(ctx context.Context, in *StartMemoryPostCopyRequest, opts ...grpc.CallOption) (*StartMemoryPostCopyResponse, error)
+	// Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
+	// an older daemon from silently serving an empty cell in place of the source.
+	ServePostCopyMemory(ctx context.Context, in *ServePostCopyMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error)
+	// Wait for the receiving VM to own every page. A disconnect fails the wait.
+	WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryPostCopyRequest, opts ...grpc.CallOption) (*WaitMemoryPostCopyResponse, error)
+	// While the guest runs, grant access on the source, then pull rounds on the destination.
+	// Use the same plan and secret through cutover, filling in the writer barriers later.
+	AllowCellPreCopy(ctx context.Context, in *AllowCellPreCopyRequest, opts ...grpc.CallOption) (*AllowCellPreCopyResponse, error)
+	// Drop a live grant or disposable staging before quiescence. No head changes.
+	CancelCellPreCopy(ctx context.Context, in *CancelCellPreCopyRequest, opts ...grpc.CallOption) (*CancelCellPreCopyResponse, error)
+	PreCopyCellHandover(ctx context.Context, in *PreCopyCellHandoverRequest, opts ...grpc.CallOption) (*PreCopyCellHandoverResponse, error)
+	// With the guest paused, make its last commit local and skip the upload
+	// wait on release. Release and reopen even when cancelling the move.
+	QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error)
+	// Reserve closed persistent cells on the source. No SyncCell is required.
+	StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error)
+	// On the destination, pull the local logs, sync, accept and install.
+	// Retry the same request after a restart or a lost reply.
+	ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error)
+	// Resume the source only on success. Acceptance is irreversible.
+	AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error)
+	// Confirm one VM's RAM and persistent cells and revoke just its export.
+	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error)
+	// After all source VMs exit, check the completed tickets and permanently
+	// close admission. No destination contact or cell data is needed here.
+	FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error)
+	// Revoke source access after completion or before resuming an aborted source.
+	// On abort, stop the target first. Never resume both VMs.
+	EndMemoryPostCopy(ctx context.Context, in *EndMemoryPostCopyRequest, opts ...grpc.CallOption) (*EndMemoryPostCopyResponse, error)
 	// Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
 	// other cells share of it, which stays until the last of them goes. What was forked from it
 	// lives on.
@@ -216,11 +262,11 @@ type CladefsdClient interface {
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
 	MakePublic(ctx context.Context, in *MakePublicRequest, opts ...grpc.CallOption) (*MakePublicResponse, error)
-	// Makes a version of a cell: a name for its state as of its last commit, with nothing
-	// open on it (FAILED_PRECONDITION, EBUSY, otherwise), as with its guest's filesystem frozen. It
-	// is one commit on this host, durable once this returns, and asks nothing of the daemon's
-	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
-	// version on any host (ForkCell's `version`, a VM snapshot's restores).
+	// Cuts an immutable version of a cell at its writer's current committed state (with nothing
+	// uncommitted open on it; FAILED_PRECONDITION, EBUSY, otherwise) and waits until the cut is
+	// uploaded and epoch-fenced in the bucket (`states::count`) before returning. Any returned
+	// version ID is immediately durable, immutable, and readable or forkable on any host. Fails
+	// fenced (FAILED_PRECONDITION, EROFS) if the writer was taken over before the cut counted.
 	MakeVersion(ctx context.Context, in *MakeVersionRequest, opts ...grpc.CallOption) (*MakeVersionResponse, error)
 	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
 	// those its head names followed by those made here not yet uploaded. When this host has no local
@@ -432,26 +478,6 @@ type CladefsdClient interface {
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
 	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
 	AbortEphemeralPromotion(ctx context.Context, in *AbortEphemeralPromotionRequest, opts ...grpc.CallOption) (*AbortEphemeralPromotionResponse, error)
-	// Mounts a version of a Kind::Disk cell on this host as a read-only kernel block device (board
-	// 15893): `/dev/ublkbN`, served by the daemon through Linux's ublk, which the caller mounts read
-	// only where it wants (EROFS, XFS with `-o ro,norecovery`, ext4 with `-o ro,noload`). Its reads
-	// are the version's, fetched as they are first read, through the host's part cache and its
-	// peers, as a fork's are. Returns once the device is there. Mounting a version mounted already
-	// returns its device again. A cell that is not Kind::Disk, or whose image was never written,
-	// INVALID_ARGUMENT (EINVAL); a version its cell's head doesn't name, NOT_FOUND (ENOENT);
-	// ENOTSUP outside Linux, or where the host has no ublk (`/dev/ublk-control`). The daemon's
-	// drain detaches every mounted disk, as UnmountDisk's `force` does. Mounted disks are not kept
-	// across restarts of the daemon: the caller mounts again.
-	MountDisk(ctx context.Context, in *MountDiskRequest, opts ...grpc.CallOption) (*MountDiskResponse, error)
-	// Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-	// FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
-	// it, or anything else that opened it exclusively), unless `force`; what merely has it open is
-	// not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
-	// for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
-	// for version 0. A detach that fails returns its error, the disk mounted still, to try again.
-	UnmountDisk(ctx context.Context, in *UnmountDiskRequest, opts ...grpc.CallOption) (*UnmountDiskResponse, error)
-	// Lists the mounted disks (MountDisk), and what each has served.
-	ListMountedDisks(ctx context.Context, in *ListMountedDisksRequest, opts ...grpc.CallOption) (*ListMountedDisksResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
 	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -566,6 +592,136 @@ func (c *cladefsdClient) ServeMemory(ctx context.Context, in *ServeMemoryRequest
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ServeMemoryResponse)
 	err := c.cc.Invoke(ctx, Cladefsd_ServeMemory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) StartMemoryPostCopy(ctx context.Context, in *StartMemoryPostCopyRequest, opts ...grpc.CallOption) (*StartMemoryPostCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartMemoryPostCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_StartMemoryPostCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) ServePostCopyMemory(ctx context.Context, in *ServePostCopyMemoryRequest, opts ...grpc.CallOption) (*ServeMemoryResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ServeMemoryResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ServePostCopyMemory_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) WaitMemoryPostCopy(ctx context.Context, in *WaitMemoryPostCopyRequest, opts ...grpc.CallOption) (*WaitMemoryPostCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(WaitMemoryPostCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_WaitMemoryPostCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) AllowCellPreCopy(ctx context.Context, in *AllowCellPreCopyRequest, opts ...grpc.CallOption) (*AllowCellPreCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AllowCellPreCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_AllowCellPreCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) CancelCellPreCopy(ctx context.Context, in *CancelCellPreCopyRequest, opts ...grpc.CallOption) (*CancelCellPreCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(CancelCellPreCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_CancelCellPreCopy_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) PreCopyCellHandover(ctx context.Context, in *PreCopyCellHandoverRequest, opts ...grpc.CallOption) (*PreCopyCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(PreCopyCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_PreCopyCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) QuiesceCellHandover(ctx context.Context, in *QuiesceCellHandoverRequest, opts ...grpc.CallOption) (*QuiesceCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(QuiesceCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_QuiesceCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) StartCellHandover(ctx context.Context, in *StartCellHandoverRequest, opts ...grpc.CallOption) (*StartCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(StartCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_StartCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) ReceiveCellHandover(ctx context.Context, in *ReceiveCellHandoverRequest, opts ...grpc.CallOption) (*ReceiveCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReceiveCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_ReceiveCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) AbortCellHandover(ctx context.Context, in *AbortCellHandoverRequest, opts ...grpc.CallOption) (*AbortCellHandoverResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(AbortCellHandoverResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_AbortCellHandover_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) FinishVmMigration(ctx context.Context, in *FinishVmMigrationRequest, opts ...grpc.CallOption) (*FinishVmMigrationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FinishVmMigrationResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_FinishVmMigration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) FinishHostMigration(ctx context.Context, in *FinishHostMigrationRequest, opts ...grpc.CallOption) (*FinishHostMigrationResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(FinishHostMigrationResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_FinishHostMigration_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *cladefsdClient) EndMemoryPostCopy(ctx context.Context, in *EndMemoryPostCopyRequest, opts ...grpc.CallOption) (*EndMemoryPostCopyResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(EndMemoryPostCopyResponse)
+	err := c.cc.Invoke(ctx, Cladefsd_EndMemoryPostCopy_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -982,36 +1138,6 @@ func (c *cladefsdClient) AbortEphemeralPromotion(ctx context.Context, in *AbortE
 	return out, nil
 }
 
-func (c *cladefsdClient) MountDisk(ctx context.Context, in *MountDiskRequest, opts ...grpc.CallOption) (*MountDiskResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(MountDiskResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_MountDisk_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) UnmountDisk(ctx context.Context, in *UnmountDiskRequest, opts ...grpc.CallOption) (*UnmountDiskResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(UnmountDiskResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_UnmountDisk_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *cladefsdClient) ListMountedDisks(ctx context.Context, in *ListMountedDisksRequest, opts ...grpc.CallOption) (*ListMountedDisksResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ListMountedDisksResponse)
-	err := c.cc.Invoke(ctx, Cladefsd_ListMountedDisks_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *cladefsdClient) Serve9P(ctx context.Context, in *Serve9PRequest, opts ...grpc.CallOption) (*Serve9PResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(Serve9PResponse)
@@ -1103,19 +1229,21 @@ func (c *cladefsdClient) VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxReq
 type CladefsdServer interface {
 	// Makes an empty cell: a new one; or one kept in the daemon's bucket, which the daemon
 	// takes once it opens it (a VM on another host than the cell's). RESOURCE_EXHAUSTED (ENOMEM)
-	// while the host's memory is full: the VMs here need what is left (board 5662).
+	// while the host's memory is full: the VMs here need what is left (board 5662). For a take
+	// (`cell != 0`), ALREADY_EXISTS (EEXIST) means a published local copy exists on this host (call
+	// DropCell first); FAILED_PRECONDITION with EBUSY means another take or handover of this cell is
+	// currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
+	// by a later placement.
 	CreateCell(context.Context, *CreateCellRequest) (*CreateCellResponse, error)
 	// Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
 	ImportImage(context.Context, *ImportImageRequest) (*ImportImageResponse, error)
 	// Makes a memory cell holding a VM snapshot's memory file (board 11222): its pages, those of
 	// zeros discarded as holes, committed at once, and optionally a version made of it.
 	ImportMemory(context.Context, *ImportMemoryRequest) (*ImportMemoryResponse, error)
-	// Forks a cell to a new cell sharing its data: live, if a VM has it open, at a
-	// moment nothing is open on it (as with its guest's filesystem frozen), FAILED_PRECONDITION
-	// (EBUSY) otherwise. A fork of a cell with a writer is a commit of it, made where that
-	// writer is, one host at a time; a fork of a version (`version`) is its child's record alone,
-	// made on any number of hosts at once. RESOURCE_EXHAUSTED (ENOMEM) while the host's memory is
-	// full, as CreateCell.
+	// Forks an immutable version (`version`, required non-zero) of `(tenant, cell)` to a new cell
+	// sharing its data on any host; live forks of mutable cells (`version == 0`) are refused with
+	// INVALID_ARGUMENT (EINVAL) — call MakeVersion first. RESOURCE_EXHAUSTED (ENOMEM) while the
+	// host's memory is full, as CreateCell.
 	ForkCell(context.Context, *ForkCellRequest) (*ForkCellResponse, error)
 	// Best-effort hint: schedules background Stage 2 whole-segment hydration of a version's parent
 	// segments into this host's PartCache ahead of forks/VMs (board 15656). Subject to disk-pressure
@@ -1136,6 +1264,40 @@ type CladefsdServer interface {
 	// other than the default must be one of the daemon's now, granted (PERMISSION_DENIED, EPERM,
 	// otherwise). ENOTSUP outside Linux.
 	ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error)
+	// Export the RAM of one paused Linux Mappings VM after a post_copy snapshot.
+	// Keep the VM paused and alive until WaitMemoryPostCopy succeeds on the target.
+	// These calls transfer volatile RAM only. They do not transfer disk ownership.
+	StartMemoryPostCopy(context.Context, *StartMemoryPostCopyRequest) (*StartMemoryPostCopyResponse, error)
+	// Listen for the restored VM on a fresh memory cell. A dedicated RPC prevents
+	// an older daemon from silently serving an empty cell in place of the source.
+	ServePostCopyMemory(context.Context, *ServePostCopyMemoryRequest) (*ServeMemoryResponse, error)
+	// Wait for the receiving VM to own every page. A disconnect fails the wait.
+	WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error)
+	// While the guest runs, grant access on the source, then pull rounds on the destination.
+	// Use the same plan and secret through cutover, filling in the writer barriers later.
+	AllowCellPreCopy(context.Context, *AllowCellPreCopyRequest) (*AllowCellPreCopyResponse, error)
+	// Drop a live grant or disposable staging before quiescence. No head changes.
+	CancelCellPreCopy(context.Context, *CancelCellPreCopyRequest) (*CancelCellPreCopyResponse, error)
+	PreCopyCellHandover(context.Context, *PreCopyCellHandoverRequest) (*PreCopyCellHandoverResponse, error)
+	// With the guest paused, make its last commit local and skip the upload
+	// wait on release. Release and reopen even when cancelling the move.
+	QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error)
+	// Reserve closed persistent cells on the source. No SyncCell is required.
+	StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error)
+	// On the destination, pull the local logs, sync, accept and install.
+	// Retry the same request after a restart or a lost reply.
+	ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error)
+	// Resume the source only on success. Acceptance is irreversible.
+	AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error)
+	// Confirm one VM's RAM and persistent cells and revoke just its export.
+	// Once this succeeds, stop this source VM. Retry the same request on reply loss.
+	FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error)
+	// After all source VMs exit, check the completed tickets and permanently
+	// close admission. No destination contact or cell data is needed here.
+	FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error)
+	// Revoke source access after completion or before resuming an aborted source.
+	// On abort, stop the target first. Never resume both VMs.
+	EndMemoryPostCopy(context.Context, *EndMemoryPostCopyRequest) (*EndMemoryPostCopyResponse, error)
 	// Deletes a cell, or a fork, and its branch in the daemon's bucket: its data goes but for what
 	// other cells share of it, which stays until the last of them goes. What was forked from it
 	// lives on.
@@ -1157,11 +1319,11 @@ type CladefsdServer interface {
 	// Makes a cell a public base, and the branches it inherited from: their pages are cached once,
 	// in memory every tenant's VM processes map read-only, and shared by every tenant's forks.
 	MakePublic(context.Context, *MakePublicRequest) (*MakePublicResponse, error)
-	// Makes a version of a cell: a name for its state as of its last commit, with nothing
-	// open on it (FAILED_PRECONDITION, EBUSY, otherwise), as with its guest's filesystem frozen. It
-	// is one commit on this host, durable once this returns, and asks nothing of the daemon's
-	// bucket: the cell's head names it once its commit is uploaded, behind. Forks are made of a
-	// version on any host (ForkCell's `version`, a VM snapshot's restores).
+	// Cuts an immutable version of a cell at its writer's current committed state (with nothing
+	// uncommitted open on it; FAILED_PRECONDITION, EBUSY, otherwise) and waits until the cut is
+	// uploaded and epoch-fenced in the bucket (`states::count`) before returning. Any returned
+	// version ID is immediately durable, immutable, and readable or forkable on any host. Fails
+	// fenced (FAILED_PRECONDITION, EROFS) if the writer was taken over before the cut counted.
 	MakeVersion(context.Context, *MakeVersionRequest) (*MakeVersionResponse, error)
 	// Lists the versions of a cell, oldest first. When this host holds a copy of the cell, returns
 	// those its head names followed by those made here not yet uploaded. When this host has no local
@@ -1373,26 +1535,6 @@ type CladefsdServer interface {
 	// Cancels an in-progress PrepareEphemeralPromotion while the ephemeral cell continues running
 	// ephemerally (board 14975). Refuses with EEXIST if PromoteEphemeralCell has already cut over.
 	AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error)
-	// Mounts a version of a Kind::Disk cell on this host as a read-only kernel block device (board
-	// 15893): `/dev/ublkbN`, served by the daemon through Linux's ublk, which the caller mounts read
-	// only where it wants (EROFS, XFS with `-o ro,norecovery`, ext4 with `-o ro,noload`). Its reads
-	// are the version's, fetched as they are first read, through the host's part cache and its
-	// peers, as a fork's are. Returns once the device is there. Mounting a version mounted already
-	// returns its device again. A cell that is not Kind::Disk, or whose image was never written,
-	// INVALID_ARGUMENT (EINVAL); a version its cell's head doesn't name, NOT_FOUND (ENOENT);
-	// ENOTSUP outside Linux, or where the host has no ublk (`/dev/ublk-control`). The daemon's
-	// drain detaches every mounted disk, as UnmountDisk's `force` does. Mounted disks are not kept
-	// across restarts of the daemon: the caller mounts again.
-	MountDisk(context.Context, *MountDiskRequest) (*MountDiskResponse, error)
-	// Detaches a mounted disk (MountDisk): its block device goes, and the version is let go of.
-	// FAILED_PRECONDITION (EBUSY) while something claims the block device (a filesystem mounted on
-	// it, or anything else that opened it exclusively), unless `force`; what merely has it open is
-	// not asked. Either way, the I/O of whatever has it open fails from then on, and nothing waits
-	// for it to be closed. NOT_FOUND (ENOENT) if the version isn't mounted; INVALID_ARGUMENT (EINVAL)
-	// for version 0. A detach that fails returns its error, the disk mounted still, to try again.
-	UnmountDisk(context.Context, *UnmountDiskRequest) (*UnmountDiskResponse, error)
-	// Lists the mounted disks (MountDisk), and what each has served.
-	ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error)
 	// Exports a Kind::Disk cell (live writable or read-only when version == 0; immutable read-only
 	// version when version != 0) remotely over 9P2000.L through a sandboxed unkernel worker sharing
 	// this daemon's DAX page cache (board 16073). Returns the bound TCP address (plain TCP by
@@ -1470,6 +1612,45 @@ func (UnimplementedCladefsdServer) WarmVersion(context.Context, *WarmVersionRequ
 }
 func (UnimplementedCladefsdServer) ServeMemory(context.Context, *ServeMemoryRequest) (*ServeMemoryResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ServeMemory not implemented")
+}
+func (UnimplementedCladefsdServer) StartMemoryPostCopy(context.Context, *StartMemoryPostCopyRequest) (*StartMemoryPostCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartMemoryPostCopy not implemented")
+}
+func (UnimplementedCladefsdServer) ServePostCopyMemory(context.Context, *ServePostCopyMemoryRequest) (*ServeMemoryResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ServePostCopyMemory not implemented")
+}
+func (UnimplementedCladefsdServer) WaitMemoryPostCopy(context.Context, *WaitMemoryPostCopyRequest) (*WaitMemoryPostCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method WaitMemoryPostCopy not implemented")
+}
+func (UnimplementedCladefsdServer) AllowCellPreCopy(context.Context, *AllowCellPreCopyRequest) (*AllowCellPreCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AllowCellPreCopy not implemented")
+}
+func (UnimplementedCladefsdServer) CancelCellPreCopy(context.Context, *CancelCellPreCopyRequest) (*CancelCellPreCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method CancelCellPreCopy not implemented")
+}
+func (UnimplementedCladefsdServer) PreCopyCellHandover(context.Context, *PreCopyCellHandoverRequest) (*PreCopyCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method PreCopyCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) QuiesceCellHandover(context.Context, *QuiesceCellHandoverRequest) (*QuiesceCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method QuiesceCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) StartCellHandover(context.Context, *StartCellHandoverRequest) (*StartCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method StartCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) ReceiveCellHandover(context.Context, *ReceiveCellHandoverRequest) (*ReceiveCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReceiveCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) AbortCellHandover(context.Context, *AbortCellHandoverRequest) (*AbortCellHandoverResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method AbortCellHandover not implemented")
+}
+func (UnimplementedCladefsdServer) FinishVmMigration(context.Context, *FinishVmMigrationRequest) (*FinishVmMigrationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishVmMigration not implemented")
+}
+func (UnimplementedCladefsdServer) FinishHostMigration(context.Context, *FinishHostMigrationRequest) (*FinishHostMigrationResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method FinishHostMigration not implemented")
+}
+func (UnimplementedCladefsdServer) EndMemoryPostCopy(context.Context, *EndMemoryPostCopyRequest) (*EndMemoryPostCopyResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method EndMemoryPostCopy not implemented")
 }
 func (UnimplementedCladefsdServer) DeleteCell(context.Context, *DeleteCellRequest) (*DeleteCellResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method DeleteCell not implemented")
@@ -1593,15 +1774,6 @@ func (UnimplementedCladefsdServer) PromoteEphemeralCell(context.Context, *Promot
 }
 func (UnimplementedCladefsdServer) AbortEphemeralPromotion(context.Context, *AbortEphemeralPromotionRequest) (*AbortEphemeralPromotionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method AbortEphemeralPromotion not implemented")
-}
-func (UnimplementedCladefsdServer) MountDisk(context.Context, *MountDiskRequest) (*MountDiskResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method MountDisk not implemented")
-}
-func (UnimplementedCladefsdServer) UnmountDisk(context.Context, *UnmountDiskRequest) (*UnmountDiskResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method UnmountDisk not implemented")
-}
-func (UnimplementedCladefsdServer) ListMountedDisks(context.Context, *ListMountedDisksRequest) (*ListMountedDisksResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method ListMountedDisks not implemented")
 }
 func (UnimplementedCladefsdServer) Serve9P(context.Context, *Serve9PRequest) (*Serve9PResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method Serve9P not implemented")
@@ -1752,6 +1924,240 @@ func _Cladefsd_ServeMemory_Handler(srv interface{}, ctx context.Context, dec fun
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(CladefsdServer).ServeMemory(ctx, req.(*ServeMemoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_StartMemoryPostCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartMemoryPostCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).StartMemoryPostCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_StartMemoryPostCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).StartMemoryPostCopy(ctx, req.(*StartMemoryPostCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_ServePostCopyMemory_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ServePostCopyMemoryRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ServePostCopyMemory(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ServePostCopyMemory_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ServePostCopyMemory(ctx, req.(*ServePostCopyMemoryRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_WaitMemoryPostCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(WaitMemoryPostCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).WaitMemoryPostCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_WaitMemoryPostCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).WaitMemoryPostCopy(ctx, req.(*WaitMemoryPostCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_AllowCellPreCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AllowCellPreCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).AllowCellPreCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_AllowCellPreCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).AllowCellPreCopy(ctx, req.(*AllowCellPreCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_CancelCellPreCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(CancelCellPreCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).CancelCellPreCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_CancelCellPreCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).CancelCellPreCopy(ctx, req.(*CancelCellPreCopyRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_PreCopyCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(PreCopyCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).PreCopyCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_PreCopyCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).PreCopyCellHandover(ctx, req.(*PreCopyCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_QuiesceCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(QuiesceCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).QuiesceCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_QuiesceCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).QuiesceCellHandover(ctx, req.(*QuiesceCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_StartCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(StartCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).StartCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_StartCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).StartCellHandover(ctx, req.(*StartCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_ReceiveCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReceiveCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).ReceiveCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_ReceiveCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).ReceiveCellHandover(ctx, req.(*ReceiveCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_AbortCellHandover_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(AbortCellHandoverRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).AbortCellHandover(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_AbortCellHandover_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).AbortCellHandover(ctx, req.(*AbortCellHandoverRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_FinishVmMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinishVmMigrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).FinishVmMigration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_FinishVmMigration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).FinishVmMigration(ctx, req.(*FinishVmMigrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_FinishHostMigration_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(FinishHostMigrationRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).FinishHostMigration(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_FinishHostMigration_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).FinishHostMigration(ctx, req.(*FinishHostMigrationRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _Cladefsd_EndMemoryPostCopy_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(EndMemoryPostCopyRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(CladefsdServer).EndMemoryPostCopy(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: Cladefsd_EndMemoryPostCopy_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(CladefsdServer).EndMemoryPostCopy(ctx, req.(*EndMemoryPostCopyRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2494,60 +2900,6 @@ func _Cladefsd_AbortEphemeralPromotion_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
-func _Cladefsd_MountDisk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(MountDiskRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).MountDisk(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_MountDisk_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).MountDisk(ctx, req.(*MountDiskRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_UnmountDisk_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(UnmountDiskRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).UnmountDisk(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_UnmountDisk_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).UnmountDisk(ctx, req.(*UnmountDiskRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _Cladefsd_ListMountedDisks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(ListMountedDisksRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(CladefsdServer).ListMountedDisks(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: Cladefsd_ListMountedDisks_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(CladefsdServer).ListMountedDisks(ctx, req.(*ListMountedDisksRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _Cladefsd_Serve9P_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(Serve9PRequest)
 	if err := dec(in); err != nil {
@@ -2713,6 +3065,58 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _Cladefsd_ServeMemory_Handler,
 		},
 		{
+			MethodName: "StartMemoryPostCopy",
+			Handler:    _Cladefsd_StartMemoryPostCopy_Handler,
+		},
+		{
+			MethodName: "ServePostCopyMemory",
+			Handler:    _Cladefsd_ServePostCopyMemory_Handler,
+		},
+		{
+			MethodName: "WaitMemoryPostCopy",
+			Handler:    _Cladefsd_WaitMemoryPostCopy_Handler,
+		},
+		{
+			MethodName: "AllowCellPreCopy",
+			Handler:    _Cladefsd_AllowCellPreCopy_Handler,
+		},
+		{
+			MethodName: "CancelCellPreCopy",
+			Handler:    _Cladefsd_CancelCellPreCopy_Handler,
+		},
+		{
+			MethodName: "PreCopyCellHandover",
+			Handler:    _Cladefsd_PreCopyCellHandover_Handler,
+		},
+		{
+			MethodName: "QuiesceCellHandover",
+			Handler:    _Cladefsd_QuiesceCellHandover_Handler,
+		},
+		{
+			MethodName: "StartCellHandover",
+			Handler:    _Cladefsd_StartCellHandover_Handler,
+		},
+		{
+			MethodName: "ReceiveCellHandover",
+			Handler:    _Cladefsd_ReceiveCellHandover_Handler,
+		},
+		{
+			MethodName: "AbortCellHandover",
+			Handler:    _Cladefsd_AbortCellHandover_Handler,
+		},
+		{
+			MethodName: "FinishVmMigration",
+			Handler:    _Cladefsd_FinishVmMigration_Handler,
+		},
+		{
+			MethodName: "FinishHostMigration",
+			Handler:    _Cladefsd_FinishHostMigration_Handler,
+		},
+		{
+			MethodName: "EndMemoryPostCopy",
+			Handler:    _Cladefsd_EndMemoryPostCopy_Handler,
+		},
+		{
 			MethodName: "DeleteCell",
 			Handler:    _Cladefsd_DeleteCell_Handler,
 		},
@@ -2875,18 +3279,6 @@ var Cladefsd_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "AbortEphemeralPromotion",
 			Handler:    _Cladefsd_AbortEphemeralPromotion_Handler,
-		},
-		{
-			MethodName: "MountDisk",
-			Handler:    _Cladefsd_MountDisk_Handler,
-		},
-		{
-			MethodName: "UnmountDisk",
-			Handler:    _Cladefsd_UnmountDisk_Handler,
-		},
-		{
-			MethodName: "ListMountedDisks",
-			Handler:    _Cladefsd_ListMountedDisks_Handler,
 		},
 		{
 			MethodName: "Serve9p",

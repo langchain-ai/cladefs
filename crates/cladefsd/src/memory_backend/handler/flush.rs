@@ -84,25 +84,38 @@ pub(super) const COMMIT_IDLE_SHRINK_DELAY: Duration = Duration::from_secs(2);
 pub(super) enum CopyTask {
     /// Snapshot dirty runs from guest RAM via `process_vm_readv` into `buf` for asynchronous
     /// coalesced `Ordered` flushing.
-    Snapshot { base: u64, runs: Vec<Range<u64>>, buf: Vec<u8> },
+    Snapshot { base: u64, runs: Vec<Range<u64>>, buf: CommitBuf },
     /// Stream dirty runs from guest RAM directly into `blocks` and flush synchronously (used for
     /// snapshot/quiesce commits, `COMMIT_UPLOADED`, pending discards, `private_budget_pages == 0`,
-    /// or single commits larger than [`MAX_ASYNC_DISK_COMMIT_BYTES`]).
+    /// or single commits larger than [`MAX_ASYNC_DISK_COMMIT_BYTES`]). Because the caller has not
+    /// acknowledged this commit to the guest, `cancel` (`Vm::gone`) aborts cold discard/planning
+    /// work cleanly if the VM process exits mid-commit (board 18707).
     SyncCommit {
         blocks: CellBlocks,
         base: u64,
         runs: Vec<Range<u64>>,
         discards: Vec<Range<u64>>,
         wp_ns: u64,
+        cancel: Arc<AtomicBool>,
+        stage_cap: usize,
+        _reservation: CommitReservation,
     },
+}
+
+/// Failure returned by [`commit_runs`], pairing the underlying storage/read error with whether
+/// `BlockDevice::abort_staged()` cleanly restored the last committed root.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+pub(super) struct CommitRunsError {
+    pub(super) error: anyhow::Error,
+    pub(super) rollback_ok: bool,
 }
 
 #[cfg(target_os = "linux")]
 pub(super) enum CopyOutcome {
-    Snapshot(Result<(Vec<(u64, usize)>, Vec<u8>, u64), String>),
-    /// Synchronous `commit_runs` result; on error, the boolean reports whether
-    /// `BlockDevice::abort_staged()` cleanly restored the last committed root.
-    Sync(Result<DiskStats, (anyhow::Error, bool)>),
+    Snapshot(Result<(Vec<(u64, usize)>, CommitBuf, u64), Error>),
+    /// Synchronous `commit_runs` result.
+    Sync(Result<DiskStats, CommitRunsError>),
 }
 
 /// Extracts the most specific POSIX errno from an `F_DISK` commit error chain so `ENOSPC` stays
@@ -182,7 +195,7 @@ pub(super) struct QueuedCommit<B = CellBlocks> {
     /// post-discard writes survive while earlier pre-discard data is punched out (board 16673).
     pub(super) discards: Vec<Range<u64>>,
     pub(super) slices: Vec<(u64, usize)>,
-    pub(super) bytes: Vec<u8>,
+    pub(super) bytes: CommitBuf,
     /// True when this entry ends a commit (normal single-chunk commit or the final chunk of a
     /// multi-chunk commit > `MAX_ASYNC_DISK_COMMIT_BYTES`). When false (and `!abort_staged`),
     /// `FlushDriver` stages the writes via `BlockDevice::stage()` to bound dirty RAM and recycles
@@ -368,6 +381,50 @@ pub(super) struct FlushShared<B = CellBlocks> {
     /// waiters consuming `bell` or another disk's VQ worker can never steal a wakeup from a
     /// `CommitVqWorker` waiting for a durable Fast WAL flush.
     pub(super) vq_bells: Mutex<Vec<std::sync::Weak<Bell>>>,
+    /// Daemon-scoped memory tracker and relief handle governing this queue's snapshot and pooled
+    /// buffers alongside all other VMs on the same daemon.
+    pub(super) memory: Arc<DiskCommitMemory>,
+}
+
+#[cfg(target_os = "linux")]
+impl<B> FlushShared<B> {
+    #[cfg(test)]
+    pub(super) fn with_memory_for_test(memory: Arc<DiskCommitMemory>, bell: Arc<Bell>) -> Self {
+        Self {
+            state: Mutex::new(FlushState::default()),
+            condvar: Condvar::new(),
+            bell,
+            wake_pool: OnceLock::new(),
+            vq_bells: Mutex::new(Vec::new()),
+            memory,
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<B> Drop for FlushShared<B> {
+    fn drop(&mut self) {
+        let s = self.state.get_mut().unwrap_or_else(PoisonError::into_inner);
+        s.clear_buf_pool(&self.memory);
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl<B: Send + Sync> DiskCommitQueue for FlushShared<B> {
+    fn shrink_pool(&self) {
+        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        s.clear_buf_pool(&self.memory);
+    }
+
+    fn urge_flush(&self) {
+        let has_work = {
+            let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            !s.panicked && !s.queue.is_empty()
+        };
+        if has_work {
+            self.notify_pool();
+        }
+    }
 }
 
 /// RAII guard registering an active drain/fence/backpressure waiter so the pooled flush worker
@@ -421,8 +478,8 @@ impl<B> FlushShared<B> {
         }
     }
 
-    pub(super) fn subscribe_vq_bell(&self) -> Result<Arc<Bell>, String> {
-        let bell = Arc::new(Bell::new().map_err(|err| format!("a flush vq bell pipe: {err}"))?);
+    pub(super) fn subscribe_vq_bell(&self) -> Result<Arc<Bell>, Error> {
+        let bell = Arc::new(Bell::new().map_err(|err| Error::io("a flush vq bell pipe", err))?);
         let mut bells = self.vq_bells.lock().unwrap_or_else(PoisonError::into_inner);
         bells.retain(|w| w.strong_count() > 0);
         bells.push(Arc::downgrade(&bell));
@@ -451,34 +508,49 @@ impl<B> FlushShared<B> {
         UrgentFlushGuard { shared: self }
     }
 
-    pub(super) fn take_buf(&self, min_cap: usize) -> Vec<u8> {
-        let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(mut buf) = s.buf_pool.pop() {
-            s.buf_pool_cap = s.buf_pool_cap.saturating_sub(buf.capacity());
-            buf.clear();
-            if buf.capacity() < min_cap {
-                buf.reserve(min_cap - buf.len());
-            }
-            buf
-        } else {
-            Vec::with_capacity(min_cap)
-        }
+    pub(super) fn memory(&self) -> &Arc<DiskCommitMemory> {
+        &self.memory
     }
 
-    pub(super) fn recycle_buf(&self, buf: Vec<u8>) {
+    pub(super) fn try_take_buf(&self, min_cap: usize) -> Option<CommitBuf> {
+        let reservation = self.memory.try_reserve_active(min_cap)?;
+        Some(self.take_buf_reserved(reservation))
+    }
+
+    pub(super) fn take_buf_reserved(&self, reservation: CommitReservation) -> CommitBuf {
+        let min_cap = reservation.bytes();
+        let buf = {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(mut buf) = s.buf_pool.pop() {
+                let cap = buf.capacity();
+                s.buf_pool_cap = s.buf_pool_cap.saturating_sub(cap);
+                self.memory.sub_pooled(cap);
+                buf.clear();
+                if buf.capacity() < min_cap {
+                    buf.reserve(min_cap - buf.len());
+                }
+                buf
+            } else {
+                Vec::with_capacity(min_cap)
+            }
+        };
+        reservation.into_buf(buf)
+    }
+
+    pub(super) fn recycle_buf(&self, buf: CommitBuf) {
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let mut pool_cap = s.buf_pool_cap;
-        recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, buf);
+        recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, buf);
         s.buf_pool_cap = pool_cap;
     }
 
     /// Returns `Ok(true)` iff the flush worker is live (`!panicked && !closed`) and `disk_id` has
     /// no prior writeback or copy failure, so empty flushes cannot silently acknowledge an earlier
     /// failure.
-    pub(super) fn check_disk_ok(&self, disk_id: u64) -> Result<bool, String> {
+    pub(super) fn check_disk_ok(&self, disk_id: u64) -> Result<bool, Error> {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         Ok(!s.failed_disks.contains(&disk_id) && !s.reject_new_enqueues.contains(&disk_id))
     }
@@ -486,10 +558,10 @@ impl<B> FlushShared<B> {
     /// Returns `Ok(Ok(Some(seq)))` if `disk_id` has an un-flushed commit up to `seq`,
     /// `Ok(Ok(None))` if all commits for `disk_id` are already flushed, `Ok(Err(()))` if
     /// `disk_id` failed, or `Err` if the flush worker closed/panicked.
-    pub(super) fn pending_seq(&self, disk_id: u64) -> Result<Result<Option<u64>, ()>, String> {
+    pub(super) fn pending_seq(&self, disk_id: u64) -> Result<Result<Option<u64>, ()>, Error> {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
             return Ok(Err(()));
@@ -501,10 +573,10 @@ impl<B> FlushShared<B> {
 
     /// Returns the highest flushed sequence for `disk_id`, or `Ok(Err(()))` if `disk_id` failed,
     /// or `Err` if the flush worker panicked or closed.
-    pub(super) fn poll_flushed_seq(&self, disk_id: u64) -> Result<Result<u64, ()>, String> {
+    pub(super) fn poll_flushed_seq(&self, disk_id: u64) -> Result<Result<u64, ()>, Error> {
         let s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
             return Ok(Err(()));
@@ -521,21 +593,22 @@ impl<B> FlushShared<B> {
     /// while a flush is already in flight.
     pub(super) fn try_enqueue_bounded(
         &self,
-        commit: QueuedCommit<B>,
+        mut commit: QueuedCommit<B>,
         urgent: bool,
-    ) -> Result<TryEnqueue<B>, String> {
+    ) -> Result<TryEnqueue<B>, Error> {
+        commit.bytes.attach(&self.memory);
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         if s.panicked || s.closed {
             let mut pool_cap = s.buf_pool_cap;
-            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, commit.bytes);
             s.buf_pool_cap = pool_cap;
-            return Err("disk commit worker closed or panicked".into());
+            return Err(Error::internal("disk commit worker closed or panicked"));
         }
         if s.failed_disks.contains(&commit.disk_id)
             || s.reject_new_enqueues.contains(&commit.disk_id)
         {
             let mut pool_cap = s.buf_pool_cap;
-            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, commit.bytes);
             s.buf_pool_cap = pool_cap;
             return Ok(TryEnqueue::DiskFailed);
         }
@@ -565,6 +638,7 @@ impl<B> FlushShared<B> {
         let should_schedule = urgent
             || is_partial
             || s.urgent_flush > 0
+            || self.memory.is_pressured()
             || s.queued_bytes >= DISK_FLUSH_COALESCE_BYTES
             || s.queue.len() >= DISK_FLUSH_COALESCE_COMMITS
             || s.queue.len() == 1;
@@ -586,22 +660,23 @@ impl FlushShared<CellBlocks> {
     /// or has an unflushed staged group (or when a test batch gate is installed).
     pub(super) fn try_flush_inline(
         &self,
-        commit: QueuedCommit<CellBlocks>,
+        mut commit: QueuedCommit<CellBlocks>,
         on_durable: impl FnOnce() + Send,
-    ) -> Result<TryInlineFlush, String> {
+    ) -> Result<TryInlineFlush, Error> {
+        commit.bytes.attach(&self.memory);
         let disk_id = commit.disk_id;
         let len = commit.bytes.len();
         let seq = {
             let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             if s.panicked || s.closed {
                 let mut pool_cap = s.buf_pool_cap;
-                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, commit.bytes);
                 s.buf_pool_cap = pool_cap;
-                return Err("disk commit worker closed or panicked".into());
+                return Err(Error::internal("disk commit worker closed or panicked"));
             }
             if s.failed_disks.contains(&disk_id) || s.reject_new_enqueues.contains(&disk_id) {
                 let mut pool_cap = s.buf_pool_cap;
-                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, commit.bytes);
+                recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, commit.bytes);
                 s.buf_pool_cap = pool_cap;
                 return Ok(TryInlineFlush::DiskFailed);
             }
@@ -655,7 +730,7 @@ impl FlushShared<CellBlocks> {
                     s.in_flight_ranges.clear();
                     s.in_flight_discard_ops.clear();
                     let mut pool_cap = s.buf_pool_cap;
-                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
+                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, bytes);
                     s.buf_pool_cap = pool_cap;
                     if s.buf_pool_cap > 0 {
                         s.idle_shrink_at = Some(Instant::now() + COMMIT_IDLE_SHRINK_DELAY);
@@ -694,7 +769,7 @@ impl FlushShared<CellBlocks> {
                     s.in_flight_ranges.clear();
                     s.in_flight_discard_ops.clear();
                     let mut pool_cap = s.buf_pool_cap;
-                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, bytes);
+                    recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, &self.memory, bytes);
                     s.failed_disks.insert(disk_id);
                     s.reject_new_enqueues.insert(disk_id);
                     s.unflushed_group.remove(&disk_id);
@@ -710,7 +785,12 @@ impl FlushShared<CellBlocks> {
                             if urgent {
                                 s.urgent_queued = s.urgent_queued.saturating_sub(1);
                             }
-                            recycle_buf_locked(&mut s.buf_pool, &mut pool_cap, item.bytes);
+                            recycle_buf_locked(
+                                &mut s.buf_pool,
+                                &mut pool_cap,
+                                &self.memory,
+                                item.bytes,
+                            );
                         } else {
                             kept.push_back((item, enqueued_at, qseq, urgent));
                         }
@@ -744,12 +824,11 @@ impl FlushShared<CellBlocks> {
                     s.queue.clear();
                     s.unflushed_group.clear();
                     s.cached_pending_discards.clear();
-                    s.buf_pool.clear();
-                    s.buf_pool_cap = 0;
+                    s.clear_buf_pool(&self.memory);
                     self.condvar.notify_all();
                 }
                 self.ring_all();
-                Err("disk commit worker panicked".into())
+                Err(Error::internal("disk commit worker panicked"))
             }
         }
     }
@@ -763,10 +842,10 @@ pub(super) fn wait_for_flush_with<B, P, W>(
     shared: &FlushShared<B>,
     mut pred: P,
     mut wait_bell: W,
-) -> Result<(), String>
+) -> Result<(), Error>
 where
     P: FnMut(&FlushState<B>) -> bool,
-    W: FnMut(&Bell) -> Result<(), String>,
+    W: FnMut(&Bell) -> Result<(), Error>,
 {
     shared.bell.answer();
     let mut _urgent: Option<UrgentFlushGuard<'_, B>> = None;
@@ -774,7 +853,7 @@ where
         {
             let state = shared.state.lock().unwrap_or_else(PoisonError::into_inner);
             if state.panicked {
-                return Err("disk commit worker panicked".into());
+                return Err(Error::internal("disk commit worker panicked"));
             }
             if pred(&state) {
                 return Ok(());
@@ -789,15 +868,26 @@ where
 
 #[cfg(target_os = "linux")]
 impl<B> FlushState<B> {
+    pub(super) fn clear_buf_pool(&mut self, memory: &DiskCommitMemory) {
+        let cap = self.buf_pool_cap;
+        self.buf_pool.clear();
+        self.buf_pool.shrink_to_fit();
+        self.buf_pool_cap = 0;
+        self.idle_shrink_at = None;
+        memory.sub_pooled(cap);
+    }
+
     /// Returns how long `flush_thread` should wait in `wait_timeout` at `now` before flushing the
     /// front disk's batch, or `None` when a flush should proceed immediately.
     pub(super) fn linger_remaining(
         &self,
         now: Instant,
         coalesce_window: Duration,
+        pressured: bool,
     ) -> Option<Duration> {
         if self.closed
             || self.urgent_flush > 0
+            || pressured
             || self.queued_bytes >= DISK_FLUSH_COALESCE_BYTES
             || self.queue.len() >= DISK_FLUSH_COALESCE_COMMITS
         {
@@ -984,12 +1074,26 @@ impl<B> FlushState<B> {
 }
 
 #[cfg(target_os = "linux")]
-pub(super) fn recycle_buf_locked(pool: &mut Vec<Vec<u8>>, pool_cap: &mut usize, mut buf: Vec<u8>) {
-    let cap = buf.capacity();
-    if pool.len() < MAX_POOLED_DISK_BUFS
+pub(super) fn recycle_buf_locked(
+    pool: &mut Vec<Vec<u8>>,
+    pool_cap: &mut usize,
+    memory: &DiskCommitMemory,
+    mut commit_buf: CommitBuf,
+) {
+    let cap = commit_buf.buf.capacity();
+    if cap > 0
+        && pool.len() < MAX_POOLED_DISK_BUFS
         && cap <= MAX_POOLED_DISK_BUF_BYTES
         && pool_cap.saturating_add(cap) <= MAX_POOLED_DISK_BUF_TOTAL_BYTES
+        && memory.try_admit_pooled(cap)
     {
+        let charged = std::mem::take(&mut commit_buf.charged);
+        if charged > 0
+            && let Some(mem) = commit_buf.memory.take()
+        {
+            mem.sub_active(charged);
+        }
+        let mut buf = std::mem::take(&mut commit_buf.buf);
         buf.clear();
         *pool_cap = pool_cap.saturating_add(cap);
         pool.push(buf);
@@ -1136,41 +1240,47 @@ pub(super) fn flush_queued_batch_with(
     Ok(DiskStats { write_ns, flush_ns, ..DiskStats::default() })
 }
 
-/// Reads `runs` from `guest` at `base`, writes them into `blocks` (all-zero pages as holes), and
-/// commits `blocks`, reusing `buf` across commits. On error, calls `BlockDevice::abort_staged()`
-/// and returns `(err, rollback_ok)` so callers know whether the last committed root was cleanly
-/// restored.
+/// Inputs for a synchronous [`commit_runs`] disk commit.
+#[cfg(target_os = "linux")]
+pub(super) struct CommitRunsJob<'a> {
+    pub(super) guest: &'a dyn GuestMemory,
+    pub(super) blocks: &'a BlockDevice,
+    pub(super) base: u64,
+    pub(super) runs: &'a [Range<u64>],
+    pub(super) discards: &'a [Range<u64>],
+    pub(super) wp_ns: u64,
+    pub(super) cancel: &'a AtomicBool,
+    /// Stage uncommitted writes into extents whenever this many bytes accumulate in
+    /// `BlockDevice::dirty_buf`, keeping daemon heap bounded during large synchronous commits.
+    pub(super) stage_cap: usize,
+}
+
+/// Reads `job.runs` from `job.guest` at `job.base`, writes them into `job.blocks` (all-zero pages
+/// as holes), and commits `job.blocks`, reusing `buf` across commits. On error (or cooperative
+/// `job.cancel` when the VM process exits before this unacknowledged commit lands; board 18707),
+/// calls `BlockDevice::abort_staged()` and returns [`CommitRunsError`] so callers know whether the
+/// last committed root was cleanly restored.
 #[cfg(target_os = "linux")]
 pub(super) fn commit_runs(
-    guest: &dyn GuestMemory,
+    job: CommitRunsJob<'_>,
     buf: &mut Vec<u8>,
-    blocks: &BlockDevice,
-    base: u64,
-    runs: &[Range<u64>],
-    discards: &[Range<u64>],
-    wp_ns: u64,
-) -> Result<DiskStats, (anyhow::Error, bool)> {
-    match commit_runs_inner(guest, buf, blocks, base, runs, discards, wp_ns) {
+) -> Result<DiskStats, CommitRunsError> {
+    let blocks = job.blocks;
+    match commit_runs_inner(job, buf) {
         Ok(stats) => Ok(stats),
-        Err(err) => {
+        Err(error) => {
             let rollback_ok = blocks.abort_staged().is_ok();
-            Err((err, rollback_ok))
+            Err(CommitRunsError { error, rollback_ok })
         }
     }
 }
 
 #[cfg(target_os = "linux")]
-fn commit_runs_inner(
-    guest: &dyn GuestMemory,
-    buf: &mut Vec<u8>,
-    blocks: &BlockDevice,
-    base: u64,
-    runs: &[Range<u64>],
-    discards: &[Range<u64>],
-    wp_ns: u64,
-) -> anyhow::Result<DiskStats> {
+fn commit_runs_inner(job: CommitRunsJob<'_>, buf: &mut Vec<u8>) -> anyhow::Result<DiskStats> {
+    let CommitRunsJob { guest, blocks, base, runs, discards, wp_ns, cancel, stage_cap } = job;
     const MAX_IOV: usize = 64;
     let ps = page_size();
+    let stage_cap = stage_cap.max(PERSIST_CHUNK);
     let total_bytes: usize =
         runs.iter().map(|run| (run.end - run.start) as usize).fold(0usize, usize::saturating_add);
     let need = total_bytes.min(PERSIST_CHUNK);
@@ -1178,11 +1288,13 @@ fn commit_runs_inner(
         buf.resize(need, 0);
     }
     let (mut pages, mut read_ns, mut write_ns) = (0u64, 0u64, 0u64);
+    let mut staged_bytes = 0usize;
+    let mut written_total = 0usize;
     if !discards.is_empty() {
         let t = Instant::now();
         for range in discards {
             blocks
-                .discard(range.start, range.end - range.start)
+                .discard_cancellable(range.start, range.end - range.start, cancel)
                 .with_context(|| format!("discarding {range:#x?} on disk"))?;
         }
         write_ns += t.elapsed().as_nanos() as u64;
@@ -1194,12 +1306,17 @@ fn commit_runs_inner(
     let flush_batch = |remote: &mut Vec<(u64, usize)>,
                        slices: &mut Vec<(u64, usize)>,
                        batch_len: &mut usize,
+                       staged_bytes: &mut usize,
+                       written_total: &mut usize,
                        buf: &mut [u8],
                        read_ns: &mut u64,
                        write_ns: &mut u64|
      -> anyhow::Result<()> {
         if *batch_len == 0 {
             return Ok(());
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Err(block_device::Cancelled.into());
         }
         let bytes = &mut buf[..*batch_len];
         let t = Instant::now();
@@ -1210,8 +1327,17 @@ fn commit_runs_inner(
         let t = Instant::now();
         let mut off = 0usize;
         for &(at, len) in slices.iter() {
-            write_disk_pages(blocks, at, &bytes[off..off + len], ps)?;
+            if cancel.load(Ordering::Acquire) {
+                return Err(block_device::Cancelled.into());
+            }
+            write_disk_pages_inner(blocks, at, &bytes[off..off + len], ps, Some(cancel))?;
             off += len;
+        }
+        *staged_bytes = staged_bytes.saturating_add(*batch_len);
+        *written_total = written_total.saturating_add(*batch_len);
+        if *staged_bytes >= stage_cap && *written_total < total_bytes {
+            blocks.stage().context("staging synchronous disk commit")?;
+            *staged_bytes = 0;
         }
         *write_ns += t.elapsed().as_nanos() as u64;
         remote.clear();
@@ -1221,6 +1347,9 @@ fn commit_runs_inner(
     };
 
     for run in runs {
+        if cancel.load(Ordering::Acquire) {
+            return Err(block_device::Cancelled.into());
+        }
         pages += (run.end - run.start) / ps;
         let mut at = run.start;
         while at < run.end {
@@ -1230,6 +1359,8 @@ fn commit_runs_inner(
                     &mut remote,
                     &mut slices,
                     &mut batch_len,
+                    &mut staged_bytes,
+                    &mut written_total,
                     buf,
                     &mut read_ns,
                     &mut write_ns,
@@ -1245,6 +1376,8 @@ fn commit_runs_inner(
                     &mut remote,
                     &mut slices,
                     &mut batch_len,
+                    &mut staged_bytes,
+                    &mut written_total,
                     buf,
                     &mut read_ns,
                     &mut write_ns,
@@ -1252,10 +1385,19 @@ fn commit_runs_inner(
             }
         }
     }
-    flush_batch(&mut remote, &mut slices, &mut batch_len, buf, &mut read_ns, &mut write_ns)?;
+    flush_batch(
+        &mut remote,
+        &mut slices,
+        &mut batch_len,
+        &mut staged_bytes,
+        &mut written_total,
+        buf,
+        &mut read_ns,
+        &mut write_ns,
+    )?;
     let flush_before = blocks.flush_stats();
     let t = Instant::now();
-    blocks.flush().context("committing its image")?;
+    blocks.flush_cancellable(cancel).context("committing its image")?;
     let flush_ns = t.elapsed().as_nanos() as u64;
     let flush_delta = blocks.flush_stats().saturating_sub(flush_before);
     crate::metrics::record_disk_commit(pages * ps, wp_ns, read_ns, write_ns, flush_ns);
@@ -1295,11 +1437,25 @@ pub(super) fn write_disk_pages(
     bytes: &[u8],
     ps: u64,
 ) -> anyhow::Result<()> {
+    write_disk_pages_inner(blocks, offset, bytes, ps, None)
+}
+
+#[cfg(target_os = "linux")]
+fn write_disk_pages_inner(
+    blocks: &BlockDevice,
+    offset: u64,
+    bytes: &[u8],
+    ps: u64,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<()> {
     let ps_usize = ps as usize;
     let zero = |page: usize| is_all_zero(&bytes[page * ps_usize..(page + 1) * ps_usize]);
     let pages = bytes.len() / ps_usize;
     let mut page = 0;
     while page < pages {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(block_device::Cancelled.into());
+        }
         let zeros = zero(page);
         let mut end = page + 1;
         while end < pages && zero(end) == zeros {
@@ -1309,7 +1465,10 @@ pub(super) fn write_disk_pages(
         let len = ((end - page) * ps_usize) as u64;
         let written = if zeros {
             if end - page >= DISK_WRITE_DISCARD_MIN_PAGES {
-                blocks.discard(at, len)
+                match cancel {
+                    Some(cancel) => blocks.discard_cancellable(at, len, cancel),
+                    None => blocks.discard(at, len),
+                }
             } else {
                 // Keep already-sparse holes unallocated (including on full `Fsync::Ordered` cells)
                 // while letting small zero overwrites of existing data stay on the v3 delta
@@ -1330,7 +1489,7 @@ pub(super) fn write_pages(
     offset: u64,
     bytes: &[u8],
     ps: u64,
-) -> Result<(), String> {
+) -> Result<(), Error> {
     let ps = ps as usize;
     let zero = |page: usize| is_all_zero(&bytes[page * ps..(page + 1) * ps]);
     let pages = bytes.len() / ps;
@@ -1344,7 +1503,8 @@ pub(super) fn write_pages(
         let (at, run) = (offset + (page * ps) as u64, &bytes[page * ps..end * ps]);
         let written =
             if zeros { blocks.discard(at, run.len() as u64) } else { blocks.write(at, run) };
-        written.map_err(|err| format!("writing its image at {at:#x}: {err:#}"))?;
+        written
+            .map_err(|err| Error::Storage(err.context(format!("writing its image at {at:#x}"))))?;
         page = end;
     }
     Ok(())

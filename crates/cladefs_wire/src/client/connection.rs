@@ -283,6 +283,23 @@ impl Client {
         self.call_stream(header, &[], buffers, &[root], &[], None)
     }
 
+    /// Sends an inline [`BLOCK_COMMIT`] streaming dirty `buffers` after the run-table prefix
+    /// without allocating an intermediate payload `Vec`.
+    pub(super) fn block_commit_inline(
+        &self,
+        runs: &[crate::codec::BlockRun],
+        data_len: u64,
+        buffers: &[VolatileSlice<'_>],
+        size: Option<u64>,
+        sync: bool,
+        uploaded: bool,
+        more: bool,
+    ) -> BoxFuture<'static, Reply> {
+        let (header, run_bytes) =
+            Request::block_commit_inline_header(runs, data_len, size, sync, uploaded, more);
+        self.call_stream(header, &[&run_bytes], buffers, &[], &[], None)
+    }
+
     /// Sends `header`, `payload`'s parts and `fds`, a request, and returns its reply: once the
     /// protocol's bounds of what is in flight leave room for it, waiting for replies to make it,
     /// but on the thread receiving them (TASK-79.16). `kept` it holds until the daemon answers
@@ -476,7 +493,10 @@ impl Client {
                 || self.pmem_window_bytes.load(Ordering::Relaxed),
                 |stage| stage.size(),
             );
-            let blocks = size / cladefs_core::dax::map_unit();
+            let blocks = cladefs_core::protocol::max_window_mappings_for(
+                size,
+                cladefs_core::dax::map_unit(),
+            );
             let per_block = MAPPING_BYTES.max(2 * size_of::<crate::wire::StageAnewEntry>() as u64);
             blocks * per_block
         };

@@ -56,57 +56,15 @@ pub(super) fn reloaded_lines(
 /// cladefs: what `formats` and `ratchet` print of a bucket's ratchet gates (doc-28).
 pub(super) fn formats_lines(gates: formats::Gates) -> String {
     format!(
-        "storage {} (build {}..={})\nfxfs {} (build {}..={})\n",
+        "storage {} (build reads {}..={}, writes {}..={})\nfxfs {} (build {}..={})\n",
         gates.storage,
         formats::gates::OLDEST_STORAGE,
+        formats::gates::CURRENT_STORAGE,
+        formats::gates::OLDEST_WRITABLE_STORAGE,
         formats::gates::CURRENT_STORAGE,
         gates.removed_fxfs,
         formats::gates::OLDEST_REMOVED_FXFS,
         formats::gates::CURRENT_REMOVED_FXFS,
-    )
-}
-
-/// cladefs: what `migrate-to-states` prints of its migration summary.
-pub(super) fn migrate_lines(report: &bucket_cell::migrate::Report) -> String {
-    format!(
-        "dry_run {}\n\
-         storage_from {}\n\
-         storage_to {}\n\
-         target_format {}\n\
-         identity_migrated {}\n\
-         buckets_migrated {}\n\
-         objectid_migrated {}\n\
-         objectid_already_39 {}\n\
-         cells_scanned {}\n\
-         heads_live_migrated {}\n\
-         heads_unclaimed_migrated {}\n\
-         heads_deleted_migrated {}\n\
-         heads_already_39 {}\n\
-         states_written {}\n\
-         collector_leases_migrated {}\n\
-         references_migrated {}\n\
-         retired_migrated {}\n\
-         mirrors_migrated {}\n\
-         metadata_already_39 {}\n",
-        u8::from(report.dry_run),
-        report.storage_from,
-        report.storage_to,
-        report.target_format,
-        u8::from(report.identity_migrated),
-        u8::from(report.buckets_migrated),
-        report.objectid_migrated,
-        report.objectid_already_39,
-        report.cells_scanned,
-        report.heads_live_migrated,
-        report.heads_unclaimed_migrated,
-        report.heads_deleted_migrated,
-        report.heads_already_39,
-        report.states_written,
-        report.collector_leases_migrated,
-        report.references_migrated,
-        report.retired_migrated,
-        report.mirrors_migrated,
-        report.metadata_already_39,
     )
 }
 
@@ -482,4 +440,60 @@ pub(super) fn print_exports(exports: Vec<impl Into<Export>>, json: bool) -> anyh
         }
     }
     Ok(())
+}
+
+/// Formats a [`bucket_cell::upgrade::Report`] for human and script consumption.
+pub(super) fn sweep_storage_lines(report: &bucket_cell::upgrade::Report) -> String {
+    use std::fmt::Write as _;
+    let join_versions = |vs: &std::collections::BTreeSet<u32>| -> String {
+        vs.iter().map(u32::to_string).collect::<Vec<_>>().join(" ")
+    };
+    let mut out = String::new();
+    let _ = writeln!(out, "dry_run {}", u8::from(report.dry_run));
+    let _ = writeln!(out, "storage_from {}", report.storage_from);
+    let _ = writeln!(out, "storage_to {}", report.storage_to);
+    let _ = writeln!(out, "target_format {}", report.target_format);
+    let _ =
+        writeln!(out, "storage_versions_before {}", join_versions(&report.storage_versions_before));
+    let _ =
+        writeln!(out, "storage_versions_after {}", join_versions(&report.storage_versions_after));
+    let _ = writeln!(out, "storage_versions_shrunk {}", u8::from(report.storage_versions_shrunk));
+    let _ = writeln!(out, "objects_scanned {}", report.objects_scanned);
+    let _ = writeln!(out, "objects_current {}", report.objects_current);
+    let _ = writeln!(out, "objects_rewritten {}", report.objects_rewritten);
+    let _ = writeln!(out, "failed {}", report.failed.len());
+    let _ = writeln!(out, "unknown {}", report.unknown_keys.len());
+    for (&sv, summary) in &report.by_storage_version {
+        let kinds: Vec<String> = summary.by_kind.iter().map(|(k, n)| format!("{k}={n}")).collect();
+        let _ = writeln!(
+            out,
+            "storage_version {sv} objects={} {}",
+            summary.objects.len(),
+            kinds.join(" ")
+        );
+        if report.dry_run {
+            for obj in &summary.objects {
+                let _ = writeln!(
+                    out,
+                    "  storage_version={sv} format={} kind={} key={}",
+                    obj.format, obj.kind, obj.key
+                );
+            }
+        }
+    }
+    for f in &report.failed {
+        let _ = writeln!(
+            out,
+            "failed_object kind={} format={} storage_version={} key={} reason={}",
+            f.kind,
+            f.format.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            f.storage_version.map_or_else(|| "-".to_owned(), |v| v.to_string()),
+            f.key,
+            f.reason
+        );
+    }
+    for key in &report.unknown_keys {
+        let _ = writeln!(out, "unknown_key {key}");
+    }
+    out
 }

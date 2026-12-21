@@ -429,7 +429,9 @@ impl Faulty {
             return Err(object_store::Error::Generic { store: "Faulty", source });
         }
         let answered = write.await;
-        written().insert(location.clone(), tokio::time::Instant::now());
+        if answered.is_ok() {
+            written().insert(location.clone(), tokio::time::Instant::now());
+        }
         answered
     }
 
@@ -648,6 +650,10 @@ impl Odds {
 pub struct Seeded {
     objects: Arc<dyn ObjectStore>,
     gate: Arc<Gate>,
+    /// When set, `SeededBackend::list` and `SeededBackend::list_paginated` return at most this
+    /// many entries per `Gate::request()` turn, re-reading `objects` from the cursor on each
+    /// page so concurrent handoffs can interleave across page boundaries as on S3/GCS.
+    list_page: Option<usize>,
 }
 
 /// cladefs: what orders and fails a simulated backend's requests as a seed says ([`Odds`]): a
@@ -679,7 +685,15 @@ impl Seeded {
     /// `objects`, its requests as `odds` says, drawn from `seed`: none goes until a task runs its
     /// scheduler ([`Seeded::schedule`]).
     pub fn new(objects: Arc<dyn ObjectStore>, seed: u64, odds: Odds) -> Self {
-        Self { objects, gate: Arc::new(Gate::new(seed, odds)) }
+        Self { objects, gate: Arc::new(Gate::new(seed, odds)), list_page: None }
+    }
+
+    /// Paginates `SeededBackend::list` and `SeededBackend::list_paginated` at `max` entries per
+    /// `Gate` turn, re-listing `objects` past the last returned key on each page so multi-page
+    /// listings experience concurrent mutations across page boundaries as on S3/GCS.
+    pub fn with_list_page(mut self, max: usize) -> Self {
+        self.list_page = Some(max.max(1));
+        self
     }
 
     /// Its scheduler ([`Gate::schedule`]).
@@ -778,6 +792,32 @@ impl Gate {
         if odds.out_of_reach == 0.0 {
             *self.out_until.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
         }
+    }
+
+    /// Waits for one scheduled turn in [`Gate::schedule`] and honors active outages
+    /// (`out_until` / forced `fail_before >= 1.0`) without rolling random per-page request faults
+    /// (review 1467 finding 6294, review 1468 finding 6305): lets concurrent writes and deletes
+    /// interleave between continuation pages of a flat [`SeededBackend::list`] without restarting
+    /// large listings on normal random faults while never reading through simulated outages.
+    pub(crate) async fn turn(&self) -> object_store::Result<()> {
+        let (going, gone) = futures::channel::oneshot::channel();
+        self.waiting.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(going);
+        self.arrived.notify_one();
+        // Let go, or the scheduler gone, which lets every request go.
+        let _ = gone.await;
+        let now = tokio::time::Instant::now();
+        let reachable = {
+            let mut until = self.out_until.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if until.is_some_and(|until| now >= until) {
+                *until = None;
+            }
+            until.is_none()
+        };
+        let odds = *self.odds.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !reachable || odds.fail_before >= 1.0 {
+            return Err(Self::failure("out of reach during continuation page"));
+        }
+        Ok(())
     }
 
     /// Waits as a request does, then fails it before it lands, or says what it does after.
@@ -879,7 +919,67 @@ impl ObjectStore for SeededBackend {
     }
 
     fn list(&self, prefix: Option<&Path>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
-        self.0.streamed(self.0.objects.list(prefix))
+        let Some(max) = self.0.list_page else {
+            return self.0.streamed(self.0.objects.list(prefix));
+        };
+        let this = self.0.clone();
+        let prefix = prefix.cloned();
+        futures::stream::unfold(Some(None::<Path>), move |state| {
+            let this = this.clone();
+            let prefix = prefix.clone();
+            async move {
+                let after = state?;
+                if after.is_none() {
+                    // Page 1 rolls whole-listing fault injection as non-paged `Seeded::list` does.
+                    match this.request().await {
+                        Ok(Fate::Answered) => {}
+                        Ok(Fate::FailedAfter) => {
+                            return Some((
+                                futures::stream::once(async {
+                                    Err(Gate::failure("landed, then failed"))
+                                })
+                                .boxed(),
+                                None,
+                            ));
+                        }
+                        Err(err) => {
+                            return Some((futures::stream::once(async { Err(err) }).boxed(), None));
+                        }
+                    }
+                } else {
+                    // Continuation pages yield through `Gate::schedule` and honor active outages
+                    // so concurrent mutations interleave between pages without causing whole-list
+                    // retry starvation on large prefixes (review 1467 #6294, review 1468 #6305).
+                    if let Err(err) = this.gate.turn().await {
+                        return Some((futures::stream::once(async { Err(err) }).boxed(), None));
+                    }
+                }
+                let mut page_stream = match &after {
+                    None => this.objects.list(prefix.as_ref()),
+                    Some(offset) => this.objects.list_with_offset(prefix.as_ref(), offset),
+                };
+                let mut items = Vec::with_capacity(max.saturating_add(1));
+                while items.len() <= max {
+                    match page_stream.next().await {
+                        Some(Ok(meta)) => items.push(meta),
+                        Some(Err(err)) => {
+                            return Some((futures::stream::once(async { Err(err) }).boxed(), None));
+                        }
+                        None => break,
+                    }
+                }
+                let next_state = if items.len() > max {
+                    items.truncate(max);
+                    items.last().map(|last| Some(last.location.clone()))
+                } else {
+                    None
+                };
+                let out = futures::stream::iter(items.into_iter().map(Ok)).boxed();
+                Some((out, next_state))
+            }
+        })
+        .flatten()
+        .boxed()
     }
 
     async fn list_with_delimiter(&self, prefix: Option<&Path>) -> object_store::Result<ListResult> {
@@ -895,5 +995,66 @@ impl ObjectStore for SeededBackend {
     ) -> object_store::Result<()> {
         let fate = self.0.request().await?;
         Seeded::fated(fate, self.0.objects.copy_opts(from, to, options).await)
+    }
+}
+
+#[async_trait::async_trait]
+impl PaginatedListStore for SeededBackend {
+    async fn list_paginated(
+        &self,
+        prefix: Option<&str>,
+        opts: PaginatedListOptions,
+    ) -> object_store::Result<PaginatedListResult> {
+        let fate = self.0.request().await?;
+        let path = prefix.filter(|p| !p.is_empty()).map(Path::from);
+        let whole = Seeded::fated(fate, self.0.objects.list_with_delimiter(path.as_ref()).await)?;
+        let cap = self.0.list_page.unwrap_or(crate::bucket::LIST_PAGE);
+        let max = opts.max_keys.unwrap_or(cap).min(cap).max(1);
+        let after = opts.page_token.as_deref();
+        // Sort common prefixes by their slash-terminated continuation key (`"{p}/"`) so the sort,
+        // merge, and `page_token` filter share one order (review 1467 finding 6297: bare `"a"` <
+        // `"a-b"` disagrees with `"a-b/"` < `"a/"`).
+        let mut common_prefixes: Vec<(String, Path)> =
+            whole.common_prefixes.into_iter().map(|p| (format!("{p}/"), p)).collect();
+        common_prefixes.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut objects = whole.objects;
+        objects.sort_by(|a, b| a.location.cmp(&b.location));
+        let mut prefixes_it = common_prefixes
+            .into_iter()
+            .filter(|(key, _)| after.is_none_or(|a| key.as_str() > a))
+            .peekable();
+        let mut objects_it = objects
+            .into_iter()
+            .filter(|m| after.is_none_or(|a| m.location.as_ref() > a))
+            .peekable();
+        let mut out_prefixes = Vec::new();
+        let mut out_objects = Vec::new();
+        let mut last = None;
+        for _ in 0..max {
+            let prefix_first = match (prefixes_it.peek(), objects_it.peek()) {
+                (None, None) => break,
+                (Some((key, _)), Some(o)) => key.as_str() < o.location.as_ref(),
+                (p, _) => p.is_some(),
+            };
+            if prefix_first {
+                let (key, p) = prefixes_it.next().unwrap();
+                last = Some(key);
+                out_prefixes.push(p);
+            } else {
+                let o = objects_it.next().unwrap();
+                last = Some(o.location.to_string());
+                out_objects.push(o);
+            }
+        }
+        let page_token =
+            if prefixes_it.peek().is_some() || objects_it.peek().is_some() { last } else { None };
+        Ok(PaginatedListResult {
+            result: ListResult {
+                common_prefixes: out_prefixes,
+                objects: out_objects,
+                extensions: whole.extensions,
+            },
+            page_token,
+        })
     }
 }

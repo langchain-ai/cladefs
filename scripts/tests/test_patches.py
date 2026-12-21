@@ -109,7 +109,7 @@ class Stoppable:
     def start_blocker(self, directory):
         self.blocker_dir = directory
         (directory / "bin").mkdir(exist_ok=True)
-        for name in ["blocker", "cargo"]:
+        for name in ["blocker", "cargo", "bazel"]:
             (directory / "bin" / name).write_text(BLOCKER)
             (directory / "bin" / name).chmod(0o755)
         self.env = dict(

@@ -4,18 +4,20 @@
 
 //! MadSim full-stack simulator performance, heap allocation, and `host_fs` op-count baseline.
 //!
-//! Runs fixed deterministic seeds of representative multi-daemon profiles (`plain`, `peers_cache`,
-//! `bases`, `ephemeral`) and reports wall time, CPU time, simulated `host_fs` operation counts,
-//! total heap allocations, bytes allocated, and peak live heap per seed.
+//! Runs fixed deterministic seeds of representative unified `sim::SeedProfile` profiles
+//! (`plain`, `peer_wal`, `bases`, `ephemeral`, `swarm`) and reports wall time, CPU time,
+//! simulated `host_fs` operation counts, total heap allocations, bytes allocated, and peak live
+//! heap per seed.
 //!
 //! Run with:
 //! ```sh
-//! bazel test --config=sim-madsim //crates/cladefs:madsim_test \
+//! bazel test --config=madsim //crates/cladefs:madsim_test \
 //!   --test_output=streamed --test_arg=--ignored --test_arg=madsim_perf_baseline --test_arg=--nocapture
 //! ```
 
-use crate::{Kept, Profile, attrition, ephemeral_attrition};
+use crate::sim::{SeedProfile, run_schedule};
 use cladefs_core::heap;
+use fuzz_engine::StateTrace;
 use std::time::{Duration, Instant};
 
 fn cpu_micros() -> f64 {
@@ -42,30 +44,20 @@ struct Totals {
     fs_meta: u64,
 }
 
-struct ThreadStateCleanup;
-
-impl Drop for ThreadStateCleanup {
-    fn drop(&mut self) {
-        host_fs::clear_thread_state();
-    }
-}
-
-fn measure_seeds(name: &str, seed_count: u64, run: fn(u64) -> Result<(), String>) -> String {
+fn measure_seeds(name: &str, seed_count: u64, profile: SeedProfile) -> String {
     let mut totals = Totals::default();
     for seed in 1..=seed_count {
-        // Each seed runs on its own OS thread and releases its `host_fs::sim` tables on exit so
-        // earlier seeds' in-memory disks neither grow memory nor slow down later disk lookups.
         let fs_before = host_fs::op_counts();
         let snap = heap::Snapshot::start();
         let cpu0 = cpu_micros();
         let t0 = Instant::now();
-        let res = std::thread::spawn(move || {
-            let _cleanup = ThreadStateCleanup;
-            run(seed)
+        std::thread::spawn(move || {
+            let schedule = profile.generate(seed);
+            let mut trace = StateTrace::default();
+            let _ = run_schedule(&schedule, &mut trace);
         })
         .join()
         .unwrap_or_else(|_| panic!("madsim bench {name} seed {seed} panicked"));
-        res.unwrap_or_else(|err| panic!("madsim bench {name} seed {seed} failed: {err}"));
         let wall = t0.elapsed();
         let cpu = cpu_micros() - cpu0;
         let alloc = snap.elapsed();
@@ -101,39 +93,6 @@ fn measure_seeds(name: &str, seed_count: u64, run: fn(u64) -> Result<(), String>
     )
 }
 
-fn run_plain(seed: u64) -> Result<(), String> {
-    let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-    runtime.block_on(attrition(Profile::PLAIN))
-}
-
-fn run_plain_nvme(seed: u64) -> Result<(), String> {
-    let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-    runtime.block_on(attrition(Profile {
-        disk_latency: host_fs::faults::Latency::NVME,
-        ..Profile::PLAIN
-    }))
-}
-
-fn run_peers_cache(seed: u64) -> Result<(), String> {
-    let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-    runtime.block_on(attrition(Profile {
-        kept: Kept::peers(3),
-        peers: true,
-        drains: true,
-        ..Profile::PLAIN
-    }))
-}
-
-fn run_bases(seed: u64) -> Result<(), String> {
-    let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-    runtime.block_on(attrition(Profile { bases: true, collector: true, ..Profile::PLAIN }))
-}
-
-fn run_ephemeral(seed: u64) -> Result<(), String> {
-    let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-    runtime.block_on(ephemeral_attrition(false, false))
-}
-
 #[test]
 #[ignore = "madsim simulator perf & allocation baseline: run with --ignored --nocapture"]
 fn madsim_perf_baseline() {
@@ -150,11 +109,11 @@ fn madsim_perf_baseline() {
     };
 
     let rows = [
-        measure_seeds("plain", count, run_plain),
-        measure_seeds("plain_nvme", count, run_plain_nvme),
-        measure_seeds("peers_cache", count, run_peers_cache),
-        measure_seeds("bases", count, run_bases),
-        measure_seeds("ephemeral", count, run_ephemeral),
+        measure_seeds("plain", count, SeedProfile::Plain),
+        measure_seeds("peer_wal", count, SeedProfile::PeerWal),
+        measure_seeds("bases", count, SeedProfile::Bases),
+        measure_seeds("ephemeral", count, SeedProfile::Ephemeral),
+        measure_seeds("swarm", count, SeedProfile::Swarm),
     ];
 
     println!();

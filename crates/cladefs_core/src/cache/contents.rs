@@ -41,6 +41,11 @@ pub trait Contents: Send + Sync {
         0
     }
 
+    /// Monotonic generation bumped when a new open holder registers for this extent (board 19043).
+    fn holders_generation(&self) -> u64 {
+        0
+    }
+
     /// Whether the bytes in `range` of this extent are already held readable in the host's local
     /// part cache (requiring zero remote bucket or peer GETs to read; board 15816).
     fn range_in_local_part_cache(&self, _range: Range<u64>) -> bool {
@@ -103,22 +108,24 @@ pub(super) enum Found {
 }
 
 impl StoredExtent {
-    /// Reads its bytes at `offset` into `buf` from the first of the cells that asked for it that
-    /// holds it still (TASK-79.7), which doesn't wait for long, on the pager's thread; or finds them
-    /// in object storage, to fetch, which the page-in waits for holding no thread.
-    pub(super) fn look(
+    /// Reads its bytes at `offset` into `buf` from the first of `holders` that holds it still
+    /// (TASK-79.7), which doesn't wait for long, on the pager's thread; or finds them in object
+    /// storage, to fetch, which the page-in waits for holding no thread. Advances `holders` past
+    /// any holder already tried so a mid-fetch `NoExtent` (holder closed/freed) can continue with
+    /// remaining sibling holders (board 19043).
+    fn look_from(
         &self,
+        holders: &mut std::vec::IntoIter<OpenHolder>,
         offset: u64,
         buf: &mut [u8],
-    ) -> std::result::Result<Found, anyhow::Error> {
-        stats::add(Counter::PageIns, 1);
+        failed: &mut anyhow::Error,
+    ) -> Option<Found> {
         let id = self.extent;
-        let mut failed = anyhow::Error::new(NoExtent(id));
-        for (source, fetcher) in self.holders.open() {
+        for (source, fetcher) in holders {
             match local_cell::upload::blocking(|| source.read_local(id, offset, buf)) {
                 Ok(()) => {
                     stats::add(Counter::PageInBytes, buf.len() as u64);
-                    return Ok(Found::Read);
+                    return Some(Found::Read);
                 }
                 Err(ref error)
                     if let Some(data) = error.downcast_ref::<local_cell::BucketData>()
@@ -127,12 +134,12 @@ impl StoredExtent {
                     let (source, location) = (source.downgrade(), data.location.clone());
                     let len = buf.len() as u64;
                     let fetched = fetched_holder(source, fetcher, id, location, offset, len);
-                    return Ok(Found::Fetch(Box::pin(fetched)));
+                    return Some(Found::Fetch(Box::pin(fetched)));
                 }
-                Err(error) => failed = error,
+                Err(error) => *failed = error,
             }
         }
-        Err(failed)
+        None
     }
 }
 
@@ -143,12 +150,26 @@ impl Contents for StoredExtent {
         buf: &'a mut [u8],
     ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
         Box::pin(async move {
-            if let Found::Fetch(fetched) = self.look(offset, buf)? {
-                let data = fetched.await?;
-                let copied = data.copy_into(buf);
-                buf[copied..].fill(0);
+            stats::add(Counter::PageIns, 1);
+            let mut holders = self.holders.open().into_iter();
+            let mut failed = anyhow::Error::new(NoExtent(self.extent));
+            while let Some(found) = self.look_from(&mut holders, offset, buf, &mut failed) {
+                match found {
+                    Found::Read => return Ok(()),
+                    Found::Fetch(fetched) => match fetched.await {
+                        Ok(data) => {
+                            let copied = data.copy_into(buf);
+                            buf[copied..].fill(0);
+                            return Ok(());
+                        }
+                        Err(error) if error.downcast_ref::<NoExtent>().is_some() => {
+                            failed = error;
+                        }
+                        Err(error) => return Err(error),
+                    },
+                }
             }
-            Ok(())
+            Err(failed)
         })
     }
 
@@ -162,30 +183,51 @@ impl Contents for StoredExtent {
         slab: &'a PartSlab,
     ) -> BoxFuture<'a, std::result::Result<(), anyhow::Error>> {
         Box::pin(async move {
-            let mut buffer = buffers::Buffer::take(slab.len() as usize);
-            let (data, past) = buffer.split_at_mut(len as usize);
-            past.fill(0);
-            match self.look(offset, data)? {
-                Found::Read => {
-                    slab.write(0, &buffer)?;
-                }
-                Found::Fetch(fetched) => {
-                    drop(buffer);
-                    let data = fetched.await?;
-                    let mut pos = 0u64;
-                    for slice in data.slices() {
-                        slab.write(pos, slice)?;
-                        pos += slice.len() as u64;
+            stats::add(Counter::PageIns, 1);
+            let mut holders = self.holders.open().into_iter();
+            fail::fail_point!("cache::stored_extent_after_holders");
+            let mut failed = anyhow::Error::new(NoExtent(self.extent));
+            loop {
+                let mut buffer = buffers::Buffer::take(slab.len() as usize);
+                let (data, past) = buffer.split_at_mut(len as usize);
+                past.fill(0);
+                let Some(found) = self.look_from(&mut holders, offset, data, &mut failed) else {
+                    return Err(failed);
+                };
+                match found {
+                    Found::Read => {
+                        slab.write(0, &buffer)?;
+                        return Ok(());
                     }
-                    slab.zero(pos)?;
+                    Found::Fetch(fetched) => {
+                        drop(buffer);
+                        match fetched.await {
+                            Ok(data) => {
+                                let mut pos = 0u64;
+                                for slice in data.slices() {
+                                    slab.write(pos, slice)?;
+                                    pos += slice.len() as u64;
+                                }
+                                slab.zero(pos)?;
+                                return Ok(());
+                            }
+                            Err(error) if error.downcast_ref::<NoExtent>().is_some() => {
+                                failed = error;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
                 }
             }
-            Ok(())
         })
     }
 
     fn phase(&self) -> u64 {
         self.phase
+    }
+
+    fn holders_generation(&self) -> u64 {
+        self.holders.generation()
     }
 
     fn range_in_local_part_cache(&self, range: Range<u64>) -> bool {

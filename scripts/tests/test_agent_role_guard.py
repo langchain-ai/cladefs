@@ -55,8 +55,8 @@ class AgentRoleGuardTest(unittest.TestCase):
         self.role("implement")
         for name in ["crates/log/src/tests.rs", "crates/log/src/model_tests.rs",
                      "crates/log/tests/append.rs", "scripts/tests/test_bench.py",
-                     "specs/bucket/Bucket.tla", "guest/mutants/fix.patch",
-                     "guest/sim/known-failures"]:
+                     "specs/bucket/Bucket.tla", "crates/spec_models/src/bucket.rs",
+                     "guest/mutants/fix.patch", "guest/sim/known-failures"]:
             with self.subTest(name):
                 status, said = self.run_guard("Write", file_path=self.path(name), content="x")
                 self.assertEqual(status, 2)
@@ -96,6 +96,9 @@ class AgentRoleGuardTest(unittest.TestCase):
             new_string="}\n\n#[cfg(test)]\nmod tests;\n"), (0, ""))
         self.assertEqual(self.run_guard("Write", file_path=self.path("crates/log/src/tests.rs"),
                                         content="#[test]\nfn len() {}\n"), (0, ""))
+        self.assertEqual(self.run_guard("Write",
+                                        file_path=self.path("crates/spec_models/src/bucket.rs"),
+                                        content="pub fn run_all(_: usize) {}\n"), (0, ""))
 
     def test_no_role_unsets_itself(self):
         self.role("implement")

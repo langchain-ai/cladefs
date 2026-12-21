@@ -73,6 +73,12 @@ const _: () = assert!(MAX_ROOT_BYTES <= MAX_ROOT);
 #[error("the block device failed: {0}")]
 pub struct Failed(pub String);
 
+/// Cooperative cancellation of an uncommitted [`BlockDevice::discard_cancellable`] or
+/// [`BlockDevice::flush_cancellable`] before any root commit was written (board 18707).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("block device operation cancelled")]
+pub struct Cancelled;
+
 /// How a block device lays out what it writes.
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
@@ -164,10 +170,9 @@ struct Inner {
     sparse_denom: u64,
     /// Maximum cached radix-tree nodes retained in `pages`, restored across `abort_staged`.
     max_cached_nodes: usize,
-    /// Minimum block-device format version (`2` or `3`) allowed for future root/node writes:
-    /// initialized from the committed root on recovery so an image that already wrote v3 metadata
-    /// can never downgrade its root header back to v2 (review 453 #2894).
-    min_write_version: u32,
+    /// Optional daemon-scoped memory tracker attached to `pages` and preserved across
+    /// `stage`/`abort_staged`.
+    memory: Option<Arc<crate::MemoryTracker>>,
 }
 
 impl Inner {
@@ -493,13 +498,6 @@ enum CommitPayload<'a> {
     Journal { plan: &'a crate::pages::JournalPlan },
 }
 
-/// Block-device format version to write on `device` according to its bucket's storage ratchet.
-/// Devices that do not expose a bucket ratchet fall back conservatively to `OLDEST_STORAGE` (v2).
-fn format_version(device: &dyn Device) -> u32 {
-    let storage = device.storage_version().unwrap_or(formats::gates::OLDEST_STORAGE);
-    format::format_for_storage(storage)
-}
-
 /// The sequence numbers between `minted` and `next` a crash may have left extents at: all of them,
 /// or the first and last [`MAX_ORPHANS_SOUGHT`], as minting starts past a floor that may be far
 /// past `minted`.
@@ -656,16 +654,19 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
-            min_write_version: 2,
+            memory: None,
         })
     }
 
     /// What `device` holds, its root's dying extents and what a crash left freed, and the root
     /// made if it was empty.
     async fn recover(device: &dyn Device) -> Result<(Inner, ReclaimState), Error> {
+        if let Some(storage) = device.storage_version() {
+            formats::gates::check_writable_storage(storage)?;
+        }
         let block_size = device.block_size() as usize;
         format::check_block_size(block_size)?;
-        let decoded = Root::decode_with_version(&device.root().await.context("reading the root")?)?;
+        let decoded = Root::decode(&device.root().await.context("reading the root")?)?;
         let next = device.next_sequence().await?;
         let floor = device.sequence_floor().await?;
         let mut inner = Inner {
@@ -680,26 +681,15 @@ impl BlockDevice {
             flush_stats: FlushStats::default(),
             sparse_denom: 2,
             max_cached_nodes: MAX_CACHED_NODES,
-            min_write_version: 2,
+            memory: None,
         };
         let mut reclaim = ReclaimState::default();
-        let Some((root_version, root)) = decoded else {
-            let version = format_version(device);
-            inner.min_write_version = version;
+        let Some(root) = decoded else {
             let made = Root { minted: inner.mint, ..Root::default() };
-            let encoded = made.encode_as(version)?;
+            let encoded = made.encode_checked()?;
             device.commit_root(&encoded).await.context("making the block device")?;
             return Ok((inner, reclaim));
         };
-        if let Some(storage) = device.storage_version() {
-            let allowed = format::format_for_storage(storage);
-            ensure!(
-                root_version <= allowed,
-                "block device root format v{root_version} exceeds bucket storage gate {storage} \
-                 (allows v{allowed})"
-            );
-        }
-        inner.min_write_version = root_version;
         inner.mint = inner.mint.max(root.minted);
         ensure!(inner.mint < u64::MAX, "extent sequence space exhausted");
         let cell = device.cell();
@@ -1330,6 +1320,21 @@ impl BlockDevice {
         reclaim.dying.clone()
     }
 
+    /// Returns a snapshot of every currently queued `reclaim.dying` extent regardless of the
+    /// `DYING_KEPT` batch threshold (ignoring `active_runs` so a caller holding a [`PinnedRuns`]
+    /// lease can privatize live mapped pages of every dying extent before releasing the lease,
+    /// closing any race with a concurrent [`Self::reclaim_deferred_dying`] loop).
+    pub fn dying_extents(&self) -> Vec<ExtentId> {
+        if self.window.is_some() {
+            return Vec::new();
+        }
+        let reclaim = self.reclaim();
+        if reclaim.failed || reclaim.dying.is_empty() {
+            return Vec::new();
+        }
+        reclaim.dying.clone()
+    }
+
     /// Returns `true` when deferred dying extents are ready to reclaim off the demand critical
     /// path (`active_runs == 0` and dying count reached the free threshold; review 393 #2377).
     pub fn has_deferred_dying(&self) -> bool {
@@ -1643,13 +1648,33 @@ impl BlockDevice {
     /// Discards the `len` bytes at `offset`, whole blocks: they read as zeros, and the next flush
     /// stores nothing for them (TASK-456.2).
     pub fn discard(&self, offset: u64, len: u64) -> Result<(), Error> {
+        self.discard_inner(offset, len, None)
+    }
+
+    /// Like [`BlockDevice::discard`], returning [`Cancelled`] before mutating in-memory state if
+    /// `cancel` is set while walking cold radix-tree nodes (board 18707).
+    pub fn discard_cancellable(
+        &self,
+        offset: u64,
+        len: u64,
+        cancel: &AtomicBool,
+    ) -> Result<(), Error> {
+        self.discard_inner(offset, len, Some(cancel))
+    }
+
+    fn discard_inner(
+        &self,
+        offset: u64,
+        len: u64,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let block_size = self.block_size();
         whole_blocks(offset, len, block_size, "discarding")?;
         let mut inner = self.lock()?;
         // Synchronous discard still computes the end after locking (board 17923).
         let chunks = offset / block_size..(offset + len) / block_size;
-        block_on(inner.pages.discard(&**self.device, chunks))
+        block_on(inner.pages.discard_cancellable(&**self.device, chunks, cancel))
     }
 
     /// Zeroes whole aligned blocks at `offset..offset + len` without allocating space for blocks
@@ -1794,6 +1819,31 @@ impl BlockDevice {
         }
     }
 
+    /// Attaches a daemon-scoped [`crate::MemoryTracker`] so this device's `dirty_buf`,
+    /// `plan_data`, and `plan_owners` heap allocations are counted by the memory governor and
+    /// proactively shrunk under memory pressure.
+    pub fn attach_memory_tracker(self: &Arc<Self>, tracker: Arc<crate::MemoryTracker>) {
+        tracker.register(self);
+        let mut inner = self.inner.lock_sync();
+        inner.pages.set_memory_tracker(Some(Arc::clone(&tracker)));
+        if let Some(staged) = &mut inner.staged {
+            staged.committed.set_memory_tracker(Some(Arc::clone(&tracker)));
+        }
+        inner.memory = Some(tracker);
+    }
+
+    /// Releases idle reusable heap buffers (`plan_data`, `plan_owners`, and when clean `dirty_buf`)
+    /// back to the allocator without blocking behind an active I/O flush.
+    pub fn shrink_idle_buffers(&self) {
+        let Some(mut inner) = self.inner.try_lock() else {
+            return;
+        };
+        inner.pages.shrink_idle_buffers();
+        if let Some(staged) = &mut inner.staged {
+            staged.committed.shrink_idle_buffers();
+        }
+    }
+
     /// Writes uncommitted changes to extents on the extent device without committing a new root,
     /// bounding dirty in-memory state across multi-chunk operations while keeping a single atomic
     /// commit boundary at the next [`BlockDevice::flush`] (board 15220).
@@ -1825,14 +1875,14 @@ impl BlockDevice {
                     .context("snapshotting committed tree before staging")?;
             committed.set_sparse_denom(inner.sparse_denom);
             committed.set_max_nodes(inner.max_cached_nodes);
+            committed.set_memory_tracker(inner.memory.clone());
             Some(committed)
         } else {
             None
         };
         let (cell, mut next) = (device.cell(), inner.mint);
         let mint = || mint_extent(cell, &mut next);
-        let version = format_version(device).max(inner.min_write_version);
-        let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await?;
+        let plan = inner.pages.plan(device, mint, self.options.max_extent_blocks).await?;
         if !device.supports_exact_orphan_scan() {
             ensure!(
                 next.saturating_sub(base_minted) <= MAX_STAGED_SPAN,
@@ -1922,6 +1972,7 @@ impl BlockDevice {
             inner.pages = staged.committed;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
+            inner.pages.set_memory_tracker(inner.memory.clone());
             self.tree_epoch.fetch_add(1, Ordering::Release);
         } else if inner.pages.changed() {
             let base_root = inner.pages.root();
@@ -1930,6 +1981,7 @@ impl BlockDevice {
                 .context("restoring the committed tree after aborting uncommitted changes")?;
             inner.pages.set_sparse_denom(inner.sparse_denom);
             inner.pages.set_max_nodes(inner.max_cached_nodes);
+            inner.pages.set_memory_tracker(inner.memory.clone());
             self.tree_epoch.fetch_add(1, Ordering::Release);
         }
         Ok(())
@@ -1938,7 +1990,15 @@ impl BlockDevice {
     /// Commits what changed since the last flush (including any batches written via
     /// [`BlockDevice::stage`]), durably, under a single root commit: nothing if nothing did.
     pub fn flush(&self) -> Result<(), Error> {
-        self.flush_inner_sync(None, None)
+        self.flush_inner_sync(None, None, None)
+    }
+
+    /// Like [`BlockDevice::flush`], returning [`Cancelled`] before committing the new root if
+    /// `cancel` becomes true while planning (e.g. an unacknowledged synchronous commit whose VM
+    /// process exited; board 18707). Callers should roll back uncommitted changes via
+    /// [`BlockDevice::abort_staged`].
+    pub fn flush_cancellable(&self, cancel: &AtomicBool) -> Result<(), Error> {
+        self.flush_inner_sync(None, None, Some(cancel))
     }
 
     /// Like [`BlockDevice::flush`], invoking `on_durable` as soon as the underlying extent device
@@ -1956,7 +2016,7 @@ impl BlockDevice {
                 f();
             }
         };
-        self.flush_inner_sync(None, Some(&mut cb))
+        self.flush_inner_sync(None, Some(&mut cb), None)
     }
 
     /// Async variant of [`BlockDevice::flush`] for non-blocking executors (`wasm32`, board 15939).
@@ -1967,18 +2027,19 @@ impl BlockDevice {
     /// Like [`BlockDevice::flush`], atomically committing a new cell `capacity` alongside the new
     /// block-device root in the same extent-store commit (board 15661, hotbed review 429 #2689).
     pub fn flush_with_capacity(&self, capacity: u64) -> Result<(), Error> {
-        self.flush_inner_sync(Some(capacity), None)
+        self.flush_inner_sync(Some(capacity), None, None)
     }
 
     fn flush_inner_sync(
         &self,
         capacity: Option<u64>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<(), Error> {
         ensure!(!self.read_only, "block device is read-only");
         let mut inner = self.lock()?;
         let inner = &mut *inner;
-        if !block_on(self.flush_commit_async(inner, capacity, on_durable))? {
+        if !block_on(self.flush_commit_async(inner, capacity, on_durable, cancel))? {
             return Ok(());
         }
         // Run `window.map` outside `block_on` so sync `Window` implementations that call
@@ -1998,7 +2059,7 @@ impl BlockDevice {
         );
         let mut inner = self.lock_async().await?;
         let inner = &mut *inner;
-        if !self.flush_commit_async(inner, capacity, None).await? {
+        if !self.flush_commit_async(inner, capacity, None, None).await? {
             return Ok(());
         }
         self.maybe_free_dying_async(inner).await;
@@ -2022,7 +2083,11 @@ impl BlockDevice {
         inner: &mut Inner,
         capacity: Option<u64>,
         mut on_durable: Option<extent_device::DurableCallback<'_>>,
+        cancel: Option<&AtomicBool>,
     ) -> Result<bool, Error> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(Cancelled.into());
+        }
         // Reclaim any dying batch deferred while earlier `runs_async` snapshots were active
         // before returning early on a clean flush or checking `MAX_LISTED` (review 387 #2328).
         self.maybe_free_dying_async(inner).await;
@@ -2034,22 +2099,17 @@ impl BlockDevice {
             return Ok(false);
         }
         let device = &**self.device;
-        let version = format_version(device).max(inner.min_write_version);
         let t_plan = crate::Timer::start();
         let mut applied_journal = false;
-        if !changed
-            && inner.staged.is_none()
-            && (version >= 3 || inner.pages.journal_entries().is_empty())
-        {
+        if !changed && inner.staged.is_none() {
             // Capacity-only commit on an otherwise clean device: preserve both the committed
             // radix tree and any committed delta journal without writing new extents (review 452
             // #2892).
-            let empty = inner.pages.empty_plan(version);
+            let empty = inner.pages.empty_plan();
             inner.flush_stats.flushes += 1;
             self.commit_root_inner_async(
                 inner,
                 &[],
-                version,
                 CommitPayload::Tree { plan: &empty, capacity, preserve_journal: true },
                 None,
             )
@@ -2058,22 +2118,20 @@ impl BlockDevice {
             if let Some(cb) = on_durable.take() {
                 cb();
             }
-            inner.min_write_version = inner.min_write_version.max(version);
             applied_journal = true;
         } else if changed && inner.staged.is_none() && capacity.is_none() {
             let (cell, mut next) = (device.cell(), inner.mint);
             let mint = || mint_extent(cell, &mut next);
-            let jplan = inner.pages.plan_journal(mint, self.options.max_extent_blocks, version);
+            let jplan = inner.pages.plan_journal(mint, self.options.max_extent_blocks);
             inner.mint = next;
             if let Some(jplan) = jplan? {
                 let plan_ns = t_plan.elapsed_ns();
                 inner.flush_stats.flushes += 1;
                 inner.flush_stats.journal_flushes += 1;
                 inner.flush_stats.plan_rest_ns += plan_ns;
-                self.commit_journal_root_async(inner, &jplan, version, on_durable.take())
+                self.commit_journal_root_async(inner, &jplan, on_durable.take())
                     .await
                     .context("flushing the block device")?;
-                inner.min_write_version = inner.min_write_version.max(version);
                 let t_apply = crate::Timer::start();
                 inner.pages.apply_journal(jplan);
                 self.tree_epoch.fetch_add(1, Ordering::Release);
@@ -2085,14 +2143,19 @@ impl BlockDevice {
             let mut plan = if changed || !inner.pages.journal_entries().is_empty() {
                 let (cell, mut next) = (device.cell(), inner.mint);
                 let mint = || mint_extent(cell, &mut next);
-                let plan =
-                    inner.pages.plan(device, mint, self.options.max_extent_blocks, version).await;
+                let plan = inner
+                    .pages
+                    .plan_cancellable(device, mint, self.options.max_extent_blocks, cancel)
+                    .await;
                 // What it minted is spent, whatever came of it.
                 inner.mint = next;
                 plan?
             } else {
-                inner.pages.empty_plan(version)
+                inner.pages.empty_plan()
             };
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(Cancelled.into());
+            }
             let plan_ns = t_plan.elapsed_ns();
             inner.flush_stats.flushes += 1;
             inner.flush_stats.sparse_chunks += plan.sparse_chunks;
@@ -2103,14 +2166,13 @@ impl BlockDevice {
                 plan.dead.extend(staged.dead.iter().copied());
             }
             if let Err(err) = self
-                .commit_root_async(inner, &plan, version, capacity, on_durable.take())
+                .commit_root_async(inner, &plan, capacity, on_durable.take())
                 .await
                 .context("flushing the block device")
             {
                 inner.staged = staged;
                 return Err(err);
             }
-            inner.min_write_version = inner.min_write_version.max(version);
             if changed || !inner.pages.journal_entries().is_empty() {
                 let t_apply = crate::Timer::start();
                 inner.pages.apply(plan);
@@ -2179,14 +2241,12 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         plan: &Plan,
-        version: u32,
         capacity: Option<u64>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
             &plan.dead,
-            version,
             CommitPayload::Tree { plan, capacity, preserve_journal: false },
             on_durable,
         )
@@ -2198,13 +2258,11 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         jplan: &crate::pages::JournalPlan,
-        version: u32,
         on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
         self.commit_root_inner_async(
             inner,
             &jplan.dead,
-            version,
             CommitPayload::Journal { plan: jplan },
             on_durable,
         )
@@ -2215,7 +2273,6 @@ impl BlockDevice {
         &self,
         inner: &mut Inner,
         plan_dead: &[ExtentId],
-        version: u32,
         payload: CommitPayload<'_>,
         on_durable: Option<extent_device::DurableCallback<'_>>,
     ) -> Result<(), Error> {
@@ -2286,7 +2343,7 @@ impl BlockDevice {
                     Some(&plan.entry),
                 ),
             };
-            match Root::encode_parts_as(
+            match Root::encode_parts(
                 inner.mint,
                 dying_slice,
                 dying_list,
@@ -2294,7 +2351,6 @@ impl BlockDevice {
                 journal,
                 skip_mask,
                 extra_journal,
-                version,
             ) {
                 Ok(encoded) => encoded,
                 Err(error) => {
@@ -2424,5 +2480,297 @@ impl std::fmt::Debug for BlockDevice {
             None => dbg.field("state", &"<locked>"),
         }
         .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use extent_device::fake_device::{FakeDevice, Op, RoundTrips};
+    use formats::gates::{GateError, OLDEST_WRITABLE_STORAGE};
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn writable_open_refuses_below_write_floor_without_committing_root() {
+        let below = OLDEST_WRITABLE_STORAGE - 1;
+        let flushes = Arc::new(AtomicUsize::new(0));
+        let flushes_cb = flushes.clone();
+        let mut dev = FakeDevice::new(64, 4096).calm().with_storage_version(below);
+        dev.set_op_callback(move |op| {
+            if matches!(op, Op::Flush | Op::Write) {
+                flushes_cb.fetch_add(1, Ordering::SeqCst);
+            }
+            Ok(())
+        });
+        let err = BlockDevice::open(DeviceHolder::new(dev), Options::default())
+            .expect_err("writable open below write floor must refuse");
+        assert!(
+            matches!(
+                err.downcast_ref::<GateError>(),
+                Some(GateError::BelowWriteFloor { gated, floor })
+                    if *gated == below && *floor == OLDEST_WRITABLE_STORAGE
+            ),
+            "expected BelowWriteFloor({below}), got {err:#}"
+        );
+        assert_eq!(
+            flushes.load(Ordering::SeqCst),
+            0,
+            "refused open must not call commit_root or write anything"
+        );
+
+        let ro_dev = FakeDevice::new(64, 4096).calm().with_storage_version(below);
+        BlockDevice::open_read_only(DeviceHolder::new(ro_dev), Options::default())
+            .expect("read-only open below write floor must still succeed");
+
+        let old_dev = FakeDevice::new(64, 4096).calm().with_storage_version(3);
+        let old_err = BlockDevice::open(DeviceHolder::new(old_dev), Options::default())
+            .expect_err("writable open below OLDEST_STORAGE must refuse");
+        assert!(
+            matches!(
+                old_err.downcast_ref::<GateError>(),
+                Some(GateError::IncompatibleGate { knob: "storage", gated: 3, .. })
+            ),
+            "expected IncompatibleGate(3), got {old_err:#}"
+        );
+    }
+
+    #[test]
+    fn cold_full_extent_discard_skips_owner_reads() {
+        const BS: usize = 4096;
+        const EXTENTS: usize = 30;
+        const BLOCKS_PER_EXTENT: usize = 16;
+        let options = Options { max_extent_blocks: BLOCKS_PER_EXTENT as u32 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 16, BS as u32).with_round_trips(trips.clone()));
+        let bd = BlockDevice::open(holder, options).unwrap();
+        let mut data = vec![0u8; BLOCKS_PER_EXTENT * BS];
+        for i in 0..EXTENTS {
+            data.fill((i as u8).wrapping_add(1));
+            bd.write((i * BLOCKS_PER_EXTENT * BS) as u64, &data).unwrap();
+            bd.flush().unwrap();
+        }
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+
+        // Reopen fresh so `live_counts` and `owners` are empty (just like a cold VM boot).
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        bd.discard(0, (EXTENTS * BLOCKS_PER_EXTENT * BS) as u64).unwrap();
+        let reads_before_flush = trips.reads.count();
+        bd.flush().unwrap();
+        let flush_reads = trips.reads.count() - reads_before_flush;
+        // 30 whole extents discarded: flush only needs to read tree nodes (<= 6), never the 30
+        // owner trailers from storage.
+        assert!(
+            flush_reads <= 10,
+            "cold full-extent discard flush issued {flush_reads} reads (expected <= 10, \
+             skipping owner trailers for 100%-released extents)"
+        );
+        // Verify data reads back as zeros and all discarded extents were freed.
+        let mut verify = vec![0xffu8; BLOCKS_PER_EXTENT * BS];
+        assert_eq!(bd.read(0, &mut verify).unwrap(), verify.len());
+        assert!(verify.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn trim_keeping_preserves_non_keep_cache_during_large_rebuilt_scan() {
+        const BS: usize = 4096;
+        const FANOUT: usize = 170; // 4096-byte radix node fanout
+        const DISCARD_LEAVES: usize = 40;
+        const SURVIVE_LEAVES: usize = 12;
+        const MAX_CACHED: usize = 16;
+        const CHUNKS_PER_COMMIT: usize = 50; // 40 * 50 = 2000 <= 12 * 170 = 2040 distinct chunks
+        let options = Options { max_extent_blocks: 64 };
+        let trips = Arc::new(RoundTrips::default());
+        let holder =
+            DeviceHolder::new(FakeDevice::new(1 << 19, BS as u32).with_round_trips(trips.clone()));
+        let bd = BlockDevice::open(holder, options).unwrap();
+        let total_chunks = (DISCARD_LEAVES + SURVIVE_LEAVES) * FANOUT;
+        bd.resize((total_chunks * BS) as u64).unwrap();
+        // Write 40 commits, each placing 1 chunk in a distinct discarded leaf and 50 disjoint
+        // chunks striped across all 12 surviving leaves. That produces 40 extents spanning both
+        // discarded and surviving leaves, 2000 surviving owner checks (~4 SURVIVOR_LOOKUP_BATCH
+        // flushes), and `keep` (`rebuilt`) >= 40 > MAX_CACHED (16) while all 12 surviving leaves
+        // fit inside MAX_CACHED (16).
+        let mut page = vec![0u8; BS];
+        let mut next_surv = 0usize;
+        for i in 0..DISCARD_LEAVES {
+            page.fill((i as u8).wrapping_add(1));
+            bd.write((i * FANOUT * BS) as u64, &page).unwrap();
+            for _ in 0..CHUNKS_PER_COMMIT {
+                let leaf = next_surv % SURVIVE_LEAVES;
+                let slot = next_surv / SURVIVE_LEAVES;
+                let surv_chunk = (DISCARD_LEAVES + leaf) * FANOUT + slot;
+                bd.write((surv_chunk * BS) as u64, &page).unwrap();
+                next_surv += 1;
+            }
+            bd.flush().unwrap();
+        }
+        // Force any trailing delta-journal entries into the radix tree before reopening cold.
+        bd.discard(((DISCARD_LEAVES * FANOUT - 1) * BS) as u64, BS as u64).unwrap();
+        bd.flush().unwrap();
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+
+        let bd = BlockDevice::open(block_on(next), options).unwrap();
+        bd.set_max_cached_nodes(MAX_CACHED);
+        bd.discard(0, (DISCARD_LEAVES * FANOUT * BS) as u64).unwrap();
+        let reads_before_flush = trips.reads.count();
+        bd.flush().unwrap();
+        let flush_reads = trips.reads.count() - reads_before_flush;
+        // Expected reads during flush:
+        // - <= 40 discard leaves + top node (collect_changes)
+        // - <= 40 owner trailers (1 per partially-surviving extent)
+        // - <= 12 surviving leaves (loaded ONCE and kept in the 16-node non-keep cache!)
+        // Total <= 94. With `trim_keeping` wiping non-keep nodes to 0 every 512 checks, those 12
+        // surviving leaves are re-read ~4x (~130+ reads).
+        assert!(
+            flush_reads <= 98,
+            "trim_keeping thrashed surviving leaf cache during scan_liveness: {flush_reads} reads"
+        );
+    }
+
+    #[test]
+    fn cancelled_discard_and_flush_abort_cleanly() {
+        use extent_device::fake_device::Op;
+
+        const BS: usize = 4096;
+        // 512 blocks > fanout (170) so the radix tree has height >= 2 and cold walks issue
+        // multiple reads across levels.
+        const BLOCKS: usize = 512;
+        let options = Options { max_extent_blocks: 32 };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let arm_on_read = Arc::new(AtomicBool::new(false));
+        let reads_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut fake = FakeDevice::new(1 << 20, BS as u32);
+        {
+            let cancel = cancel.clone();
+            let arm_on_read = arm_on_read.clone();
+            let reads_seen = reads_seen.clone();
+            fake.set_op_callback(move |op| {
+                if matches!(op, Op::Read) && arm_on_read.load(Ordering::Acquire) {
+                    reads_seen.fetch_add(1, Ordering::AcqRel);
+                    cancel.store(true, Ordering::Release);
+                }
+                Ok(())
+            });
+        }
+        let holder = DeviceHolder::new(fake);
+        let next = holder.take_when_dropped();
+        let bd = BlockDevice::open(holder, options).unwrap();
+        let data = vec![0x5au8; BLOCKS * BS];
+        bd.write(0, &data).unwrap();
+        bd.flush().unwrap();
+        drop(bd);
+
+        // Reopen cold so discard and flush must read radix-tree nodes and owner trailers from storage.
+        let holder = block_on(next);
+        let bd = BlockDevice::open(holder, options).unwrap();
+
+        // 1. Mid-operation cancellation during small discard (<= 64 chunks -> load_chunks_cancellable).
+        cancel.store(false, Ordering::Release);
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.discard_cancellable(0, (8 * BS) as u64, &cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on small discard, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-read, not at entry");
+
+        // 2. Mid-operation cancellation during large discard (> 64 chunks -> visit_cancellable).
+        let next = bd.device().take_when_dropped();
+        drop(bd);
+        let holder = block_on(next);
+        let bd = BlockDevice::open(holder, options).unwrap();
+        cancel.store(false, Ordering::Release);
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.discard_cancellable(0, (BLOCKS * BS) as u64, &cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on large discard, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-visit, not at entry");
+
+        // 3. Stage a write + discard, then cancel mid-flush during cold owner/tree reads.
+        arm_on_read.store(false, Ordering::Release);
+        cancel.store(false, Ordering::Release);
+        bd.write(0, &vec![0xa5u8; 8 * BS]).unwrap();
+        bd.discard((16 * BS) as u64, (16 * BS) as u64).unwrap();
+        reads_seen.store(0, Ordering::Release);
+        arm_on_read.store(true, Ordering::Release);
+        let err = bd.flush_cancellable(&cancel).unwrap_err();
+        assert!(err.is::<Cancelled>(), "expected Cancelled on mid-flush, got {err:#}");
+        assert!(reads_seen.load(Ordering::Acquire) > 0, "should cancel mid-plan, not at entry");
+        arm_on_read.store(false, Ordering::Release);
+        bd.abort_staged().unwrap();
+
+        let mut got = vec![0u8; BLOCKS * BS];
+        assert_eq!(bd.read(0, &mut got).unwrap(), got.len());
+        assert_eq!(got, data, "cancelled flush must leave last committed root intact");
+    }
+
+    #[test]
+    fn memory_tracker_counts_dirty_and_plan_buffers_and_evicts_retained_capacity() {
+        const BS: usize = 4096;
+        const WRITE_LEN: usize = 2 << 20;
+        let tracker = Arc::new(crate::MemoryTracker::new());
+        let releases = Arc::new(AtomicUsize::new(0));
+        let releases_cb = Arc::clone(&releases);
+        tracker.set_on_release(Arc::new(move || {
+            releases_cb.fetch_add(1, Ordering::Relaxed);
+        }));
+
+        let open_dev = || {
+            let dev = FakeDevice::new(4096, BS as u32).calm().with_atomic_commits();
+            let bd = BlockDevice::open(DeviceHolder::new(dev), Options::default()).unwrap();
+            bd.attach_memory_tracker(Arc::clone(&tracker));
+            bd
+        };
+        let bd1 = open_dev();
+        let bd2 = open_dev();
+
+        let data = vec![0x3cu8; WRITE_LEN];
+        bd1.write(0, &data).unwrap();
+        bd2.write(0, &data).unwrap();
+        assert!(
+            tracker.held() >= (2 * WRITE_LEN) as u64,
+            "expected >= {} held, got {}",
+            2 * WRITE_LEN,
+            tracker.held()
+        );
+        assert!(tracker.peak() >= tracker.held());
+
+        // Stage + flush retains reusable scratch buffers under default retain_cap (16 MiB).
+        bd1.stage().unwrap();
+        bd1.flush().unwrap();
+        bd2.flush().unwrap();
+        assert!(
+            tracker.held() > 0,
+            "default retain_cap should keep reusable dirty/plan buffers before eviction"
+        );
+
+        // Governor eviction shrinks idle retained buffers across all live BlockDevices and lowers
+        // retain_cap so subsequent flushes/aborts release buffers immediately.
+        let before_releases = releases.load(Ordering::Relaxed);
+        tracker.evict_to(0);
+        assert_eq!(tracker.held(), 0, "evict_to(0) must release all idle buffers");
+        assert_eq!(tracker.retain_cap(), 0);
+        assert!(releases.load(Ordering::Relaxed) > before_releases);
+
+        // With retain_cap == 0, staging + aborting releases dirty/plan buffers immediately.
+        bd1.write(0, &data).unwrap();
+        assert!(tracker.held() >= WRITE_LEN as u64);
+        bd1.stage().unwrap();
+        bd1.abort_staged().unwrap();
+        assert_eq!(tracker.held(), 0, "abort_staged under retain_cap=0 must release all buffers");
+
+        // Flushing under retain_cap == 0 must also drop reusable buffers rather than pinning 16 MiB.
+        bd1.write(0, &data).unwrap();
+        assert!(tracker.held() >= WRITE_LEN as u64);
+        bd1.flush().unwrap();
+        assert_eq!(tracker.held(), 0, "flush under retain_cap=0 must release all buffers");
+
+        // Unflushed dirty data released on Drop must also zero out the tracker.
+        bd2.write(0, &data).unwrap();
+        assert!(tracker.held() >= WRITE_LEN as u64);
+        drop(bd1);
+        drop(bd2);
+        assert_eq!(tracker.held(), 0, "dropping BlockDevices must release all tracked bytes");
     }
 }

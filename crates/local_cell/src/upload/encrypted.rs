@@ -33,7 +33,7 @@ const OTHER: u64 = 2;
 /// hosts run on the test's runtime.
 struct World<K: Kms = LocalKms> {
     objects: Arc<object_store::memory::InMemory>,
-    bucket: Arc<RoutedBucket>,
+    bucket: Arc<ObjectBucket>,
     kms: Arc<Counted<K>>,
     _kms: Option<tempfile::TempDir>,
 }
@@ -58,7 +58,7 @@ impl<K: Kms> World<K> {
     /// A world whose KMS is `kms`, which holds [`TENANT`]'s KEK.
     fn with_kms(kms: K) -> Self {
         let objects = Arc::new(object_store::memory::InMemory::new());
-        let bucket = Arc::new(ObjectBucket::new(objects.clone(), "").unrouted());
+        let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
         Self { objects, bucket, kms: Arc::new(Counted::new(kms)), _kms: None }
     }
 
@@ -777,4 +777,204 @@ async fn sealed_cells_open_through_openbao() {
     let refused = open_on(&world, &host, &made(keyless)).await.map(drop).unwrap_err();
     assert_eq!(refused.to_string(), "tenant 2: no KEK in the KMS");
     assert_eq!(world.head_of(keyless).await, None);
+}
+
+/// Board 19224: during a v21 (`storage >= 9`) upload backlog, `sector_in_place` frames newly
+/// closed local segments as uncompressed `Encryption::Sectors` so dead 1 MiB parts can be
+/// hole-punched locally. When S3 recovers (including after a crash/reboot), a single-segment
+/// upload group isolated by a `MakeVersion` cut MUST repack compressible `Encryption::Sectors`
+/// data into compressed `Encryption::Encrypted` rather than uploading it verbatim uncompressed,
+/// while genuinely incompressible `Encryption::Sectors` data stays `Encryption::Sectors`.
+#[tokio::test(flavor = "multi_thread")]
+async fn sector_in_place_compressible_single_segment_repacks_compressed_on_upload() {
+    let world = World::new();
+    let host1 = world.host(5);
+    let cell = test_cell(7);
+    let dir = made(cell);
+    let paused = Options {
+        interval: Duration::from_secs(3600),
+        upload_closed: false,
+        checkpoint_every: 100,
+        ..Options::default()
+    };
+    let (open_cell, uploader) = open_with(&world, &host1, &dir, paused).await.unwrap();
+    assert!(open_cell.local_punch_enabled());
+
+    // Create one untaken closed segment ending at a `MakeVersion` cut and invoke
+    // `punch_dead_local_segments()` so `sector_in_place` enables cleanly (same state as an S3
+    // outage backlog), while isolating the next segment into a 1-segment upload group.
+    let primer = ExtentId::new(cell.id, 1);
+    open_cell.write(primer, 0, &vec![0x11u8; 4096]).await.unwrap();
+    open_cell.commit(None).await.unwrap();
+    open_cell
+        .commit_version(bucket_cell::layout::NewVersion { id: 1, keep_last: None }, false)
+        .await
+        .unwrap();
+    open_cell.flush().await.unwrap();
+    open_cell.wait_framed().await.unwrap();
+    open_cell.punch_dead_local_segments().await.unwrap();
+
+    // Segment 1: 256 KiB of highly compressible data ending at a `MakeVersion` cut (so it becomes
+    // a single-segment upload group with zero frees and zero punched parts).
+    let ext_comp = ExtentId::new(cell.id, 2);
+    let comp_data = vec![0x5Au8; 256 << 10];
+    open_cell.write(ext_comp, 0, &comp_data).await.unwrap();
+    open_cell.commit(None).await.unwrap();
+    open_cell
+        .commit_version(bucket_cell::layout::NewVersion { id: 2, keep_last: None }, false)
+        .await
+        .unwrap();
+    open_cell.flush().await.unwrap();
+    open_cell.wait_framed().await.unwrap();
+
+    // Segment 2: 256 KiB of incompressible noise ending at a third `MakeVersion` cut.
+    let ext_noise = ExtentId::new(cell.id, 3);
+    let noise_data = noise(77, 256 << 10);
+    open_cell.write(ext_noise, 0, &noise_data).await.unwrap();
+    open_cell.commit(None).await.unwrap();
+    open_cell
+        .commit_version(bucket_cell::layout::NewVersion { id: 3, keep_last: None }, false)
+        .await
+        .unwrap();
+    open_cell.flush().await.unwrap();
+    open_cell.wait_framed().await.unwrap();
+
+    // Both segments were framed locally as uncompressed `Encryption::Sectors` under backlog.
+    let local_segs = encryptions_of(&dir, "segments/");
+    let local_sectors = local_segs
+        .iter()
+        .filter(|(_, enc)| matches!(enc, extent_frame::Encryption::Sectors { .. }))
+        .count();
+    assert!(local_sectors >= 2, "expected >= 2 local Encryption::Sectors segments: {local_segs:?}");
+
+    // Crash/reboot so recovery has no in-memory state from before the crash, then upload.
+    uploader.cut_short()();
+    drop(open_cell);
+    let crashed = dir.crash(0);
+    let host2 = world.host(6);
+    let (reopened, uploader2) = open_on(&world, &host2, &crashed).await.unwrap();
+    recorded(&reopened, &uploader2).await;
+
+    let comp_loc = location(&reopened, ext_comp);
+    let comp_obj = world.object(&comp_loc.key).await;
+    let comp_enc = extent_frame::Frame::of(&comp_obj).unwrap().encryption;
+    assert!(
+        matches!(comp_enc, extent_frame::Encryption::Encrypted { .. }),
+        "compressible sector-framed segment must repack to Encrypted on S3 upload: key={} len={} enc={comp_enc:?}",
+        comp_loc.key,
+        comp_obj.len()
+    );
+    assert!(
+        comp_obj.len() < (64 << 10),
+        "compressible 256 KiB segment must upload compressed (< 64 KiB), got {} bytes",
+        comp_obj.len()
+    );
+    // Verify the re-encoded bucket object preserved and re-authenticated the restamped epoch-2
+    // footer from `closed.bytes()` (host2 took epoch 2 after host1's epoch-1 local framing).
+    let comp_raw_footer = extent_frame::footer(&comp_obj, &reopened.keys().of(cell.id)).unwrap();
+    let comp_footer = crate::segments::segment_footer(comp_raw_footer).unwrap().unwrap();
+    assert_eq!(
+        comp_footer.epoch, 2,
+        "re-encoded Encrypted segment must keep restamped epoch-2 footer, got {comp_footer:?}"
+    );
+    assert_eq!(fetched(&world, &host2.memory, ext_comp, &comp_loc).await.unwrap(), comp_data);
+
+    let noise_loc = location(&reopened, ext_noise);
+    let noise_obj = world.object(&noise_loc.key).await;
+    let noise_enc = extent_frame::Frame::of(&noise_obj).unwrap().encryption;
+    assert!(
+        matches!(noise_enc, extent_frame::Encryption::Sectors { .. }),
+        "genuinely incompressible sector-framed segment must stay Encryption::Sectors: key={} enc={noise_enc:?}",
+        noise_loc.key
+    );
+    assert_eq!(fetched(&world, &host2.memory, ext_noise, &noise_loc).await.unwrap(), noise_data);
+
+    uploader2.cut_short()();
+}
+
+/// Board 19224: on a healthy v21 (`local_punch_enabled`) cell with open upload slots, closing
+/// consecutive compressible segments must NOT spuriously flip `sector_in_place = true` before
+/// `gather()` takes the freshly closed segment, so segments keep framing and uploading compressed.
+#[tokio::test(flavor = "multi_thread")]
+async fn healthy_v21_uploads_do_not_spuriously_disable_compression() {
+    let world = World::new();
+    let host = world.host(5);
+    let cell = test_cell(8);
+    let dir = made(cell);
+    let options = Options {
+        interval: Duration::from_secs(3600),
+        upload_closed: true,
+        checkpoint_every: 100,
+        ..Options::default()
+    };
+    let (open_cell, uploader) = open_with(&world, &host, &dir, options).await.unwrap();
+    assert!(open_cell.local_punch_enabled());
+
+    let payload = vec![0x3Cu8; 256 << 10];
+    let mut seqs = Vec::new();
+    for i in 1..=4u64 {
+        let ext = ExtentId::new(cell.id, i);
+        open_cell.write(ext, 0, &payload).await.unwrap();
+        open_cell.commit(None).await.unwrap();
+        open_cell.close_segment().unwrap();
+        open_cell.commit(None).await.unwrap();
+        open_cell.flush().await.unwrap();
+        open_cell.wait_framed().await.unwrap();
+        // Assert no local segment was framed uncompressed as `Encryption::Sectors`.
+        let local_sectors: Vec<_> = encryptions_of(&dir, "segments/")
+            .into_iter()
+            .filter(|(_, enc)| matches!(enc, extent_frame::Encryption::Sectors { .. }))
+            .collect();
+        assert!(
+            local_sectors.is_empty(),
+            "healthy v21 upload round {i} must not spuriously frame as Encryption::Sectors: {local_sectors:?}"
+        );
+        // Wait for the uploader to process `SegmentReady` and PUT this segment to the bucket
+        // (explicit event wait rather than a fixed sleep; default `ack_coalesce` keeps the WAL
+        // non-empty across rounds so a premature `sector_in_place` flip would persist).
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let uploaded_segs = world
+                .objects()
+                .await
+                .into_iter()
+                .filter(|(k, _)| {
+                    matches!(layout::kind(k), layout::Kind::Segment { cell: of, .. } if of == cell)
+                })
+                .count();
+            if uploaded_segs >= i as usize {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for segment {i} upload"
+            );
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        seqs.push(ext);
+    }
+    recorded(&open_cell, &uploader).await;
+
+    let mut total_s3 = 0usize;
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for ext in seqs {
+        let loc = location(&open_cell, ext);
+        if seen_keys.insert(loc.key.clone()) {
+            let obj = world.object(&loc.key).await;
+            let enc = extent_frame::Frame::of(&obj).unwrap().encryption;
+            assert!(
+                matches!(enc, extent_frame::Encryption::Encrypted { .. }),
+                "healthy v21 upload must stay compressed Encrypted, got {enc:?} (len={}) at {}",
+                obj.len(),
+                loc.key
+            );
+            total_s3 += obj.len();
+        }
+    }
+    assert!(
+        total_s3 < (64 << 10),
+        "4 x 256 KiB compressible segments must upload < 64 KiB total, got {total_s3}"
+    );
+    uploader.cut_short()();
 }

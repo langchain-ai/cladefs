@@ -9,15 +9,14 @@
 //! CLI client defaults, and garbage collection. Unknown fields are rejected at load time
 //! (`#[serde(deny_unknown_fields)]`) so typos fail hard on boot rather than being ignored.
 //!
-//! Bucket-level invariants (bucket identity/number, multi-bucket registry including KMS URI or
-//! `master_key_id`, and `formats` storage-version upgrade ratchets) live in the bucket at format
-//! time. Environment variables are reserved for external ecosystem conventions (`AWS_*`,
-//! `GOOGLE_*`, `AZURE_*`, `OTEL_*`, `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`,
-//! `CLADEFS_KMS_*_TOKEN*`, `CLADEFSD_BUCKET_<N>_<CRED>`), bootstrap (`CLADEFS_CONFIG`,
-//! `CLADEFSD_TOKEN`), and test/fault-injection hooks.
+//! Bucket-level invariants (bucket identity, KMS URI or `master_key_id` pin, and `formats`
+//! storage-version upgrade ratchets) live in the bucket at format time. Environment variables are
+//! reserved for external ecosystem conventions (`AWS_*`, `GOOGLE_*`, `AZURE_*`, `OTEL_*`,
+//! `SSL_CERT_FILE`), secret material (`CLADEFS_MASTER_KEY*`, `CLADEFS_KMS_*_TOKEN*`), bootstrap
+//! (`CLADEFS_CONFIG`, `CLADEFSD_TOKEN`), and test/fault-injection hooks.
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// Default environment variable pointing to a TOML configuration file when `--config` is omitted.
@@ -26,6 +25,7 @@ pub const CONFIG_ENV: &str = "CLADEFS_CONFIG";
 /// Parses a `KEY=VALUE` environment file (such as `secrets/cladefsd.env`), skipping blank lines
 /// and `#` comments and trimming optional surrounding single/double quotes from values.
 pub fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>, String> {
+    // sync host_fs: synchronous CLI/startup env-file loader called outside the async runtime.
     let bytes =
         host_fs::read(path).map_err(|err| format!("reading env file {}: {err}", path.display()))?;
     let text = String::from_utf8(bytes)
@@ -138,9 +138,6 @@ pub struct Config {
     /// Home object-storage bucket and upload settings.
     #[serde(default)]
     pub bucket: BucketConfig,
-    /// Optional per-bucket overrides keyed by bucket number (`[buckets.2]`, etc.).
-    #[serde(default)]
-    pub buckets: BTreeMap<u16, BucketOverrideConfig>,
     /// Key management configuration (external KMS URL, key-file paths, and registry trust
     /// allowlists).
     #[serde(default)]
@@ -178,21 +175,14 @@ pub struct Config {
     pub gc: GcConfig,
 }
 
-/// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`,
-/// board 17273).
+/// What `SIGTERM`/`SIGINT`/`SIGHUP` graceful drain waits for before exiting (`[daemon].drain_mode`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DrainMode {
-    /// Wait for every open cell's commits to be uploaded to object storage before exiting
-    /// (default for ephemeral local NVMe hosts).
+    /// Wait for every open cell's commits to be uploaded to object storage and every replicated
+    /// Peer WAL session to hand off cleanly before exiting.
     #[default]
     Bucket,
-    /// Sync accepted commits to durable managed volumes, stop `Fsync::Wal` cells' uploaders
-    /// cleanly without waiting on object storage, preserve their `Record::wal` attachment in the
-    /// bucket, release `volume.lock`, and exit within seconds (for hosts with reattachable
-    /// EBS/PVC volumes). `Fsync::Ordered` cells, which no `Record::wal` fences, upload first, as
-    /// under `Bucket` (board 17370).
-    Wal,
 }
 
 /// `[daemon]` section: sockets, placement token, drain behaviour, and pager thread tuning.
@@ -229,7 +219,7 @@ pub struct DaemonConfig {
 }
 
 /// `[bucket]` section: home bucket URL and uploader tuning.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BucketConfig {
     /// Home bucket URL (`s3://...`, `gs://...`, `az://...`, `file:///...`, `memory:///...`).
@@ -258,91 +248,45 @@ pub struct BucketConfig {
     /// (`"manual"`, the default), or advanced to this build's latest (`"latest"`).
     #[serde(default)]
     pub ratchet: RatchetPolicy,
+    /// Delete each cell writer's own dead `CellData` objects (segments, own extents, checkpoints,
+    /// and superseded per-epoch states) inline during checkpoint rounds and clear predecessor
+    /// leftovers after a take (board 18874). Default `true`; set `false` to leave all dead-data
+    /// deletion to the collector's sweep.
+    #[serde(default = "default_true")]
+    pub inline_cleanup: bool,
 }
 
-/// `[bucket].ratchet`: who advances the buckets' storage-version ratchet (board 17383).
+impl Default for BucketConfig {
+    fn default() -> Self {
+        Self {
+            url: None,
+            upload_memory: None,
+            upload_interval_secs: None,
+            zstd_level: None,
+            threads: None,
+            defer_warm: false,
+            ratchet: RatchetPolicy::default(),
+            inline_cleanup: true,
+        }
+    }
+}
+
+/// `[bucket].ratchet`: who advances the bucket's storage-version ratchet (board 17383, board 18791).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RatchetPolicy {
     /// The operator, with `cladefsctl ratchet`, once every host and collector runs a build that
-    /// reads the new version: until then a newer build writes the version the bucket is gated at,
-    /// and rolling back to the older build stays safe.
+    /// reads the new version: until then a newer build writes `CURRENT_STORAGE - 1` (the write
+    /// floor) when gated there, keeping one-step rollbacks safe, and refuses to boot on a bucket
+    /// ratcheted lower.
     #[default]
     Manual,
-    /// The daemon, at its boot, before it writes anything: its home bucket ratcheted to this
-    /// build's `CURRENT_STORAGE`, then every other bucket of its registry, so that it always writes
-    /// the newest formats it has. A host on an older build then fails hard on those buckets, and
-    /// rolling back means a build that reads the new version.
+    /// The daemon, at its boot, before checking the write floor or writing anything: its bucket
+    /// ratcheted to this build's `CURRENT_STORAGE`, raising buckets below the write floor instead
+    /// of refusing them so that it always writes the newest formats it has. A host on an older
+    /// build then fails hard on the bucket, and rolling back means a build that reads the new
+    /// version.
     Latest,
-}
-
-/// Upper-case non-secret per-bucket override keys permitted under `[buckets.<N>]` in TOML.
-/// Kept in lockstep with `bucket_cell::object_bucket` (`object_store`) and `extent_keys::kms::vars`
-/// (cross-checked by unit test in `bucket_cell`; review 427 #2667).
-pub const ALLOWED_BUCKET_OVERRIDE_KEYS: &[&str] = &[
-    // KMS per-bucket non-secret overrides
-    "CLADEFS_KMS",
-    "CLADEFS_MASTER_KEY_FILE",
-    "CLADEFS_KMS_OPENBAO_TOKEN_FILE",
-    // S3 non-secret routing / credential-source options
-    "AWS_REGION",
-    "AWS_DEFAULT_REGION",
-    "AWS_ENDPOINT",
-    "AWS_ENDPOINT_URL",
-    "AWS_ENDPOINT_URL_S3",
-    "AWS_ENDPOINT_URL_STS",
-    "AWS_ALLOW_HTTP",
-    "AWS_VIRTUAL_HOSTED_STYLE_REQUEST",
-    "AWS_CHECKSUM_ALGORITHM",
-    "AWS_CONDITIONAL_PUT",
-    "AWS_COPY_IF_NOT_EXISTS",
-    "AWS_PROFILE",
-    "AWS_ROLE_ARN",
-    "AWS_WEB_IDENTITY_TOKEN_FILE",
-    "AWS_ROLE_SESSION_NAME",
-    "AWS_SHARED_CREDENTIALS_FILE",
-    "AWS_CONFIG_FILE",
-    "AWS_ACCESS_KEY_ID",
-    "AWS_METADATA_ENDPOINT",
-    "AWS_SKIP_SIGNATURE",
-    "AWS_UNSIGNED_PAYLOAD",
-    "AWS_S3_EXPRESS",
-    "AWS_REQUEST_PAYER",
-    "AWS_CONTAINER_CREDENTIALS_RELATIVE_URI",
-    "AWS_CONTAINER_CREDENTIALS_FULL_URI",
-    "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
-    // GCS non-secret routing / credential-source options
-    "GOOGLE_SERVICE_ACCOUNT",
-    "GOOGLE_SERVICE_ACCOUNT_PATH",
-    "GOOGLE_APPLICATION_CREDENTIALS",
-    "GOOGLE_CLOUD_QUOTA_PROJECT",
-    "GOOGLE_SKIP_SIGNATURE",
-    // Azure non-secret routing / credential-source options
-    "AZURE_STORAGE_ACCOUNT_NAME",
-    "AZURE_STORAGE_ENDPOINT",
-    "AZURE_STORAGE_USE_EMULATOR",
-    "AZURE_AUTHORITY_HOST",
-    "AZURE_TENANT_ID",
-    "AZURE_CLIENT_ID",
-    "AZURE_STORAGE_TENANT_ID",
-    "AZURE_STORAGE_CLIENT_ID",
-    "AZURE_STORAGE_AUTHORITY_HOST",
-    "AZURE_FEDERATED_TOKEN_FILE",
-    "AZURE_USE_AZURE_CLI",
-    "AZURE_MSI_ENDPOINT",
-    "AZURE_MSI_RESOURCE_ID",
-    "AZURE_OBJECT_ID",
-    "AZURE_SKIP_SIGNATURE",
-];
-
-/// `[buckets.<N>]` per-bucket non-secret option and KMS overrides (e.g. `AWS_REGION`,
-/// `CLADEFS_KMS`, `CLADEFS_MASTER_KEY_FILE`). Secret credentials may still be injected via
-/// `CLADEFSD_BUCKET_<N>_<CRED>` environment variables.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BucketOverrideConfig {
-    /// Key-value overrides applied for bucket `N`.
-    #[serde(default, flatten)]
-    pub env: BTreeMap<String, String>,
 }
 
 /// `[kms]` section: encryption key management and trust allowlists for bucket-recorded KMS URLs.
@@ -423,23 +367,9 @@ pub struct DiskDefaultsConfig {
     /// Whether the daemon opens a part-cache shard on each managed disk (default `true`).
     #[serde(default = "default_true")]
     pub part_cache: bool,
-    /// Optional explicit part-cache directories (e.g., local ephemeral NVMe mounts) kept separate
-    /// from durable EBS/PVC `[[disks]]` cell directories (board 17308). When non-empty, the daemon
-    /// opens `PartCache` exclusively on these directories in cross-device mode (zero `part-cache`
-    /// data stored on EBS).
+    /// Optional explicit part-cache directories kept separate from `[[disks]]` cell directories.
     #[serde(default)]
     pub part_cache_dirs: Vec<PathBuf>,
-    /// Optional shared durable volume root containing all managed `[[disks]]` on the same
-    /// filesystem under one `volume.sb` / `volume.lock` identity. When unset (default), each
-    /// `[[disks]]` entry with `durable = true` carries its own independent volume identity.
-    #[serde(default)]
-    pub shared_volume_dir: Option<PathBuf>,
-    /// Optional idle grace window in seconds after cold uploads catch up before detaching
-    /// `<C>head.wal = None` on an open `Fsync::Wal` cell. Unset (default, board 17272) keeps
-    /// `Record::wal` attached while writable so writes after an idle gap never stall on a bucket
-    /// CAS round trip (still detaching on clean close, `SyncCell`, or disk budget pressure).
-    #[serde(default)]
-    pub detach_idle_secs: Option<u64>,
 }
 
 impl Default for DiskDefaultsConfig {
@@ -452,8 +382,6 @@ impl Default for DiskDefaultsConfig {
             ephemeral_journal: None,
             part_cache: true,
             part_cache_dirs: Vec::new(),
-            shared_volume_dir: None,
-            detach_idle_secs: None,
         }
     }
 }
@@ -488,12 +416,9 @@ pub struct DiskEntryConfig {
     /// Placement/write policy for this disk (`"read_write"`, `"drain"`, or `"read_only"`).
     #[serde(default)]
     pub placement: PlacementSpec,
-    /// This directory survives host loss and can be reattached with its cell data.
-    #[serde(default)]
-    pub durable: bool,
 }
 
-/// `[peers]` section: peer-to-peer part sharing and live migration.
+/// `[peers]` section: peer-to-peer part sharing, Peer WAL, and live migration.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PeersConfig {
@@ -502,11 +427,15 @@ pub struct PeersConfig {
     #[serde(default)]
     pub address: Option<String>,
     /// Optional locality / datacenter / private-network site identifier (e.g. `"home-lan"`,
-    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, live migration) is
+    /// `"vultr-cdg"`). Direct mTLS TCP peering (`GetPart`, Peer WAL, live migration) is
     /// strictly intra-site; hosts in different sites sharing a bucket exchange data through the
     /// bucket alone. Omit for the default unscoped site.
     #[serde(default)]
     pub site: Option<String>,
+    /// Optional failure-domain / availability-zone label (e.g. `"us-east-1a"`). Peer WAL prefers
+    /// a backup peer in a distinct zone when available, falling back to any same-site peer.
+    #[serde(default)]
+    pub zone: Option<String>,
     /// Initial peer `HOST:PORT` list (same site as this host).
     #[serde(default)]
     pub peers: Vec<String>,
@@ -628,15 +557,20 @@ pub struct GcConfig {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UnkernelRuntimeConfig {
-    /// Path to the `arch/wasm` memory64 Linux `vmlinux` / `unkernel.wasm` image.
+    /// Path to `cladefs-unkernel-dax`: the unkernel kernel with the guest program (`cladefs-guest`)
+    /// fused into it, compiled by `wasm2c`.
     #[serde(default)]
     pub kernel: Option<PathBuf>,
-    /// Optional path to the `unkernel` guest `initrd` (`base.cpio`).
-    #[serde(default)]
+    /// Legacy/ignored: the guest's initrd, which a fused guest has none of (its program is linked
+    /// into the kernel); accepted so that older configs still load.
+    #[serde(default, skip_serializing)]
     pub initrd: Option<PathBuf>,
     /// Guest RAM per export VM in MiB (default 512).
     #[serde(default)]
     pub memory_mib: Option<u32>,
+    /// The guest's CPUs per export VM, each a thread of its helper (1..=32, default 2).
+    #[serde(default)]
+    pub cpus: Option<u32>,
     /// Legacy/ignored: accepted for backwards-compatible TOML deserialization of pre-in-process
     /// export configs (board 16258).
     #[serde(default, skip_serializing)]
@@ -669,8 +603,9 @@ pub struct Serve9pConfig {
     /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
-    /// Path to the static `aarch64-unknown-linux-musl` `cladefs-9pd` guest binary.
-    #[serde(default)]
+    /// Legacy/ignored: the `cladefs-9pd` guest binary, now `cladefs-guest 9pd`, fused into
+    /// `runtime.kernel`; accepted so that older configs still load.
+    #[serde(default, skip_serializing)]
     pub guest_9pd_bin: Option<PathBuf>,
     /// Maximum concurrent TCP client connections per export (default 64).
     #[serde(default)]
@@ -795,8 +730,9 @@ pub struct ServeNfsConfig {
     /// `server.key`/`peer.key`). When unset, listeners accept plain TCP on `listen`.
     #[serde(default)]
     pub tls_dir: Option<PathBuf>,
-    /// Path to the static `aarch64-unknown-linux-musl` `cladefs-nfsd` guest binary.
-    #[serde(default)]
+    /// Legacy/ignored: the `cladefs-nfsd` guest binary, now `cladefs-guest nfsd`, fused into
+    /// `runtime.kernel`; accepted so that older configs still load.
+    #[serde(default, skip_serializing)]
     pub guest_nfsd_bin: Option<PathBuf>,
     /// Number of in-guest `knfsd` worker threads per export (1..=64, default 4).
     #[serde(default)]
@@ -1056,6 +992,7 @@ impl Config {
 
     /// Reads, parses, and validates a [`Config`] from `path`.
     pub fn from_toml_file(path: &Path) -> Result<Self, String> {
+        // sync host_fs: synchronous CLI/startup TOML config loader called outside the async runtime.
         let bytes = host_fs::read(path)
             .map_err(|err| format!("reading config {}: {err}", path.display()))?;
         let content = String::from_utf8(bytes)
@@ -1105,10 +1042,8 @@ impl Config {
         {
             return Err("disk.dirty_budget must be positive".to_owned());
         }
-        if let Some(dir) = &self.disk.shared_volume_dir
-            && dir.as_os_str().is_empty()
-        {
-            return Err("disk.shared_volume_dir must not be empty when set".to_owned());
+        if let Some(zone) = &self.peers.zone {
+            validate_site_label(zone).map_err(|e| e.replace("peer site", "peer zone"))?;
         }
         let mut seen_ids = HashSet::new();
         let mut seen_paths = HashSet::new();
@@ -1176,62 +1111,6 @@ impl Config {
         self.serve_9p.validate()?;
         self.serve_nfs.validate()?;
         self.fuse.validate()?;
-        self.validate_bucket_overrides()?;
-        Ok(())
-    }
-
-    /// Validates `[buckets.<N>]` overrides so raw secrets cannot be placed in TOML and
-    /// misspelled/unrecognized keys fail hard instead of being silently ignored (review 424 #2645).
-    fn validate_bucket_overrides(&self) -> Result<(), String> {
-        const DISALLOWED_SECRETS: &[&str] = &[
-            "CLADEFS_MASTER_KEY",
-            "CLADEFS_KMS_OPENBAO_TOKEN",
-            "CLADEFS_KMS_GCP_TOKEN",
-            "CLADEFS_KMS_AZURE_TOKEN",
-            "AWS_SECRET_ACCESS_KEY",
-            "AWS_SESSION_TOKEN",
-            "AWS_TOKEN",
-            "SECRET_ACCESS_KEY",
-            "SESSION_TOKEN",
-            "TOKEN",
-            "AWS_CONTAINER_AUTHORIZATION_TOKEN",
-            "GOOGLE_SERVICE_ACCOUNT_KEY",
-            "SERVICE_ACCOUNT_KEY",
-            "GOOGLE_BEARER_TOKEN",
-            "AZURE_STORAGE_ACCOUNT_KEY",
-            "AZURE_STORAGE_ACCESS_KEY",
-            "AZURE_STORAGE_MASTER_KEY",
-            "ACCOUNT_KEY",
-            "ACCESS_KEY",
-            "MASTER_KEY",
-            "AZURE_STORAGE_SAS_KEY",
-            "AZURE_STORAGE_SAS_TOKEN",
-            "SAS_KEY",
-            "SAS_TOKEN",
-            "AZURE_STORAGE_TOKEN",
-            "AZURE_STORAGE_BEARER_TOKEN",
-            "BEARER_TOKEN",
-            "AZURE_CLIENT_SECRET",
-            "AZURE_STORAGE_CLIENT_SECRET",
-            "AZURE_STORAGE_CONNECTION_STRING",
-            "CONNECTION_STRING",
-        ];
-        for (&num, ov) in &self.buckets {
-            for key in ov.env.keys() {
-                let upper = key.to_ascii_uppercase();
-                if DISALLOWED_SECRETS.contains(&upper.as_str()) {
-                    return Err(format!(
-                        "[buckets.{num}].{key}: raw secrets are forbidden in TOML; inject via \
-                         CLADEFSD_BUCKET_{num}_{upper} environment variable or a *_FILE path"
-                    ));
-                }
-                if !ALLOWED_BUCKET_OVERRIDE_KEYS.contains(&upper.as_str()) {
-                    return Err(format!(
-                        "[buckets.{num}].{key}: unknown or unsupported per-bucket TOML override"
-                    ));
-                }
-            }
-        }
         Ok(())
     }
 
@@ -1256,19 +1135,12 @@ impl Config {
         self.ctl.control_socket.as_deref().or(self.daemon.control_socket.as_deref())
     }
 
-    /// Returns the structured KMS and per-bucket `[buckets.<N>]` overrides from this TOML file as
-    /// `(NAME, VALUE)` pairs for layering over ambient cloud/secret environment variables inside
-    /// `extent_keys::kms::Vars` and `bucket_cell::object_bucket::Registered` — never mutating the
-    /// process environment.
+    /// Returns the structured KMS overrides from this TOML file as `(NAME, VALUE)` pairs for
+    /// layering over ambient cloud/secret environment variables inside `extent_keys::kms::Vars`
+    /// — never mutating the process environment.
     pub fn kms_and_bucket_vars(&self) -> Vec<(String, String)> {
         let mut vars = Vec::new();
         let mut set = |k: &str, v: &str| vars.push((k.to_owned(), v.to_owned()));
-        for (num, ov) in &self.buckets {
-            for (k, v) in &ov.env {
-                let key = format!("CLADEFSD_BUCKET_{num}_{}", k.to_ascii_uppercase());
-                set(&key, v);
-            }
-        }
         if let Some(url) = &self.kms.url {
             set("CLADEFS_KMS", url);
         }
@@ -1299,52 +1171,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn durable_disk_config_validation() {
+    fn removed_wal_volume_config_rejected_and_peer_zone_validated() {
         let ok = Config::from_toml_str(
             r#"
             [daemon]
             token = 1
             [bucket]
             url = "memory:///test"
-            [disk]
-            shared_volume_dir = "/mnt/pvc"
-            detach_idle_secs = 5
+            [peers]
+            address = "10.0.1.1:9100"
+            site = "prod-us-east"
+            zone = "us-east-1a"
             [[disks]]
-            id = "ebs0"
-            path = "/mnt/pvc/disk0"
-            durable = true
-            [[disks]]
-            id = "ebs1"
-            path = "/mnt/pvc/disk1"
-            durable = true
+            id = "nvme0"
+            path = "/mnt/nvme0"
             "#,
         )
-        .expect("valid durable disk config");
-        assert_eq!(ok.disk.shared_volume_dir.as_deref(), Some(Path::new("/mnt/pvc")));
-        assert_eq!(ok.disk.detach_idle_secs, Some(5));
-        assert!(ok.disks[0].durable);
-        assert!(ok.disks[1].durable);
+        .expect("valid peer zone config");
+        assert_eq!(ok.peers.zone.as_deref(), Some("us-east-1a"));
 
-        // Empty shared_volume_dir is refused.
-        let empty = Config::from_toml_str("[disk]\nshared_volume_dir = \"\"\n").unwrap_err();
-        assert!(empty.contains("shared_volume_dir must not be empty"), "{empty}");
+        let bad_zone = Config::from_toml_str("[peers]\nzone = \"bad zone!\"\n").unwrap_err();
+        assert!(bad_zone.contains("peer zone"), "{bad_zone}");
 
-        // Removed [wal] section and legacy [[disks]].wal_dir fail early at parse time.
+        // Removed EBS WalVolume and [wal] fields fail early at parse time.
         for legacy in [
             "[wal]\ndir = \"/mnt/pvc\"\n",
             "[wal]\nloss_key_file = \"/etc/cladefs/wal-loss.key\"\n",
             "[wal]\ndetach_idle_secs = 5\n",
-            "[wal]\nsegment_bytes = \"64MiB\"\n",
-            "[wal]\npreallocate_segments = 2\n",
-            "[wal]\nmax_bytes = \"1GiB\"\n",
-            "[wal]\nreserve_bytes = \"16GiB\"\n",
+            "[disk]\nshared_volume_dir = \"/mnt/pvc\"\n",
+            "[disk]\ndetach_idle_secs = 5\n",
+            "[[disks]]\npath = \"/mnt/nvme0\"\ndurable = true\n",
             "[[disks]]\npath = \"/mnt/nvme0\"\nwal_dir = \"/mnt/nvme0/wal\"\n",
+            "[daemon]\ndrain_mode = \"wal\"\n",
             "[cas]\nenabled = true\n",
         ] {
-            let err = Config::from_toml_str(legacy).unwrap_err();
-            assert!(err.contains("unknown field"), "expected unknown field for {legacy:?}: {err}");
+            assert!(
+                Config::from_toml_str(legacy).is_err(),
+                "expected parse refusal for {legacy:?}"
+            );
         }
-        let cas_err = Config::from_toml_str("[cas]\nenabled = true\n").unwrap_err();
-        assert!(cas_err.contains("unknown field `cas`"), "{cas_err}");
+    }
+
+    #[test]
+    fn bucket_inline_cleanup_defaults_true_and_can_be_disabled() {
+        assert!(Config::default().bucket.inline_cleanup);
+        assert!(BucketConfig::default().inline_cleanup);
+
+        let omitted = Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\n").unwrap();
+        assert!(omitted.bucket.inline_cleanup);
+
+        let disabled =
+            Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\ninline_cleanup = false\n")
+                .unwrap();
+        assert!(!disabled.bucket.inline_cleanup);
+
+        let enabled =
+            Config::from_toml_str("[bucket]\nurl = \"memory:///test\"\ninline_cleanup = true\n")
+                .unwrap();
+        assert!(enabled.bucket.inline_cleanup);
     }
 }

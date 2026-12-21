@@ -36,7 +36,7 @@ use crate::bucket::HostFetcher;
 use bucket_cell::cache::Cache;
 use bucket_cell::layout::{CellId, Origin, PART};
 use local_cell::{HostDir, LocalCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -243,7 +243,7 @@ impl HydratorStats {
 struct SlidingWindow {
     events: VecDeque<(Instant, String, u64)>,
     bytes: u64,
-    seg_counts: HashMap<String, usize>,
+    seg_counts: BTreeMap<String, usize>,
 }
 
 impl SlidingWindow {
@@ -580,7 +580,7 @@ impl OriginState {
 
 struct State {
     config: HydratorConfig,
-    origins: HashMap<Origin, OriginState>,
+    origins: BTreeMap<Origin, OriginState>,
 }
 
 /// Per-host adaptive base hydrator, owned by [`crate::Host`].
@@ -643,7 +643,7 @@ impl HostHydrator {
 
     pub fn with_config(config: HydratorConfig) -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(State { config, origins: HashMap::new() }),
+            state: Mutex::new(State { config, origins: BTreeMap::new() }),
             metrics: Metrics::default(),
             next_fork_id: AtomicU64::new(1),
             inflight_bytes: Arc::new(AtomicU64::new(0)),
@@ -1611,7 +1611,7 @@ pub(crate) fn order_by_proximity(keys: &[String], recent: &[String]) -> Vec<Stri
 }
 
 fn prune_inactive_origins(
-    origins: &mut HashMap<Origin, OriginState>,
+    origins: &mut BTreeMap<Origin, OriginState>,
     now: Instant,
     ttl: Duration,
     max_origins: usize,
@@ -1628,7 +1628,7 @@ fn prune_inactive_origins(
             .filter(|(_, e)| e.active_forks == 0 && !e.worker_running && e.warm_hold.is_none())
             .map(|(&origin, e)| (e.last_miss_at, origin))
             .collect();
-        inactive.sort_by_key(|(at, _)| *at);
+        inactive.sort_by_key(|(at, origin)| (*at, *origin));
         let remove = origins.len().saturating_sub(max_origins / 2);
         for (_, origin) in inactive.into_iter().take(remove) {
             origins.remove(&origin);

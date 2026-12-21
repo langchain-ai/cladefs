@@ -2,13 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Has a release build's binaries (cladefs-gc) link as cladefs's do (board 12766).
-
-#[path = "../cladefs/build/release_link.rs"]
-mod release_link;
+//! Has a release build's binaries (`cladefs-gc`) link with zlib-compressed debug sections on
+//! Linux, matching `crates/cladefs/build.rs` (board 10269, board 12766).
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../cladefs/build/release_link.rs");
-    release_link::compress_debug_sections()
+    if std::env::var("PROFILE")? == "release" && std::env::var("CARGO_CFG_TARGET_OS")? == "linux" {
+        println!("cargo:rustc-link-arg-bins=-Wl,--compress-debug-sections=zlib");
+    }
+    Ok(())
 }

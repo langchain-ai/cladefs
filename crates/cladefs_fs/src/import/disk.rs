@@ -36,8 +36,9 @@ use super::Owner;
 #[cfg(not(madsim))]
 use super::Unfinished;
 use super::{
-    CHUNK, Hashing, Metadata, OPAQUE, OciImage, ROOT, TarEntry, TarReader, Times, WHITEOUT,
-    check_digest, data_runs, inside, join, metadata, normalize, refused, split, verified_blob,
+    BoundedReader, CHUNK, Hashing, MAX_XATTRS_PER_INODE, Metadata, OPAQUE, OciImage, ROOT,
+    TarEntry, TarReader, Times, WHITEOUT, XATTR_VALUE_MAX, check_digest, data_runs, inside, join,
+    metadata, normalize, refused, split, verified_blob,
 };
 #[cfg(not(madsim))]
 use crate::storage::Storage;
@@ -82,6 +83,13 @@ const MAX_SYMLINK_TARGET: usize = 4095;
 
 /// Maximum number of live inodes/entries accepted from an untrusted archive.
 const MAX_ENTRIES: usize = 1_000_000;
+
+/// Maximum cumulative extended attribute bytes (key + value lengths) across all live inodes
+/// (board 19201).
+const MAX_TOTAL_XATTR_BYTES: usize = 32 << 20;
+
+/// Maximum cumulative number of extended attributes across all live inodes (board 19201).
+const MAX_TOTAL_XATTR_COUNT: usize = 65_536;
 
 /// Chunk size used when streaming sparse data regions from the image file into `BlockDevice`.
 #[cfg(not(madsim))]
@@ -254,7 +262,7 @@ pub async fn import_disk_keeping_on(
         let ref_owned = reference.map(str::to_owned);
         if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
             Storage::delete_on(host, path).await?;
-        } else if host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
+        } else if host_fs::aio::exists(path).await.map_err(Error::new)? {
             return Err(Error::new(Errno::EEXIST));
         }
 
@@ -309,10 +317,15 @@ pub async fn import_disk_keeping_on(
                 Err(Error::new(Errno::ENOTSUP))
             }
         };
+        // sync host_fs: non-madsim blocking-pool offload of synchronous disk-image population;
+        // madsim uses `blocking_async` below.
+        #[cfg(not(madsim))]
         let written = tokio::task::spawn_blocking(move || host_fs::may_block(populate))
             .await
             .map_err(Error::new)
             .and_then(|res| res);
+        #[cfg(madsim)]
+        let written = host_fs::blocking_async(populate).await;
         if let Err(err) = written {
             cladefs_core::open_cell::release(open_cell).await;
             unfinished.delete().await;
@@ -482,6 +495,16 @@ pub struct DiskImporter {
     /// `max_spill_bytes` so all-zero tar bombs cannot bypass the spill budget (board 15283).
     logical_bytes: u64,
     max_spill_bytes: u64,
+    /// Cumulative decompressed layer bytes read across tar layers, bounded by
+    /// `max_decompressed_bytes` so crafted gzip bombs or excessive header padding cannot pin a
+    /// blocking worker thread unboundedly (board 19201).
+    decompressed_bytes: u64,
+    max_decompressed_bytes: u64,
+    /// Cumulative live extended attribute count and byte size (sum of key + value lengths) across
+    /// all live inodes, bounded by `MAX_TOTAL_XATTR_COUNT` and `MAX_TOTAL_XATTR_BYTES`
+    /// (board 19201).
+    total_xattr_count: usize,
+    total_xattr_bytes: usize,
 }
 
 impl DiskImporter {
@@ -503,6 +526,7 @@ impl DiskImporter {
         let mut inodes = BTreeMap::new();
         inodes.insert(0, Inode::implicit_dir());
         let max_spill_bytes = disk_size.saturating_mul(4).max(64 << 20);
+        let max_decompressed_bytes = max_spill_bytes.saturating_mul(2).saturating_add(64 << 20);
         Ok(Self {
             disk_size,
             fs,
@@ -516,6 +540,10 @@ impl DiskImporter {
             spill_len: 0,
             logical_bytes: 0,
             max_spill_bytes,
+            decompressed_bytes: 0,
+            max_decompressed_bytes,
+            total_xattr_count: 0,
+            total_xattr_bytes: 0,
         })
     }
 
@@ -630,15 +658,35 @@ impl DiskImporter {
             }
             _ => Box::new(layer),
         };
+        let remaining_decompressed =
+            self.max_decompressed_bytes.saturating_sub(self.decompressed_bytes);
+        let layer = BoundedReader::new(layer, remaining_decompressed);
         self.made.clear();
         self.kept.clear();
         let mut archive = TarReader::new(layer);
-        while let Some(entry) = archive.next_entry()? {
-            let path = entry.path.clone();
-            self.apply_tar_entry(&entry, &mut archive)
-                .with_context(|| format!("applying {:?}", String::from_utf8_lossy(&path)))?;
+        let mut result = Ok(());
+        loop {
+            match archive.next_entry() {
+                Ok(Some(entry)) => {
+                    let path = entry.path.clone();
+                    if let Err(err) = self
+                        .apply_tar_entry(&entry, &mut archive)
+                        .with_context(|| format!("applying {:?}", String::from_utf8_lossy(&path)))
+                    {
+                        result = Err(err);
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    result = Err(err);
+                    break;
+                }
+            }
         }
-        Ok(())
+        self.decompressed_bytes =
+            self.decompressed_bytes.saturating_add(archive.into_inner().bytes_read());
+        result
     }
 
     /// Imports a plain host directory tree without following symlinks, preserving regular files,
@@ -659,7 +707,7 @@ impl DiskImporter {
 
         // Update root inode attributes from the source directory itself.
         let root_attrs = host_metadata(root_dir, &root_meta)?;
-        self.update_dir_attrs(0, &root_attrs);
+        self.update_dir_attrs(0, &root_attrs)?;
 
         let mut hardlinks: HashMap<(u64, u64), u64> = HashMap::new();
         let mut stack: Vec<(Vec<u8>, PathBuf)> = vec![(ROOT.to_vec(), root_dir.to_path_buf())];
@@ -694,10 +742,10 @@ impl DiskImporter {
                     let meta = host_metadata(&child_host_path, &md)?;
                     match self.lookup_in(parent_ino, &name) {
                         Some(existing) if self.is_dir(existing) => {
+                            self.update_dir_attrs(existing, &meta)?;
                             if !self.made.contains(&child_rel) {
                                 self.kept.insert(child_rel.clone(), Some(meta.clone()));
                             }
-                            self.update_dir_attrs(existing, &meta);
                         }
                         Some(_) => {
                             self.remove_path(&child_rel)?;
@@ -786,13 +834,22 @@ impl DiskImporter {
                 return Err(refused("the root is not a directory"));
             }
             let meta = metadata(entry)?;
-            self.update_dir_attrs(0, &meta);
+            self.update_dir_attrs(0, &meta)?;
             return Ok(());
         };
         if name == OPAQUE {
+            if entry.size != 0 {
+                return Err(refused(format!(
+                    "opaque whiteout entry has non-zero size {}",
+                    entry.size
+                )));
+            }
             return self.apply_opaque(parent);
         }
         if let Some(whited_out) = name.strip_prefix(WHITEOUT) {
+            if entry.size != 0 {
+                return Err(refused(format!("whiteout entry has non-zero size {}", entry.size)));
+            }
             return self.remove_lower(&join(parent, whited_out));
         }
 
@@ -800,10 +857,10 @@ impl DiskImporter {
         let parent_ino = self.ensure_dir(parent)?;
         if let Some(existing) = self.lookup_in(parent_ino, name) {
             if entry_type.is_dir() && self.is_dir(existing) {
+                self.update_dir_attrs(existing, &meta)?;
                 if !self.made.contains(&path) {
                     self.kept.insert(path.clone(), Some(meta.clone()));
                 }
-                self.update_dir_attrs(existing, &meta);
                 return Ok(());
             }
             self.remove_path(&path)?;
@@ -922,16 +979,88 @@ impl DiskImporter {
         Ok(FileData::Spill { size, chunks })
     }
 
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn alloc_inode(&mut self, inode: Inode) -> anyhow::Result<u64> {
         if self.inodes.len() >= MAX_ENTRIES {
             return Err(anyhow::Error::new(Errno::ENOSPC)
                 .context(format!("image exceeds maximum entry count ({MAX_ENTRIES})")));
         }
+        if inode.xattrs.len() > MAX_XATTRS_PER_INODE {
+            return Err(refused(format!(
+                "inode xattr count ({}) exceeds {MAX_XATTRS_PER_INODE}",
+                inode.xattrs.len()
+            )));
+        }
+        for v in inode.xattrs.values() {
+            if v.len() > XATTR_VALUE_MAX {
+                return Err(refused(format!(
+                    "xattr value of {} bytes exceeds {XATTR_VALUE_MAX}",
+                    v.len()
+                )));
+            }
+        }
+        let (add_count, add_bytes) = inode_xattr_usage(&inode.xattrs)?;
+        let next_count = self
+            .total_xattr_count
+            .checked_add(add_count)
+            .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+        if next_count > MAX_TOTAL_XATTR_COUNT {
+            return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                "image xattr count ({next_count}) exceeds disk import limit \
+                 ({MAX_TOTAL_XATTR_COUNT})"
+            )));
+        }
+        let next_bytes = self
+            .total_xattr_bytes
+            .checked_add(add_bytes)
+            .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+        if next_bytes > MAX_TOTAL_XATTR_BYTES {
+            return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                "image xattr bytes ({next_bytes}) exceeds disk import limit \
+                 ({MAX_TOTAL_XATTR_BYTES})"
+            )));
+        }
         let ino = self.next_ino;
         self.next_ino =
             self.next_ino.checked_add(1).ok_or_else(|| refused("inode counter overflow"))?;
+        self.total_xattr_count = next_count;
+        self.total_xattr_bytes = next_bytes;
         self.inodes.insert(ino, inode);
         Ok(ino)
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn release_inode_xattrs(&mut self, node: &Inode) -> anyhow::Result<()> {
+        let (count, bytes) = inode_xattr_usage(&node.xattrs)?;
+        self.total_xattr_count = self
+            .total_xattr_count
+            .checked_sub(count)
+            .ok_or_else(|| refused("xattr count counter underflow"))?;
+        self.total_xattr_bytes = self
+            .total_xattr_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| refused("xattr byte counter underflow"))?;
+        Ok(())
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn clear_inode_xattrs(&mut self, ino: u64) -> anyhow::Result<()> {
+        let Some(node) = self.inodes.get(&ino) else {
+            return Ok(());
+        };
+        let (count, bytes) = inode_xattr_usage(&node.xattrs)?;
+        self.total_xattr_count = self
+            .total_xattr_count
+            .checked_sub(count)
+            .ok_or_else(|| refused("xattr count counter underflow"))?;
+        self.total_xattr_bytes = self
+            .total_xattr_bytes
+            .checked_sub(bytes)
+            .ok_or_else(|| refused("xattr byte counter underflow"))?;
+        if let Some(node) = self.inodes.get_mut(&ino) {
+            node.xattrs.clear();
+        }
+        Ok(())
     }
 
     fn is_dir(&self, ino: u64) -> bool {
@@ -1022,17 +1151,83 @@ impl DiskImporter {
         self.insert_dir_entry(dir_ino, name, target_ino)
     }
 
-    fn update_dir_attrs(&mut self, dir_ino: u64, meta: &Metadata) {
-        if let Some(dir) = self.inodes.get_mut(&dir_ino) {
-            dir.perm = meta.perm;
-            dir.uid = meta.owner.uid;
-            dir.gid = meta.owner.gid;
-            dir.atime = meta.times.atime;
-            dir.mtime = meta.times.mtime;
-            for (k, v) in &meta.xattrs {
-                dir.xattrs.insert(k.clone(), v.clone());
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn update_dir_attrs(&mut self, dir_ino: u64, meta: &Metadata) -> anyhow::Result<()> {
+        let Some(dir) = self.inodes.get(&dir_ino) else {
+            return Ok(());
+        };
+        let mut merged_updates: BTreeMap<&[u8], &[u8]> = BTreeMap::new();
+        for (k, v) in &meta.xattrs {
+            if v.len() > XATTR_VALUE_MAX {
+                return Err(refused(format!(
+                    "xattr value of {} bytes exceeds {XATTR_VALUE_MAX}",
+                    v.len()
+                )));
+            }
+            merged_updates.insert(k.as_slice(), v.as_slice());
+        }
+        let mut removed_bytes: usize = 0;
+        let mut added_count: usize = 0;
+        let mut added_bytes: usize = 0;
+        for (&k, &v) in &merged_updates {
+            let entry_bytes = xattr_entry_bytes(k, v)?;
+            added_bytes = added_bytes
+                .checked_add(entry_bytes)
+                .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+            if let Some(old_v) = dir.xattrs.get(k) {
+                let old_bytes = xattr_entry_bytes(k, old_v)?;
+                removed_bytes = removed_bytes
+                    .checked_add(old_bytes)
+                    .ok_or_else(|| refused("xattr byte counter overflow"))?;
+            } else {
+                added_count =
+                    added_count.checked_add(1).ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
             }
         }
+        let new_dir_count = dir
+            .xattrs
+            .len()
+            .checked_add(added_count)
+            .ok_or_else(|| refused("inode xattr count overflow"))?;
+        if new_dir_count > MAX_XATTRS_PER_INODE {
+            return Err(refused(format!(
+                "inode xattr count ({new_dir_count}) exceeds {MAX_XATTRS_PER_INODE}"
+            )));
+        }
+        let next_total_count = self
+            .total_xattr_count
+            .checked_add(added_count)
+            .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+        if next_total_count > MAX_TOTAL_XATTR_COUNT {
+            return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                "image xattr count ({next_total_count}) exceeds disk import limit \
+                 ({MAX_TOTAL_XATTR_COUNT})"
+            )));
+        }
+        let next_total_bytes = self
+            .total_xattr_bytes
+            .checked_sub(removed_bytes)
+            .ok_or_else(|| refused("xattr byte counter underflow"))?
+            .checked_add(added_bytes)
+            .ok_or_else(|| anyhow::Error::new(Errno::ENOSPC))?;
+        if next_total_bytes > MAX_TOTAL_XATTR_BYTES {
+            return Err(anyhow::Error::new(Errno::ENOSPC).context(format!(
+                "image xattr bytes ({next_total_bytes}) exceeds disk import limit \
+                 ({MAX_TOTAL_XATTR_BYTES})"
+            )));
+        }
+        let dir = self.inodes.get_mut(&dir_ino).expect("checked above");
+        dir.perm = meta.perm;
+        dir.uid = meta.owner.uid;
+        dir.gid = meta.owner.gid;
+        dir.atime = meta.times.atime;
+        dir.mtime = meta.times.mtime;
+        for (k, v) in merged_updates {
+            dir.xattrs.insert(k.to_vec(), v.to_vec());
+        }
+        self.total_xattr_count = next_total_count;
+        self.total_xattr_bytes = next_total_bytes;
+        Ok(())
     }
 
     fn remove_path(&mut self, path: &[u8]) -> anyhow::Result<()> {
@@ -1065,14 +1260,18 @@ impl DiskImporter {
         while let Some(ino) = pending.pop() {
             let is_dir = self.is_dir(ino);
             if is_dir {
-                if let Some(Inode { kind: InodeKind::Dir(entries), .. }) = self.inodes.remove(&ino)
-                {
-                    pending.extend(entries.into_values());
+                if let Some(node) = self.inodes.remove(&ino) {
+                    self.release_inode_xattrs(&node)?;
+                    if let InodeKind::Dir(entries) = node.kind {
+                        pending.extend(entries.into_values());
+                    }
                 }
             } else if let Some(node) = self.inodes.get_mut(&ino) {
                 node.nlink = node.nlink.saturating_sub(1);
-                if node.nlink == 0 {
-                    self.inodes.remove(&ino);
+                if node.nlink == 0
+                    && let Some(removed) = self.inodes.remove(&ino)
+                {
+                    self.release_inode_xattrs(&removed)?;
                 }
             }
         }
@@ -1094,10 +1293,8 @@ impl DiskImporter {
             };
             let dir_ino = self.ensure_dir(&path)?;
             let meta = said.unwrap_or_else(Metadata::implicit);
-            if let Some(dir) = self.inodes.get_mut(&dir_ino) {
-                dir.xattrs.clear();
-            }
-            self.update_dir_attrs(dir_ino, &meta);
+            self.clear_inode_xattrs(dir_ino)?;
+            self.update_dir_attrs(dir_ino, &meta)?;
             let child_names = self.dir_child_names(dir_ino);
             for child in child_names {
                 pending.push(join(&path, &child));
@@ -2808,6 +3005,23 @@ fn next_data_range(
 }
 
 #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn xattr_entry_bytes(name: &[u8], value: &[u8]) -> anyhow::Result<usize> {
+    name.len().checked_add(value.len()).ok_or_else(|| refused("xattr size overflow"))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn inode_xattr_usage(xattrs: &BTreeMap<Vec<u8>, Vec<u8>>) -> anyhow::Result<(usize, usize)> {
+    let mut total_bytes: usize = 0;
+    for (k, v) in xattrs {
+        let entry_bytes = xattr_entry_bytes(k, v)?;
+        total_bytes = total_bytes
+            .checked_add(entry_bytes)
+            .ok_or_else(|| refused("xattr total byte count overflow"))?;
+    }
+    Ok((xattrs.len(), total_bytes))
+}
+
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
 fn validate_component(component: &[u8]) -> anyhow::Result<()> {
     if component.is_empty() || component.len() > MAX_NAME {
         return Err(refused(format!(
@@ -2916,7 +3130,14 @@ fn list_host_xattrs(path: &Path) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
             }
             return Err(err).with_context(|| format!("lgetxattr {}", path.display()));
         }
-        let mut val = vec![0u8; vlen as usize];
+        let vlen_usize =
+            usize::try_from(vlen).map_err(|_| refused("negative host xattr value length"))?;
+        if vlen_usize > XATTR_VALUE_MAX {
+            return Err(refused(format!(
+                "host xattr value of {vlen_usize} bytes exceeds {XATTR_VALUE_MAX}"
+            )));
+        }
+        let mut val = vec![0u8; vlen_usize];
         if vlen > 0 {
             // SAFETY: `c_path` and `c_name` are NUL-terminated and `val` has `vlen` writable bytes.
             let got = unsafe {
@@ -2934,6 +3155,12 @@ fn list_host_xattrs(path: &Path) -> anyhow::Result<Vec<(Vec<u8>, Vec<u8>)>> {
             val.truncate(got as usize);
         }
         out.insert(name.to_vec(), val);
+        if out.len() > MAX_XATTRS_PER_INODE {
+            return Err(refused(format!(
+                "host inode {} xattr count exceeds {MAX_XATTRS_PER_INODE}",
+                path.display()
+            )));
+        }
     }
     Ok(out.into_iter().collect())
 }

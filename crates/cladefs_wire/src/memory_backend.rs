@@ -364,6 +364,12 @@ impl std::fmt::Display for FrameError {
     }
 }
 
+impl From<FrameError> for String {
+    fn from(err: FrameError) -> Self {
+        err.to_string()
+    }
+}
+
 fn encode_frame<M: Message>(message: &M) -> Result<Vec<u8>, FrameError> {
     let body = serde_json::to_vec(message).map_err(FrameError::Message)?;
     if body.len() > M::MAX {
@@ -403,31 +409,31 @@ pub fn send<M: Message>(stream: &UnixStream, message: &M, fds: &[RawFd]) -> Resu
 /// callers strictly enforce an absolute deadline and drain checks while preserving partial
 /// progress without mutating socket flags or timeouts (board 15085, review 281 findings 1609 &
 /// 1610, review 283 finding 1636).
-pub fn send_nonblocking<M: Message>(
+pub fn send_nonblocking<M: Message, E: From<FrameError>>(
     stream: &UnixStream,
     message: &M,
     fds: &[RawFd],
-    mut on_step: impl FnMut(bool) -> Result<(), String>,
-) -> Result<(), String> {
-    let frame = encode_frame(message).map_err(|err| err.to_string())?;
+    mut on_step: impl FnMut(bool) -> Result<(), E>,
+) -> Result<(), E> {
+    let frame = encode_frame(message).map_err(E::from)?;
     let mut sent = loop {
         on_step(false)?;
         match crate::scm::send_memory(stream, &frame, fds, libc::MSG_DONTWAIT) {
-            Ok(0) => return Err(FrameError::Gone.to_string()),
+            Ok(0) => return Err(FrameError::Gone.into()),
             Ok(n) => break n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => on_step(true)?,
-            Err(err) => return Err(FrameError::Io(err).to_string()),
+            Err(err) => return Err(FrameError::Io(err).into()),
         }
     };
     while sent < frame.len() {
         on_step(false)?;
         match crate::scm::send_memory(stream, &frame[sent..], &[], libc::MSG_DONTWAIT) {
-            Ok(0) => return Err(FrameError::Gone.to_string()),
+            Ok(0) => return Err(FrameError::Gone.into()),
             Ok(n) => sent += n,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => on_step(true)?,
-            Err(err) => return Err(FrameError::Io(err).to_string()),
+            Err(err) => return Err(FrameError::Io(err).into()),
         }
     }
     Ok(())
@@ -449,22 +455,22 @@ pub fn recv<M: Message>(stream: &UnixStream) -> Result<(M, Vec<File>), FrameErro
 /// iteration (short read, `Interrupted`, or `WouldBlock`) so callers strictly enforce an absolute
 /// deadline and drain checks while preserving partial progress across slow or split frames
 /// (board 15085, review 281 finding 1609, review 283 finding 1636).
-pub fn recv_nonblocking<M: Message>(
+pub fn recv_nonblocking<M: Message, E: From<FrameError>>(
     stream: &UnixStream,
-    mut on_step: impl FnMut(bool) -> Result<(), String>,
-) -> Result<(M, Vec<File>), String> {
+    mut on_step: impl FnMut(bool) -> Result<(), E>,
+) -> Result<(M, Vec<File>), E> {
     let mut header = [0u8; 4];
     let (mut got, fds) = loop {
         on_step(false)?;
         match crate::scm::recv_memory(stream, &mut header, libc::MSG_DONTWAIT) {
-            Ok((0, _)) => return Err(FrameError::Gone.to_string()),
+            Ok((0, _)) => return Err(FrameError::Gone.into()),
             Ok(res) => break res,
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => on_step(true)?,
-            Err(err) => return Err(FrameError::Io(err).to_string()),
+            Err(err) => return Err(FrameError::Io(err).into()),
         }
     };
-    let mut read_all = |buf: &mut [u8]| -> Result<(), String> {
+    let mut read_all = |buf: &mut [u8]| -> Result<(), E> {
         let mut pos = 0;
         while pos < buf.len() {
             on_step(false)?;
@@ -478,7 +484,7 @@ pub fn recv_nonblocking<M: Message>(
                 )
             };
             if n == 0 {
-                return Err(FrameError::Gone.to_string());
+                return Err(FrameError::Gone.into());
             }
             if n > 0 {
                 pos += n as usize;
@@ -492,7 +498,7 @@ pub fn recv_nonblocking<M: Message>(
                 on_step(true)?;
                 continue;
             }
-            return Err(FrameError::Io(err).to_string());
+            return Err(FrameError::Io(err).into());
         }
         Ok(())
     };
@@ -501,7 +507,7 @@ pub fn recv_nonblocking<M: Message>(
         got = header.len();
     }
     debug_assert_eq!(got, 4);
-    let message = read_frame(header, read_all, |err| err.to_string())?;
+    let message = read_frame(header, read_all, E::from)?;
     Ok((message, fds))
 }
 

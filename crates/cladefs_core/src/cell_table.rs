@@ -118,6 +118,38 @@ pub async fn within<F: std::future::Future>(wait: Duration, future: F) -> Option
     }
 }
 
+/// Awaits `listener` without a deadline while periodically logging what is still holding `key`
+/// so an unexpected `CLOSE_WAIT` stall surfaces in daemon logs instead of hanging silently
+/// (board 18707).
+#[cfg(not(feature = "shuttle"))]
+async fn wait_unbounded(
+    listener: EventListener,
+    key: &Path,
+    what: &str,
+    mut describe: impl FnMut() -> String,
+) -> Option<()> {
+    const INITIAL_WARN: Duration = Duration::from_secs(30);
+    const MAX_WARN: Duration = Duration::from_secs(300);
+    let started = tokio::time::Instant::now();
+    let mut interval = INITIAL_WARN;
+    tokio::pin!(listener);
+    loop {
+        match crate::caller::until_gone(within(interval, &mut listener)).await {
+            None => return None,
+            Some(Some(())) => return Some(()),
+            Some(None) => {
+                log::warn!(
+                    "cladefs: {what} still waiting on {} after {:?} ({})",
+                    key.display(),
+                    started.elapsed(),
+                    describe()
+                );
+                interval = interval.saturating_mul(2).min(MAX_WARN);
+            }
+        }
+    }
+}
+
 /// Waits for `released`, on this thread, until `deadline` (for ever, if none): whether it came.
 /// Under Shuttle, where time doesn't pass, it waits for ever, as [`within`] does, the scheduler's
 /// thread blocked on Shuttle's terms. cladefs: the table's tests' claims alone, on their threads
@@ -505,9 +537,12 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
     /// The cells open, writers' and others', by their keys.
     pub fn instances(&self) -> Vec<(PathBuf, Arc<S>)> {
         let inner = self.inner.lock().unwrap();
-        (inner.entries.iter())
+        let mut out: Vec<_> = (inner.entries.iter())
             .filter_map(|(key, entry)| Some((key.clone(), entry.instance()?.upgrade()?)))
-            .collect()
+            .collect();
+        // Deterministic order across runs regardless of `HashMap`'s random hasher (madsim).
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// cladefs: the cells connections write, open, by their keys, their connections not gone: what
@@ -515,21 +550,29 @@ impl<C: ?Sized, S, P> CellTable<C, S, P> {
     #[cfg(madsim)]
     pub fn written(&self) -> Vec<(PathBuf, Arc<S>)> {
         let inner = self.inner.lock().unwrap();
-        (inner.entries.iter())
+        let mut out: Vec<_> = (inner.entries.iter())
             .filter_map(|(key, entry)| match entry {
                 Entry::Writer { connection, cell, .. } if connection.strong_count() > 0 => {
                     Some((key.clone(), cell.upgrade()?))
                 }
                 _ => None,
             })
-            .collect()
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// cladefs: the keys of the cells a kept cell is kept open of (TASK-141.4).
     pub fn kept_keys(&self) -> Vec<PathBuf> {
         let mut inner = self.inner.lock().unwrap();
-        let kept = inner.entries.iter_mut().filter_map(|(key, entry)| entry.kept().map(|_| key));
-        kept.cloned().collect()
+        let mut kept: Vec<_> = inner
+            .entries
+            .iter_mut()
+            .filter_map(|(key, entry)| entry.kept().map(|_| key.clone()))
+            .collect();
+        // Deterministic order for `close_all_kept` during drain (`MADSIM_TEST_CHECK_DETERMINISM`).
+        kept.sort();
+        kept
     }
 
     /// How many cells connections write.
@@ -868,6 +911,47 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
         }
     }
 
+    /// Human-readable description of whatever currently occupies `key`, for periodic stall logs.
+    #[cfg(not(feature = "shuttle"))]
+    fn describe_blocker(&self, key: &Path) -> String {
+        let (label, writer, cell_refs) = {
+            let inner = self.inner.lock().unwrap();
+            match inner.entries.get(key) {
+                None => ("no entry", None, 0),
+                Some(Entry::Writer { connection, cell, .. }) => {
+                    ("writer", Some(connection.upgrade()), cell.strong_count())
+                }
+                Some(Entry::Daemon(Open::Nothing)) => ("daemon hold", None, 0),
+                Some(Entry::Daemon(Open::Shared(cell))) => {
+                    ("daemon hold (shared)", None, cell.strong_count())
+                }
+                Some(Entry::Daemon(Open::Closing(cell, _))) => {
+                    ("daemon hold (closing)", None, cell.strong_count())
+                }
+                Some(Entry::Daemon(Open::Kept(_))) => ("daemon hold (kept)", None, 0),
+                Some(Entry::Unheld(Open::Nothing)) => ("unheld", None, 0),
+                Some(Entry::Unheld(Open::Shared(cell))) => {
+                    ("unheld (shared)", None, cell.strong_count())
+                }
+                Some(Entry::Unheld(Open::Closing(cell, _))) => {
+                    ("unheld (closing)", None, cell.strong_count())
+                }
+                Some(Entry::Unheld(Open::Kept(_))) => ("unheld (kept)", None, 0),
+                Some(Entry::Mounted) => ("mounted", None, 0),
+            }
+        };
+        match writer {
+            Some(Some(w)) => {
+                let going = w.going();
+                drop(w);
+                format!("{label}, going={going}, cell_refs={cell_refs}")
+            }
+            Some(None) => format!("{label} (dropped), cell_refs={cell_refs}"),
+            None if cell_refs > 0 => format!("{label}, cell_refs={cell_refs}"),
+            None => label.to_owned(),
+        }
+    }
+
     /// Claims the cell `key` names, waiting at most `wait` (`EBUSY` then) or until its control
     /// call's caller gives up (`ECONNABORTED`, [`crate::caller::until_gone`], board 14867),
     /// holding no thread meanwhile. Uses Tokio's clock (`tokio::time::Instant`) so simulated time
@@ -899,7 +983,11 @@ impl<C: Writer + ?Sized, S, P> CellTable<C, S, P> {
                 let d =
                     *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(wait));
                 match d {
-                    None => crate::caller::until_gone(released).await.map(|()| Some(())),
+                    None => wait_unbounded(released, key, "cell_table claim", || {
+                        self.describe_blocker(key)
+                    })
+                    .await
+                    .map(|()| Some(())),
                     Some(d) => {
                         let left = d.saturating_duration_since(tokio::time::Instant::now());
                         crate::caller::until_gone(within(left, released)).await
@@ -998,7 +1086,7 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
 
     /// cladefs: takes the cell kept open at its key, if one is and `take` says to of it, to close
     /// it: `take` asked under the table's lock, so that nothing changes what it looked at before it
-    /// is taken (a mounted disk's pin of it, hotbed review 500 #3138).
+    /// is taken (hotbed review 500 #3138).
     pub fn take_kept_if(&self, take: impl FnOnce(&mut P) -> bool) -> Option<P> {
         let mut inner = self.table.inner.lock().unwrap();
         let Some(Entry::Daemon(open)) = inner.entries.get_mut(&self.key) else { return None };
@@ -1058,6 +1146,22 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
         Ok(AloneHold(self))
     }
 
+    #[cfg(not(feature = "shuttle"))]
+    fn describe_closing(&self) -> String {
+        let inner = self.table.inner.lock().unwrap();
+        match inner.entries.get(&self.key) {
+            Some(Entry::Daemon(Open::Closing(cell, _))) => {
+                format!("closing cell, cell_refs={}", cell.strong_count())
+            }
+            Some(Entry::Daemon(Open::Shared(cell))) => {
+                format!("shared cell, cell_refs={}", cell.strong_count())
+            }
+            Some(Entry::Daemon(Open::Kept(_))) => "kept cell".to_owned(),
+            Some(Entry::Daemon(Open::Nothing)) => "closed".to_owned(),
+            _ => "unexpected entry".to_owned(),
+        }
+    }
+
     /// Waits for any closing cell under this daemon hold to finish closing (`Open::Nothing`)
     /// without releasing the hold (review 541 #3502, board 16200).
     pub async fn wait_closed_async(&self, wait: Duration) -> Result<(), Errno> {
@@ -1090,7 +1194,11 @@ impl<C: ?Sized, S, P> Hold<C, S, P> {
                 let d =
                     *deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(wait));
                 match d {
-                    None => crate::caller::until_gone(listener).await.map(|()| Some(())),
+                    None => wait_unbounded(listener, &self.key, "cell_table close", || {
+                        self.describe_closing()
+                    })
+                    .await
+                    .map(|()| Some(())),
                     Some(d) => {
                         let left = d.saturating_duration_since(tokio::time::Instant::now());
                         crate::caller::until_gone(within(left, listener)).await
@@ -2465,7 +2573,7 @@ mod tests {
     /// (`table.closed`), hurrying it (`wanted`, a cut short); but `Open::Closing` is taken for
     /// closed once its `Weak`'s strong count is 0 (`is_closed`, `live`), which `open_cell::release`
     /// makes so (`Arc::into_inner`) before `close().await` even begins, uploads, checkpoint and
-    /// head swap still to come: a writer is given the cell at once, nothing hurried, and opens it
+    /// acknowledgement still to come: a writer is given the cell at once, nothing hurried, and opens it
     /// beside the close in flight (and `hold_mounted`, `place`'s `hold_alone` likewise).
     #[test]
     fn writers_wait_for_a_close_in_flight_past_its_last_arc() {

@@ -343,8 +343,9 @@ impl EmbeddedCell {
         cladefs_fs::OpenCellDevice::holding_cached(self.open_cell().clone(), self.clone())
     }
 
-    /// Makes an immutable version of this embedded cell ([`OpenCell::make_version`]), returning
-    /// its [`cladefs_core::CellVersion`] for forking.
+    /// Makes an immutable, uploaded and epoch-fenced version of this embedded cell
+    /// ([`OpenCell::make_version_uploaded`]), returning its [`cladefs_core::CellVersion`] for
+    /// forking.
     pub async fn make_version(
         &self,
         keep_last: Option<u32>,
@@ -353,7 +354,7 @@ impl EmbeddedCell {
         let id = open_cell.cell();
         let version = self
             .daemon
-            .run(async move { open_cell.make_version(keep_last).await })
+            .run(async move { open_cell.make_version_uploaded(keep_last).await })
             .await
             .map_err(|err| err.errno().unwrap_or(Errno::EIO))?;
         Ok(cladefs_core::CellVersion { tenant: id.tenant, cell: id.id, version })
@@ -742,8 +743,6 @@ async fn embed_adopting(
     if let Some(kept) = kept {
         match kept.try_adopt(tenant, shared_arena.as_ref()) {
             Ok(open_cell) => {
-                // Restore the daemon's foreground detach policy on embedded adoption too (M20).
-                open_cell.set_wal_detach_idle(daemon.wal_detach_idle());
                 return embed_with_open_cell(daemon, embedded, hold, open_cell).await;
             }
             Err(kept) => cells::close_kept(daemon, Some(kept)).await,

@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@cladefs_crate_deps//:defs.bzl", "aliases", "all_crate_deps")
 load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -104,7 +104,7 @@ cladefs_rust_fuzz_test(
 # Full VM end-to-end tests verifying XFS auto-grow (17006), live private-DAX reclaim (17007),
 # single-commit fsync (17008), Bazel-built AOT wasm2c DAX helper, >16 GiB cell support (17016),
 # real-XFS reflink CoW FIEMAP invalidation, and the shipped `cladefs-gofer` confined (17799).
-# Requires `--config=release` and `--test_env=CLADEFS_LISAFSD_BIN=<musl-aarch64-path>`.
+# The helper carries its guest (`cladefs-guest lisafsd`, fused into its kernel).
 cladefs_rust_test(
     name = "gofer_vm_e2e_test",
     size = "large",

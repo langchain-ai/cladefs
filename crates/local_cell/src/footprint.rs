@@ -1127,7 +1127,6 @@ fn count_cells_in_on(host: &Arc<crate::Host>, dir: &Path) -> io::Result<()> {
         for name in [
             crate::layout::DESCRIPTION,
             crate::layout::LOCAL_PUNCH,
-            crate::wal_volume::WAL_ATTACHED,
             crate::host::DELETED,
             crate::cell::UNMADE,
         ] {

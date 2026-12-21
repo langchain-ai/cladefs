@@ -35,7 +35,6 @@ use crate::cache::{CachedExtent, CachedIn};
 use crate::cell_dir;
 use crate::dax::{Dax, DaxMapping, DaxWindow, SecondStage, Source, WindowChangeKind};
 use crate::error::{Errno, Error, Result};
-use crate::faults::failpoint;
 use crate::halt::{CellRwLock, Halt};
 use crate::host_cell;
 #[cfg(not(madsim))]
@@ -60,7 +59,6 @@ mod forks;
 mod versions;
 mod window;
 
-pub use forks::*;
 pub use versions::*;
 pub use window::*;
 
@@ -205,7 +203,7 @@ pub struct OpenCell {
     local: Arc<LocalCell<HostDir>>,
     /// cladefs: the bucket the open cell's description names, which its cell is kept in
     /// (`host_cell::Opened`, TASK-165.6).
-    bucket: Arc<bucket_cell::object_bucket::RoutedBucket>,
+    bucket: Arc<bucket_cell::object_bucket::ObjectBucket>,
     /// cladefs: where it was opened: its directory, which keeps what it was forked from.
     path: std::path::PathBuf,
     window: WindowSlot,
@@ -539,15 +537,6 @@ impl OpenCell {
         }
         if let Err(err) = self.local.close().await {
             log::error!("cladefs: closing an extent store: {err:#}");
-            // Any cell's, at whatever level, as the drain stands now: an `Fsync::Wal` cell's close
-            // is the last of what keeps its commits not uploaded, and an `Fsync::Ordered` cell's
-            // failing is a drain's failing too (board 17370).
-            if self.host.local().wal_draining() {
-                self.host.local().record_wal_drain_failure(format!(
-                    "closing extent store for cell {} failed: {err:#}",
-                    self.cell()
-                ));
-            }
         }
         if self.is_ephemeral() {
             // Reclaim what is free now. No caller needs the reclaimed count.
@@ -617,11 +606,14 @@ impl OpenCell {
     /// its promoted bucket-backed cell so already-placed `CachedExtent`s continue paging in after
     /// eviction.
     pub async fn rebind_cached(&self, extent: ExtentId) -> Result<Arc<crate::cache::CachedExtent>> {
-        match self.local.extent(extent).map_err(errno)? {
-            Some((len, false)) => self.cached(extent, len).await,
-            Some((_, true)) => Err(Errno::EPERM),
-            None => Err(Errno::ENOENT),
-        }
+        self.check_live()?;
+        let cached = match self.local.extent(extent).map_err(errno)? {
+            Some((len, false)) => self.cached(extent, len).await?,
+            Some((_, true)) => return Err(Errno::EPERM),
+            None => return Err(Errno::ENOENT),
+        };
+        self.check_live()?;
+        Ok(cached)
     }
 
     /// cladefs: runs `callback` once the open cell finishes dropping, after `local` and `uploader`
@@ -656,12 +648,13 @@ impl OpenCell {
         self.halt.halt(why);
     }
 
-    /// cladefs: whether the open cell is halted ([`OpenCell::halt`]): its requests fail with `EIO`,
-    /// or `EACCES` once its host forgot its tenant's or cell's keys (`crate::bucket::forget`).
+    /// cladefs: whether the open cell is halted ([`OpenCell::halt`]) or its at-version reader pin
+    /// has expired/been reaped (`ESTALE`): its requests fail with `EIO`, `EACCES` (shredded/forgot),
+    /// or `ESTALE` (lost reader pin).
     // The extent daemon's (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn is_halted(&self) -> bool {
-        self.halt.is_halted()
+        self.halted().is_some()
     }
 
     /// cladefs: whether the underlying [`LocalCell`] has entered a permanent failed state
@@ -670,12 +663,28 @@ impl OpenCell {
         self.local.is_failed()
     }
 
-    /// cladefs: the errno the open cell's requests fail with, if it is halted
-    /// ([`OpenCell::is_halted`]).
+    /// cladefs: the errno the open cell's requests fail with, if it is halted or its at-version
+    /// reader pin was lost ([`OpenCell::is_halted`]).
     // The extent daemon's (Linux).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn halted(&self) -> Option<Errno> {
-        self.halt.errno()
+        if let Some(errno) = self.halt.errno() {
+            return Some(errno);
+        }
+        if self.uploader.as_ref().is_some_and(local_cell::upload::Uploader::is_pin_lost) {
+            return Some(Errno::ESTALE);
+        }
+        None
+    }
+
+    /// Checks both cell halt state and expiring version reader-pin liveness.
+    pub(super) fn check_live(&self) -> Result<()> {
+        self.halted().map_or(Ok(()), Err)
+    }
+
+    /// Bucket key of the expiring reader pin held by this at-version open cell, if any.
+    pub fn version_pin_key(&self) -> Option<String> {
+        self.uploader.as_ref().and_then(local_cell::upload::Uploader::version_pin_key)
     }
 
     /// Request a shorter close while preserving the work the next holder needs.
@@ -709,15 +718,9 @@ impl OpenCell {
 
     /// cladefs: live storage format ratchet version governing this cell's owning bucket (doc-28).
     pub fn storage_version(&self) -> u32 {
-        let cell = self.local.description().cell;
-        let live = self.bucket.cached_storage_for(cell);
+        let live = bucket_cell::Bucket::ratchet(&*self.bucket).storage();
         let writer = self.uploader.as_ref().and_then(|u| u.storage());
-        match (live, writer) {
-            (Some(a), Some(b)) => a.max(b),
-            (Some(a), None) => a,
-            (None, Some(b)) => b,
-            (None, None) => self.local.storage_version(),
-        }
+        writer.map_or(live, |w| live.max(w))
     }
 
     /// cladefs: quiesces an ephemeral cell for a host-local VM snapshot: verifies no extent is
@@ -746,7 +749,7 @@ impl OpenCell {
 
     /// cladefs: the bucket the open cell's description names, which its cell is kept in: what its
     /// daemon attaches it to (TASK-165.6).
-    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::RoutedBucket> {
+    pub fn bucket(&self) -> &Arc<bucket_cell::object_bucket::ObjectBucket> {
         &self.bucket
     }
 
@@ -810,6 +813,7 @@ impl OpenCell {
     /// (`local_cell::LocalCell::extent`); and as traces of reads name it (TASK-702.1).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     pub fn stored_extent(&self, extent: ExtentId) -> Result<Option<(u64, bool)>> {
+        self.check_live()?;
         self.local.extent(extent).map_err(errno)
     }
 
@@ -874,13 +878,13 @@ impl OpenCell {
 
     /// cladefs: what the cell's guest was granted to hold, if anything (board 14982).
     pub fn granted(&self) -> Result<Option<u64>> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.granted().map_err(errno)
     }
 
     /// What the open cell holds (`INFO`).
     pub fn info(&self) -> Result<ExtentInfo> {
-        self.halt.check()?;
+        self.check_live()?;
         let info = self.local.info().map_err(errno)?;
         // cladefs: from its writer's range, with an uploader (doc-7, The head).
         let floor = self.uploader.as_ref().map_or(0, local_cell::upload::Uploader::next_sequence);
@@ -896,14 +900,14 @@ impl OpenCell {
     /// All live extents of this cell with sequence number `>= since` (review 541 #3504, review 550
     /// #3554).
     pub fn live_extents_since(&self, since: u64) -> Result<Vec<ExtentId>> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.live_extents_since(since).map_err(errno)
     }
 
     /// Up to `limit` sorted sequence numbers of live extents owned by this cell with
     /// `sequence >= since` (review 550 #3555).
     pub fn live_extents_since_page(&self, since: u64, limit: usize) -> Result<Vec<u64>> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.live_extents_since_page(since, limit).map_err(errno)
     }
 
@@ -1010,7 +1014,7 @@ impl OpenCell {
     /// and whose: its cell's own, or inherited. Kept on as they change, not counted now: as cheap
     /// as [`OpenCell::info`], however many extents it holds.
     pub fn holding(&self) -> Result<CellHolding> {
-        self.halt.check()?;
+        self.check_live()?;
         let info = self.local.info().map_err(errno)?;
         Ok(CellHolding {
             bytes: Whose { own: info.own, inherited: info.inherited },
@@ -1050,8 +1054,8 @@ impl OpenCell {
         let len = buffers.iter().map(VolatileSliceMut::len).sum::<usize>();
         stats::add(Counter::Reads, 1);
         stats::add(Counter::ReadBytes, len as u64);
-        // cladefs: nothing a panic went through is read (`crate::halt`).
-        self.halt.check()?;
+        // cladefs: nothing a panic went through or whose reader pin expired is read (`crate::halt`).
+        self.check_live()?;
         // cladefs: a piece at a time, as the extent daemon's memory holds no more of a request
         // (TASK-149.17); once at least, as a read of nothing finds whether the extent is there.
         let mut piece = vec![0; len.min(Self::PIECE)];
@@ -1059,15 +1063,15 @@ impl OpenCell {
         loop {
             let data = &mut piece[..(len - done).min(Self::PIECE)];
             let at = offset.checked_add(done as u64).ok_or(Errno::EINVAL)?;
-            // cladefs: re-check halt on each piece and before publishing plaintext into the
-            // caller's buffers so a concurrent `forget` cannot slip data out (board 5542,
-            // board 2704).
-            self.halt.check()?;
+            // cladefs: re-check halt and pin lease on each piece and before publishing plaintext
+            // into the caller's buffers so a concurrent `forget` or expired pin cannot slip data
+            // out (board 5542, board 2704, board 18895).
+            self.check_live()?;
             if !self.read_cached(extent, at, data).await? {
-                self.halt.check()?;
+                self.check_live()?;
                 self.read_stored(extent, at, data).await?;
             }
-            self.halt.check()?;
+            self.check_live()?;
             scatter(buffers, done, data);
             done += data.len();
             if done == len {
@@ -1089,9 +1093,9 @@ impl OpenCell {
     ) -> Result<()> {
         stats::add(Counter::Reads, 1);
         stats::add(Counter::ReadBytes, data.len() as u64);
-        self.halt.check()?;
+        self.check_live()?;
         self.read_stored(extent, offset, data).await?;
-        self.halt.check()
+        self.check_live()
     }
 
     /// Reads `extent` at `offset` into `data` using already-resident `ExtentCache` slabs when
@@ -1101,7 +1105,7 @@ impl OpenCell {
     pub async fn read_no_fill(&self, extent: ExtentId, offset: u64, data: &mut [u8]) -> Result<()> {
         stats::add(Counter::Reads, 1);
         stats::add(Counter::ReadBytes, data.len() as u64);
-        self.halt.check()?;
+        self.check_live()?;
         if let Some((_, false)) = self.local.extent(extent).map_err(errno)? {
             let end = offset.checked_add(data.len() as u64).ok_or(Errno::EINVAL)?;
             if end > Self::MAX_EXTENT {
@@ -1110,12 +1114,12 @@ impl OpenCell {
             if let Some(arena) = self.arenas.of(extent)
                 && self.host.cache().try_read_present(arena, extent, offset, data)?
             {
-                self.halt.check()?;
+                self.check_live()?;
                 return Ok(());
             }
         }
         self.read_stored(extent, offset, data).await?;
-        self.halt.check()
+        self.check_live()
     }
 
     /// cladefs: reads `extent`'s bytes at `offset` from the extent cache, if it is sealed: which
@@ -1123,7 +1127,7 @@ impl OpenCell {
     /// by any open cell or fork before (TASK-32). Returns whether it read them: not an open
     /// extent's, nor one the open cell doesn't hold.
     async fn read_cached(&self, extent: ExtentId, offset: u64, data: &mut [u8]) -> Result<bool> {
-        self.halt.check()?;
+        self.check_live()?;
         if self.arenas.own().is_none() {
             return Ok(false);
         }
@@ -1144,7 +1148,7 @@ impl OpenCell {
         let cached = self.cached(extent, len).await?;
         match cached.read(offset, bytes).await {
             Ok(()) => {
-                self.halt.check()?;
+                self.check_live()?;
                 Ok(true)
             }
             // A revoked or halted cell must never fall back to `read_stored` (board 5542,
@@ -1152,7 +1156,7 @@ impl OpenCell {
             Err(Errno::EACCES) => Err(Errno::EACCES),
             // Freed meanwhile, or its page-in failed: as the open cell says.
             Err(errno) => {
-                self.halt.check()?;
+                self.check_live()?;
                 log::debug!("cladefs: reading {extent:?} at {offset} from the cache: {errno:?}");
                 Ok(false)
             }
@@ -1324,7 +1328,7 @@ impl OpenCell {
         if self.closed {
             return Err(Errno::EBADF);
         }
-        self.halt.check()?;
+        self.check_live()?;
         let access = self.access();
         match what {
             Changing::Contents => access.may_write(),
@@ -1366,24 +1370,20 @@ impl OpenCell {
         Ok(())
     }
 
-    /// Returns whether guest `fsync` commits on this open cell wait for durable EBS/PVC local
-    /// flush + `Record::wal` volume attachment (`Fsync::Wal`, boards 16717, 17308) rather than
-    /// completing asynchronously as `Ordered`.
+    /// Returns whether guest `fsync` commits on this open cell wait for the distributed Peer WAL
+    /// (`Fsync::Wal`) rather than completing asynchronously as `Ordered`.
     pub fn waits_for_wal(&self) -> bool {
         self.uploader.as_ref().is_some_and(|uploader| uploader.waits_for_wal())
     }
 
-    /// Whether its host's `DrainMode::Wal` shutdown leaves what it hasn't uploaded on its durable
-    /// volume rather than upload it (`local_cell::upload::Uploader::wal_drains`, boards 17273,
-    /// 17370): an `Fsync::Wal` cell's, whose head's `Record::wal` fences another host's taking;
-    /// never an `Fsync::Ordered` cell's, which uploads before the drain is done.
-    pub fn wal_drains(&self) -> bool {
-        self.uploader.as_ref().is_some_and(|uploader| uploader.wal_drains())
+    /// The bucket taking behind this live connection, once it has a writer.
+    pub fn writer_epoch(&self) -> Option<u64> {
+        self.uploader.as_ref()?.writer_epoch()
     }
 
-    /// Returns the durable volume UUIDv7 currently recorded on this cell's bucket head, if any.
-    pub fn wal_id(&self) -> Option<[u8; 16]> {
-        self.uploader.as_ref().and_then(|uploader| uploader.wal_id())
+    /// Returns the backup peer currently attached to this cell's bucket head, if any.
+    pub fn wal_peer(&self) -> Option<bucket_cell::layout::WalPeer> {
+        self.uploader.as_ref().and_then(|uploader| uploader.wal_peer())
     }
 
     /// Makes the commits ordered so far uploaded, if the open cell has an uploader; local, if not.
@@ -1422,9 +1422,8 @@ impl OpenCell {
         }
     }
 
-    /// Synchronously clears `<C>head.wal = None` if cold object storage has already acknowledged
-    /// every WAL-durable commit, used by `SyncCell` so another host can immediately take the cell
-    /// without waiting for `Options::wal_detach_idle` (board 16921).
+    /// Synchronously clears `<C>head.wal_peer = None` and drops the backup peer once cold object
+    /// storage has acknowledged every WAL-durable commit (used by `SyncCell`).
     pub fn detach_wal_if_caught_up(
         &self,
     ) -> impl std::future::Future<Output = Result<()>> + Send + use<> {
@@ -1434,14 +1433,6 @@ impl OpenCell {
                 Some(detaching) => detaching.await.map_err(upload_errno),
                 None => Ok(()),
             }
-        }
-    }
-
-    /// Updates the idle grace window for background `<C>head.wal = None` detachment when a
-    /// foreground open adopts a drainer-parked cell (Medium #20).
-    pub fn set_wal_detach_idle(&self, idle: Option<std::time::Duration>) {
-        if let Some(uploader) = &self.uploader {
-            uploader.set_wal_detach_idle(idle);
         }
     }
 
@@ -1707,14 +1698,14 @@ impl OpenCell {
 
     /// The root as of the last commit, empty if none set one (`ROOT`).
     pub fn root(&self) -> Result<Vec<u8>> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.root().map_err(errno)
     }
 
     /// cladefs: returns all live sealed own extents `(ExtentId, len)` of an open ephemeral cell,
     /// for background pre-copy promotion into the bucket (board 14975).
     pub fn ephemeral_live_own(&self) -> Result<Vec<(ExtentId, u64)>, Error> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.ephemeral_live_own().map_err(Error::new)
     }
 
@@ -1722,7 +1713,7 @@ impl OpenCell {
     /// background pre-copy promotion (board 14975). Returns `ENOENT` if the extent was freed
     /// concurrently.
     pub fn read_ephemeral_own(&self, extent: ExtentId, buf: &mut [u8]) -> Result<(), Error> {
-        self.halt.check()?;
+        self.check_live()?;
         self.local.read(extent, 0, buf).map_err(|err| {
             if err.is::<NoExtent>() {
                 Error::new(err.context(Errno::ENOENT))
@@ -1756,6 +1747,8 @@ impl OpenCell {
     /// nothing: what a VM restored from a snapshot at the version may run on, its memory the
     /// version's (TASK-194).
     pub fn holds_what(&self, other: &OpenCell) -> Result<bool> {
+        self.check_live()?;
+        other.check_live()?;
         let held = |local: &LocalCell<HostDir>| -> anyhow::Result<_> {
             Ok((local.root()?, local.extents()?))
         };
@@ -1766,6 +1759,8 @@ impl OpenCell {
     /// #2629): required before an O(1) equal-`Ref` subtree comparison may skip reading leaf
     /// extents in `self`.
     pub fn holds_extents_of(&self, other: &OpenCell) -> Result<bool> {
+        self.check_live()?;
+        other.check_live()?;
         let mine: std::collections::HashSet<(ExtentId, u64)> =
             self.local.extents().map_err(errno)?.into_iter().collect();
         let theirs = other.local.extents().map_err(errno)?;
@@ -1778,6 +1773,8 @@ impl OpenCell {
         version: &crate::read_only::VersionReader,
         exact: bool,
     ) -> Result<bool> {
+        self.check_live()?;
+        version.check_live()?;
         let mine: std::collections::HashSet<_> =
             self.local.extents().map_err(errno)?.into_iter().collect();
         if exact && (mine.len() != version.extents().len() || self.root()? != version.root()?) {
@@ -1791,7 +1788,7 @@ impl OpenCell {
     /// guest's filesystem frozen, a version a snapshot of its VM is taken at (board 14745).
     pub fn is_quiescent(&self) -> Result<bool> {
         // cladefs: not, as far as anyone knows, once a panic went through it (`crate::halt`).
-        self.halt.check()?;
+        self.check_live()?;
         self.local.at_rest().map_err(errno)
     }
 

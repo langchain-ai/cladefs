@@ -87,6 +87,7 @@ mod alloc {
             Self { format, taker }
         }
 
+        #[cfg(test)]
         pub(crate) fn decode(bytes: &[u8]) -> Result<Self, Error> {
             let format: u32 = layout::decode(bytes.get(..4).unwrap_or(bytes))?;
             let format = layout::FORMAT.check(format).map_err(|_| Error::BucketFormat(format))?;
@@ -220,9 +221,9 @@ mod alloc {
         bucket: &impl Bucket,
         number: u16,
         storage: u32,
-    ) -> Result<u64, crate::bucket::Refused> {
+    ) -> Result<u64, Error> {
         assert!(identity::given(number), "bucket number {number} is no bucket's");
-        let format = layout::format_for_storage(storage);
+        let format = layout::format_for_storage(storage)?;
         let bytes = layout::encode(&BlockTaker::of_format(bucket.random_u64(), format));
         loop {
             let block = u64::from(number) * BUCKET_BLOCKS + bucket.random_u64() % BUCKET_BLOCKS;
@@ -237,10 +238,7 @@ mod alloc {
     /// Takes a block of the bucket numbered `number`, `bucket`, that no allocator took, at random, and
     /// returns it.
     #[cfg(test)]
-    pub(super) async fn take(
-        bucket: &impl Bucket,
-        number: u16,
-    ) -> Result<u64, crate::bucket::Refused> {
+    pub(super) async fn take(bucket: &impl Bucket, number: u16) -> Result<u64, Error> {
         take_for_storage(bucket, number, bucket.ratchet().storage()).await
     }
 }
@@ -317,6 +315,7 @@ mod tests {
     fn a_bucket_of_another_format_gives_no_id() {
         futures::executor::block_on(async {
             let bucket = memory();
+            crate::gates::ensure_formatted(&bucket).await.unwrap();
             let other = identity::Identity { format: layout::FORMAT.oldest - 1, number: 3, id: 1 };
             bucket::create(&bucket, layout::IDENTITY, layout::encode(&other)).await.unwrap();
             let refused = Allocator::new().next(&bucket).await;

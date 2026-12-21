@@ -204,7 +204,7 @@ impl Object {
                 len as libc::off_t,
             )
         };
-        #[cfg(target_os = "macos")]
+        #[cfg(all(target_os = "macos", not(madsim)))]
         let punched = {
             let hole = libc::fpunchhole_t {
                 fp_flags: 0,
@@ -215,10 +215,28 @@ impl Object {
             // SAFETY: punches a range of an open descriptor's file, described by `hole`.
             unsafe { libc::fcntl(self.fd.as_raw_fd(), libc::F_PUNCHHOLE, &hole) }
         };
-        if punched != 0 {
-            return Err(io::Error::last_os_error());
+        #[cfg(all(target_os = "macos", madsim))]
+        {
+            // Under madsim on macOS, avoid APFS `F_PUNCHHOLE` B-tree locking on every slab drop;
+            // zeroing in place keeps identical read-back semantics while `Drop` truncates to 0.
+            static ZEROS: [u8; 64 * 1024] = [0u8; 64 * 1024];
+            let mut left = len;
+            let mut at = offset;
+            while left > 0 {
+                let n = (left as usize).min(ZEROS.len());
+                self.write_at(at, &ZEROS[..n])?;
+                at += n as u64;
+                left -= n as u64;
+            }
+            return Ok(());
         }
-        Ok(())
+        #[cfg(not(all(target_os = "macos", madsim)))]
+        {
+            if punched != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        }
     }
 
     /// Queries kernel page-cache residency (`cachestat(2)`, Linux 6.5+) for `[offset, offset + len)`
@@ -343,12 +361,51 @@ fn create() -> io::Result<OwnedFd> {
     Ok(fd)
 }
 
+/// Process-wide pool of spare unlinked arena backing descriptors on macOS under `madsim`
+/// (outside the simulation; avoids 6,000+ APFS file create/unlink syscalls per 30s fuzz run).
+#[cfg(all(target_os = "macos", madsim))]
+fn macos_madsim_pool() -> &'static std::sync::Mutex<Vec<(OwnedFd, OwnedFd)>> {
+    // Pool of spare OS arena descriptors outside the simulation (zero simulated state kept;
+    // descriptors are truncated to 0 bytes on return so every recycled Object starts empty).
+    static POOL: std::sync::OnceLock<std::sync::Mutex<Vec<(OwnedFd, OwnedFd)>>> =
+        std::sync::OnceLock::new();
+    POOL.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(all(target_os = "macos", madsim))]
+impl Drop for Object {
+    fn drop(&mut self) {
+        if std::sync::Arc::strong_count(&self.fd) == 1
+            && std::sync::Arc::strong_count(&self.read_only) == 1
+            // SAFETY: `ftruncate` to 0 clears all bytes/blocks before returning to the spare pool.
+            && unsafe { libc::ftruncate(self.fd.as_raw_fd(), 0) } == 0
+            && let Ok(mut pool) = macos_madsim_pool().lock()
+            && pool.len() < 64
+        {
+            // Replace with dummy cloned FDs? Instead clone into pool only if cheap, or swap via
+            // `Option`? Better: `self.fd` and `self.read_only` are `Arc<OwnedFd>` — recycle by
+            // `Arc::try_unwrap` via a small helper? We can't move out of `&mut self`, so keep
+            // `Object`'s fields directly as `Option`? Actually `try_clone` is a single `dup`,
+            // which is still 10x cheaper than APFS `open+open+unlink`!
+            if let (Ok(rw), Ok(ro)) = (self.fd.try_clone(), self.read_only.try_clone()) {
+                pool.push((rw, ro));
+            }
+        }
+    }
+}
+
 /// Creates an arena's memory object, of no bytes: a file of the process's temporary directory,
 /// 0600, unlinked as soon as it is open, which `pread`, `pwrite` and `F_PUNCHHOLE` serve, as
 /// `shm_open`'s objects serve neither. Its pages are the host's page cache: development only, where
 /// no governed budget is measured (doc-26).
 #[cfg(target_os = "macos")]
 fn create() -> io::Result<(OwnedFd, OwnedFd)> {
+    #[cfg(madsim)]
+    if let Ok(mut pool) = macos_madsim_pool().lock()
+        && let Some(pair) = pool.pop()
+    {
+        return Ok(pair);
+    }
     // An arena's memory, unlinked as made, no file of the host's disk the daemon keeps, as a memfd
     // is: outside the simulation, here and below.
     use std::os::unix::fs::OpenOptionsExt;

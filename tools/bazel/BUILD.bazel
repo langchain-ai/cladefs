@@ -18,13 +18,17 @@ rust_lld_link_dep(
 )
 
 exports_files([
+    "cargo_manifests.bzl",
     "firecracker_seccomp_build.rs",
     "guest_kernel.bzl",
+    "patches/tokio-madsim-determinism.patch",
     "rewind-cov.ld",
     "run_isolated_rust_test.py",
     "run_py_with_rust.sh",
-    "run_tla.sh",
+    "run_spec_model.sh",
     "run_worker_check.sh",
+    "unkernel_kit_lds.py",
+    "wasm_function_names.py",
 ])
 
 # Enables the deterministic madsim simulation build (doc-24, --config=madsim).
@@ -74,6 +78,22 @@ config_setting(
 config_setting(
     name = "fuzz_enabled",
     flag_values = {":fuzz": "true"},
+)
+
+config_setting(
+    name = "fuzz_with_madsim",
+    flag_values = {
+        ":fuzz": "true",
+        ":madsim": "true",
+    },
+)
+
+config_setting(
+    name = "fuzz_without_madsim",
+    flag_values = {
+        ":fuzz": "true",
+        ":madsim": "false",
+    },
 )
 
 config_setting(

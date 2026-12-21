@@ -146,18 +146,8 @@ fn read_after_drop() {
     let runtime =
         UnkernelRuntimeConfig { kernel: artifact("CLADEFS_EXPORT_KERNEL"), ..Default::default() };
     daemon.exports.configure(
-        Serve9pConfig {
-            enabled: true,
-            guest_9pd_bin: artifact("CLADEFS_9PD_BIN"),
-            runtime: runtime.clone(),
-            ..Default::default()
-        },
-        ServeNfsConfig {
-            enabled: true,
-            guest_nfsd_bin: artifact("CLADEFS_NFSD_BIN"),
-            runtime,
-            ..Default::default()
-        },
+        Serve9pConfig { enabled: true, runtime: runtime.clone(), ..Default::default() },
+        ServeNfsConfig { enabled: true, runtime, ..Default::default() },
     );
     let nine = (cell, version, Protocol::NineP);
     let nfs = (cell, version, Protocol::Nfs4);
@@ -184,7 +174,7 @@ fn read_after_drop() {
     drop(n);
     control(async {
         let released = async {
-            while !bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+            while !bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         };

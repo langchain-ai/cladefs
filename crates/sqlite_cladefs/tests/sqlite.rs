@@ -596,3 +596,324 @@ fn forks_see_commits_under_exclusive_locking_and_synchronous_off() {
         }
     });
 }
+
+/// End-to-end daemon regression test (board 19195): reopen a populated daemon-backed SQLite
+/// database so its initial pages are demand-faulted as `MAP_PRIVATE` arena mappings
+/// (`SqliteStage::inner.backed`), then drive >64 distinct flushes overwriting those pages so
+/// `cladefsd`'s `reclaim_dying_safely` sends real `STAGE_REMAP(Private::Keep, [Anew::Map])`
+/// notifications while back-to-back async `Ordered` commits proceed. Verifies zero silent
+/// corruption both live through `PRAGMA mmap_size` and after reopening.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[test]
+fn daemon_reclaim_remap_preserves_live_sqlite_writes() {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let sock_dir = tempfile::tempdir().unwrap();
+    let cell_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let cell_dir = cell_root.path().join("sqlite-reclaim");
+
+    let host = cladefs::Host::new();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.bucket.url = Some("memory:///sqlite-daemon-reclaim-remap".to_owned());
+    cfg.daemon.token = Some(1);
+    host.configure(&cfg).unwrap();
+    let daemon = cladefs::cladefsd::Daemon::with_host(host);
+    let socket = sock_dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = Arc::clone(&daemon);
+    std::thread::spawn(move || serving.serve(listener));
+
+    let open_db = |vfs_name: &str| {
+        let db = sqlite_cladefs::daemon::open(
+            &socket,
+            &cell_dir,
+            256 << 20,
+            64 << 20,
+            Options::default(),
+        )
+        .unwrap();
+        let reg = register(vfs_name, db.clone()).unwrap();
+        let conn =
+            Connection::open_with_flags_and_vfs("main.db", OpenFlags::default(), vfs_name).unwrap();
+        conn.execute_batch("PRAGMA mmap_size = 1073741824").unwrap();
+        (db, reg, conn)
+    };
+
+    // 1. Populate initial rows across many 4 KiB pages and close so they seal into arena extents.
+    let mut expected = BTreeMap::new();
+    {
+        let (db, _reg, conn) = open_db("cladefs-daemon-reclaim-init");
+        conn.execute_batch("CREATE TABLE t (k INTEGER PRIMARY KEY, v BLOB)").unwrap();
+        let tx = conn.unchecked_transaction().unwrap();
+        for k in 0..64i64 {
+            let v = vec![(k as u8).wrapping_add(1); 3500];
+            tx.execute("INSERT INTO t VALUES (?1, ?2)", params![k, v]).unwrap();
+            expected.insert(k, v);
+        }
+        tx.commit().unwrap();
+        drop(conn);
+        db.close().unwrap();
+    }
+
+    // 2. Reopen and read every row through mmap so all initial database pages are demand-faulted
+    //    into `SqliteStage::inner.backed` (arena-backed).
+    {
+        let (db, _reg, conn) = open_db("cladefs-daemon-reclaim-run");
+        assert_eq!(rows(&conn), expected);
+        assert!(db.fetched() > 0, "expected mmap xFetch reads to fault initial pages");
+
+        // 3. Drive >64 distinct flushes (> DYING_KEPT = 64) by pacing commits past
+        //    `COALESCE_WINDOW` (5 ms), and on every round fire rapid back-to-back async `Ordered`
+        //    commits overwriting all initial rows while `reclaim_dying_safely` sends real
+        //    `STAGE_REMAP(Private::Keep)` notifications for the retired initial extents.
+        for round in 1..=90i64 {
+            // Burst 4 rapid transactions back-to-back so async commits sit queued in `BlockQueue`
+            // while `run_flusher` flushes earlier batches and triggers `reclaim_dying_safely`.
+            for step in 0..4i64 {
+                let key = (round * 7 + step * 13) % 64;
+                let v = vec![(round as u8).wrapping_mul(3).wrapping_add(step as u8 + 5); 3500];
+                conn.execute("UPDATE t SET v = ?2 WHERE k = ?1", params![key, v]).unwrap();
+                expected.insert(key, v);
+            }
+            // Let `run_flusher`'s 5 ms coalesce window flush and advance dying-extent count, then
+            // immediately issue another async update to the same key so `WindowMem` moves ahead
+            // of the batch currently being flushed/reclaimed.
+            std::thread::sleep(Duration::from_millis(7));
+            let key = (round * 7) % 64;
+            let v = vec![(round as u8).wrapping_mul(11).wrapping_add(17); 3500];
+            conn.execute("UPDATE t SET v = ?2 WHERE k = ?1", params![key, v]).unwrap();
+            expected.insert(key, v);
+        }
+
+        // Also exercise a shrinking VACUUM (triggers `DaemonBlock::truncate`) followed by more
+        // updates and flushes.
+        conn.execute("DELETE FROM t WHERE k >= 32", []).unwrap();
+        expected.retain(|&k, _| k < 32);
+        conn.execute_batch("VACUUM").unwrap();
+        for round in 91..=110i64 {
+            let key = round % 32;
+            let v = vec![round as u8; 3500];
+            conn.execute("UPDATE t SET v = ?2 WHERE k = ?1", params![key, v]).unwrap();
+            expected.insert(key, v);
+            std::thread::sleep(Duration::from_millis(8));
+        }
+
+        assert_eq!(integrity(&conn), "ok");
+        assert_eq!(rows(&conn), expected);
+        drop(conn);
+        db.close().unwrap();
+    }
+
+    // 4. Reopen once more to confirm on-disk durability matches live window state.
+    {
+        let (db, _reg, conn) = open_db("cladefs-daemon-reclaim-verify");
+        assert_eq!(integrity(&conn), "ok");
+        assert_eq!(rows(&conn), expected);
+        drop(conn);
+        db.close().unwrap();
+    }
+}
+
+/// Regression test (board 19196): `DaemonBlock::truncate` followed by sparse growth before `sync()`
+/// must never resurrect pre-truncate bytes—neither live in `WindowMem` (via stale `committed_size`
+/// faulting old daemon pages) nor on disk after reopen (via missing intermediate shrink/discard in
+/// `sync()`). Covers block-aligned truncates, sub-block / sub-host-page truncates, grow-via-truncate
+/// from zero, and partial host-page writes inside the truncated range.
+#[cfg(all(target_os = "linux", not(madsim)))]
+#[test]
+fn daemon_truncate_then_sparse_growth_zeroes_unmapped_blocks() {
+    use std::os::unix::net::UnixListener;
+
+    let sock_dir = tempfile::tempdir().unwrap();
+    let cell_root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+
+    let host = cladefs::Host::new();
+    let mut cfg = cladefs::config::Config::default();
+    cfg.bucket.url = Some("memory:///sqlite-daemon-truncate-sparse-growth".to_owned());
+    cfg.daemon.token = Some(1);
+    host.configure(&cfg).unwrap();
+    let daemon = cladefs::cladefsd::Daemon::with_host(host);
+    let socket = sock_dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let serving = Arc::clone(&daemon);
+    std::thread::spawn(move || serving.serve(listener));
+
+    let open_db = |cell_dir: &std::path::Path| {
+        sqlite_cladefs::daemon::open(&socket, cell_dir, 64 << 20, 16 << 20, Options::default())
+            .unwrap()
+    };
+    let read_exact = |db: &Database, offset: u64, len: usize| -> Vec<u8> {
+        let mut buf = vec![0xEEu8; len];
+        let n = db.read(offset, &mut buf).unwrap();
+        assert_eq!(n, len, "short read at offset {offset}");
+        buf
+    };
+
+    // Case 1: Block-aligned truncate (4096) on unmapped blocks followed by sparse write at 12288
+    // without an intermediate sync.
+    {
+        let cell_dir = cell_root.path().join("case-block-aligned");
+        let block0 = vec![0xAAu8; 4096];
+        let block1 = vec![0xBBu8; 4096];
+        let block2 = vec![0xCCu8; 4096];
+        let block3 = vec![0xDDu8; 4096];
+        {
+            let db = open_db(&cell_dir);
+            db.write(0, &block0).unwrap();
+            db.write(4096, &block1).unwrap();
+            db.write(8192, &block2).unwrap();
+            db.write(12288, &block3).unwrap();
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen so blocks 0..4 start completely unmapped.
+        {
+            let db = open_db(&cell_dir);
+            db.truncate(4096).unwrap();
+            db.write(12288, b"NEW").unwrap();
+            assert_eq!(db.size().unwrap(), 12291);
+            assert_eq!(read_exact(&db, 0, 4096), block0);
+            assert_eq!(
+                read_exact(&db, 4096, 8192),
+                vec![0u8; 8192],
+                "live read after truncate(4096) + sparse write(12288) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 12288, 3), b"NEW");
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen again to verify the daemon persisted zeros across 4096..12288.
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 12291);
+            assert_eq!(read_exact(&db, 0, 4096), block0);
+            assert_eq!(
+                read_exact(&db, 4096, 8192),
+                vec![0u8; 8192],
+                "reopened read after truncate(4096) + sparse write(12288) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 12288, 3), b"NEW");
+            db.close().unwrap();
+        }
+    }
+
+    // Case 2: Sub-block / sub-host-page truncate (2000) on unmapped blocks followed by sparse
+    // write at 8192 without an intermediate sync.
+    {
+        let cell_dir = cell_root.path().join("case-sub-block");
+        let block0 = vec![0x11u8; 4096];
+        let block1 = vec![0x22u8; 4096];
+        let block2 = vec![0x33u8; 4096];
+        let block3 = vec![0x44u8; 4096];
+        {
+            let db = open_db(&cell_dir);
+            db.write(0, &block0).unwrap();
+            db.write(4096, &block1).unwrap();
+            db.write(8192, &block2).unwrap();
+            db.write(12288, &block3).unwrap();
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen so block 0..4 start completely unmapped.
+        {
+            let db = open_db(&cell_dir);
+            db.truncate(2000).unwrap();
+            db.write(8192, b"NEW").unwrap();
+            assert_eq!(db.size().unwrap(), 8195);
+            assert_eq!(
+                read_exact(&db, 0, 2000),
+                vec![0x11u8; 2000],
+                "live prefix 0..2000 before sub-block truncate must be preserved"
+            );
+            assert_eq!(
+                read_exact(&db, 2000, 6192),
+                vec![0u8; 6192],
+                "live read of 2000..8192 after sub-block truncate(2000) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 8192, 3), b"NEW");
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen again to verify on-disk state.
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 8195);
+            assert_eq!(
+                read_exact(&db, 0, 2000),
+                vec![0x11u8; 2000],
+                "reopened prefix 0..2000 before sub-block truncate must be preserved"
+            );
+            assert_eq!(
+                read_exact(&db, 2000, 6192),
+                vec![0u8; 6192],
+                "reopened read of 2000..8192 after sub-block truncate(2000) resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 8192, 3), b"NEW");
+            db.close().unwrap();
+        }
+    }
+
+    // Case 3: Truncate to 0 then grow via truncate (no write), plus partial host-page write
+    // inside the previously-committed truncated range.
+    {
+        let cell_dir = cell_root.path().join("case-partial-hp-and-grow-truncate");
+        let host_ps = cladefs::pages::page_size();
+        let initial = vec![0x5Au8; (4 * host_ps) as usize];
+        {
+            let db = open_db(&cell_dir);
+            db.write(0, &initial).unwrap();
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen, shrink to `host_ps`, then do a partial host-page write at `2 * host_ps + 128`.
+        {
+            let db = open_db(&cell_dir);
+            db.truncate(host_ps).unwrap();
+            db.write(2 * host_ps + 128, b"PARTIAL").unwrap();
+            assert_eq!(db.size().unwrap(), 2 * host_ps + 135);
+            assert_eq!(read_exact(&db, 0, host_ps as usize), vec![0x5Au8; host_ps as usize]);
+            assert_eq!(
+                read_exact(&db, host_ps, (host_ps + 128) as usize),
+                vec![0u8; (host_ps + 128) as usize],
+                "live partial host-page write inside truncated range resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 2 * host_ps + 128, 7), b"PARTIAL");
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        // Reopen, verify, then truncate to 0 and grow via truncate to `3 * host_ps`.
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 2 * host_ps + 135);
+            assert_eq!(read_exact(&db, 0, host_ps as usize), vec![0x5Au8; host_ps as usize]);
+            assert_eq!(
+                read_exact(&db, host_ps, (host_ps + 128) as usize),
+                vec![0u8; (host_ps + 128) as usize],
+                "reopened partial host-page write inside truncated range resurrected stale bytes"
+            );
+            assert_eq!(read_exact(&db, 2 * host_ps + 128, 7), b"PARTIAL");
+
+            db.truncate(0).unwrap();
+            db.truncate(3 * host_ps).unwrap();
+            assert_eq!(db.size().unwrap(), 3 * host_ps);
+            assert_eq!(
+                read_exact(&db, 0, (3 * host_ps) as usize),
+                vec![0u8; (3 * host_ps) as usize],
+                "live grow-via-truncate after truncate(0) resurrected stale bytes"
+            );
+            db.sync().unwrap();
+            db.close().unwrap();
+        }
+        {
+            let db = open_db(&cell_dir);
+            assert_eq!(db.size().unwrap(), 3 * host_ps);
+            assert_eq!(
+                read_exact(&db, 0, (3 * host_ps) as usize),
+                vec![0u8; (3 * host_ps) as usize],
+                "reopened grow-via-truncate after truncate(0) resurrected stale bytes"
+            );
+            db.close().unwrap();
+        }
+    }
+}

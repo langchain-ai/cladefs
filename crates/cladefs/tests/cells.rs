@@ -104,9 +104,8 @@ fn read(client: &CellClient, extent: ExtentId, len: usize) -> Vec<u8> {
 
 /// A prefix of this test's own in the S3 bucket `CLADEFS_S3_URL` names, and its URL: an empty
 /// bucket, as the file twins' tempdirs are, which a new deployment formats at the current gates.
-/// The bucket runs share holds other tests' objects, and a non-empty bucket without `formats` is
-/// a pre-ratchet one, pinned to the oldest storage gate (bucket_cell::gates::format_for_host), whose
-/// disk cells are refused (board 16092). Each such URL is appended to the file
+/// The bucket runs share holds other tests' objects, and a non-empty bucket without gates is
+/// refused as pre-ratchet (board 16092). Each such URL is appended to the file
 /// `CLADEFS_S3_URLS` names, if it names one, for scripts/test-rustfs.sh's collector to visit.
 fn s3_url() -> String {
     use std::io::Write as _;
@@ -155,7 +154,8 @@ async fn forks_and_takes_cells_in(url: &str) {
     parent.commit(Some(b"root")).unwrap();
     drop(parent);
 
-    let child = cell_once_closed(&daemon, &["fork", &parent_str]);
+    let version = cell_once_closed(&daemon, &["version", &parent_str]);
+    let child = cell(&daemon, &["fork", &parent_str, &version]);
     let child_cell: CellId = child.parse().unwrap();
     let forked = CellClient::connect_cell(&daemon.vms, child_cell).unwrap();
     assert_eq!(forked.cell(), child_cell.id);

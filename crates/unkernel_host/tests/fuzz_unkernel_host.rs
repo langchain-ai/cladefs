@@ -3,8 +3,8 @@
 // found in the LICENSE file.
 
 //! Coverage-guided fuzz tests for `unkernel_host` guest/host trust boundaries:
-//! - CPIO archive builder & initrd concatenation (`cpio`), `w2c` framed vsock packet decoder,
-//!   and DAX command-line / alignment helpers (`dax`)
+//! - `w2c` framed vsock packet decoder, and DAX command-line / alignment helpers (`dax`) (the
+//!   initrd's CPIO builder went with the initrd: a fused guest has none)
 //! - Virtio-vsock header decoding and `VsockHost` stateful packet machine (`vsock`)
 //! - Untrusted guest Wasm linear-memory parsers: `RamSlice`, `ShmHost`, and `ShmSlotPool` (`wasi`, `shm`)
 //! - Memory64 DAX dirty-page tracking and commit coalescing (`dax::dirty`)
@@ -16,7 +16,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use fuzz_engine::{FuzzConfig, InputCursor};
-use unkernel_host::cpio::{CpioBuilder, concat_initrd};
 use unkernel_host::dax::dirty::{DirtyCommit, DirtyPages, DirtyReport};
 use unkernel_host::dax::{DAX_PAGE_SIZE, DaxMemoryLayout, align_up, apply_dax_mem_limit};
 use unkernel_host::shm::{
@@ -86,31 +85,8 @@ fn fuzz_cpio_w2c_framing_and_dax_cmdline() {
             assert!(frame.len() >= VSOCK_HEADER_SIZE);
         }
 
-        // 2. CPIO builder path normalization, archive framing, and initrd concatenation.
+        // 2. DAX cmdline memory-limit parser and align_up helper.
         let mut c = InputCursor::new(input);
-        let mut builder = CpioBuilder::new();
-        let entries = c.usize_below(8);
-        for _ in 0..entries {
-            let is_dir = c.bool();
-            let mode = c.u32();
-            let path_bytes = c.bytes(96);
-            let path = String::from_utf8_lossy(path_bytes);
-            if is_dir {
-                let _ = builder.add_dir(&path, mode);
-            } else {
-                let body = c.bytes(256);
-                let _ = builder.add_file(&path, mode, body);
-            }
-        }
-        let archive = builder.finish();
-        assert!(archive.len().is_multiple_of(4), "CPIO archive must be 4-byte aligned");
-        assert!(archive.starts_with(b"070701"), "CPIO archive must start with newc magic");
-
-        let overlay = c.bytes(128);
-        let joined = concat_initrd(&archive, overlay);
-        assert!(joined.len() >= archive.len().saturating_add(overlay.len()));
-
-        // 3. DAX cmdline memory-limit parser and align_up helper.
         let ram_bytes = c.u64();
         let align = c.u64().max(1);
         let _ = align_up(ram_bytes, align);

@@ -14,6 +14,7 @@ host = [
     "serde",
     "serde_json",
     "tokio",
+    "rusqlite/load_extension",
 ]
 guest = ["serde_json"]
 
@@ -42,3 +43,7 @@ extent_keys = { path = "../../../crates/extent_keys", optional = true }
 # and the proxy a soak degrades its bucket through, in front of RustFS (TASK-330.4, board 15000).
 bucket_cell = { path = "../../../crates/bucket_cell", optional = true, features = ["testing"] }
 tokio = { version = "1", optional = true, features = ["rt", "time", "net", "sync", "macros"] }
+# cladefs's SQLite workloads (sqlite-xfs-dax-disk), which the host runs through the SQLite extension
+# it loads, and the guest on XFS: one SQLite, rusqlite's bundled, on both.
+sqlite_workloads = { path = "../../../crates/sqlite_workloads" }
+rusqlite = { version = "0.41.1", features = ["bundled"] }

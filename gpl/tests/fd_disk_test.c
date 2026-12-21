@@ -10,10 +10,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include "gpl/unkernel/unikernel/include/unkernel_w2c.h"
 
-#define KW_EIO 5
-#define KW_EROFS 30
 
 static int syncs, full_syncs;
 
@@ -33,7 +30,8 @@ static int counted_fcntl(int fd, int cmd, ...) {
 #define fcntl counted_fcntl
 #endif
 #define fsync(fd) (interrupt_first(&syncs) ? -1 : fsync(fd))
-#include "gpl/unkernel/unikernel/include/unkernel_fd_disk.h"
+/* The disk itself, compiled here, so that the barriers above stand in for the real ones. */
+#include "gpl/host/fd_disk.c"
 #undef fsync
 #undef fcntl
 
@@ -49,11 +47,10 @@ int main(void) {
 	CHECK(image != NULL);
 	int fd = fileno(image);
 	CHECK(ftruncate(fd, 512) == 0);
-	struct fd_disk disks[KW_W2C_MAX_DISKS];
-	kw_w2c_blk_ops_t ops[KW_W2C_MAX_DISKS];
-	size_t count = 0;
-	CHECK(add_fd_disk(disks, ops, &count, fd, 0, 0) == 0);
-	CHECK(add_fd_disk(disks, ops, &count, fd, 1, 0) == 0);
+	struct fd_disk disks[3];
+	kw_w2c_blk_ops_t ops[3];
+	CHECK(fd_disk_open(&disks[0], &ops[0], fd, false, false) == 0);
+	CHECK(fd_disk_open(&disks[1], &ops[1], fd, true, false) == 0);
 	uint8_t byte = 42;
 	CHECK(ops[1].flush(ops[1].ctx) == 0);
 	CHECK(ops[1].write(ops[1].ctx, 0, &byte, 1) == -KW_EROFS);
@@ -79,7 +76,7 @@ int main(void) {
 	CHECK(syncs + full_syncs == 3);
 
 	// Failure belongs to this attachment only.
-	CHECK(add_fd_disk(disks, ops, &count, fd, 0, 0) == 0);
+	CHECK(fd_disk_open(&disks[2], &ops[2], fd, false, false) == 0);
 	CHECK(ops[2].write(ops[2].ctx, 0, &byte, 1) == 0);
 	CHECK(ops[2].flush(ops[2].ctx) == 0);
 	CHECK(fclose(image) == 0);

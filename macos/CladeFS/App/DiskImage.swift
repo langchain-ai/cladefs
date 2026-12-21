@@ -5,36 +5,25 @@
 import AppKit
 import SwiftUI
 
-enum DiskImageFormat: String, CaseIterable {
-    case ext4
-    case xfs = "XFS"
-    case fat32 = "FAT32"
-    case exfat = "exFAT"
-    case ntfs = "NTFS"
+/// A new XFS disk image: the embedded XFS seed grown in the fused guest to the image's size
+/// (`cladefs_fskit_make_xfs`), never `mkfs`. CladeFS makes and mounts XFS only.
+enum XfsImage {
+    /// The seed's size (`XFS_SEED_MIN_BYTES`).
+    static let minimumMiB: UInt64 = 300
+    /// The largest XFS the seed grows to (`XFS_SEED_MAX_BYTES`, 64 GiB).
+    static let maximumMiB: UInt64 = 64 * 1024
 
-    var minimumMiB: UInt64 {
-        switch self {
-        case .ext4, .fat32, .exfat, .ntfs: 64
-        case .xfs: 300
-        }
-    }
-
-    var requirements: String {
-        if self == .fat32 { return "Uses the macOS FAT32 formatter." }
-        return "Downloads verified Linux tools on first use, then works offline."
-    }
-
-    func create(at destination: URL, sizeMiB: UInt64, cache: URL? = nil) throws {
-        guard (minimumMiB...1_048_576).contains(sizeMiB) else {
-            throw SetupError("Choose a size between \(minimumMiB) MiB and 1 TiB.")
+    static func create(at destination: URL, sizeMiB: UInt64) throws {
+        guard (minimumMiB...maximumMiB).contains(sizeMiB) else {
+            throw SetupError("Choose a size between \(minimumMiB) MiB and \(maximumMiB / 1024) GiB.")
         }
         let fm = FileManager.default
         guard !fm.fileExists(atPath: destination.path) else {
             throw SetupError("An item with this name already exists. Choose a new name.")
         }
-        // Format only a fresh sparse file. Publishing with RENAME_EXCL protects a file that
-        // appeared while the formatter was running, even after the Save sheet closed.
-        let work = destination.deletingLastPathComponent().appendingPathComponent(".mkfs-\(UUID())")
+        // Make the XFS only on a fresh sparse file. Publishing with RENAME_EXCL protects a file
+        // that appeared while the guest was growing it, even after the Save sheet closed.
+        let work = destination.deletingLastPathComponent().appendingPathComponent(".mkxfs-\(UUID())")
         try fm.createDirectory(at: work, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         defer {
             do { try fm.removeItem(at: work) }
@@ -47,38 +36,15 @@ enum DiskImageFormat: String, CaseIterable {
         try file.truncate(atOffset: sizeMiB << 20)
         try file.close()
 
-        switch self {
-        case .fat32:
-            let tool = SetupCommand(executable: URL(fileURLWithPath: "/sbin/newfs_msdos"),
-                                    environment: ProcessInfo.processInfo.environment)
-            try tool.run(["-F", "32", "-S", "512", "-s", String(sizeMiB * 2048),
-                          "-o", "0", "-u", "63", "-h", "255", image.path], "Couldn’t format the FAT32 image.")
-        case .ext4: try formatInGuest(image, .ext4, cache)
-        case .xfs: try formatInGuest(image, .xfs, cache)
-        case .exfat: try formatInGuest(image, .exfat, cache)
-        case .ntfs: try formatInGuest(image, .ntfs, cache)
+        // Returns once the grown XFS is unmounted and flushed to the temporary image.
+        let kernel = try locateBundledFusedGuest()
+        var error = [CChar](repeating: 0, count: 4096)
+        let rc = image.path.withCString { i in
+            kernel.withCString { k in cladefs_fskit_make_xfs(i, k, &error, error.count) }
         }
+        guard rc == 0 else { throw SetupError("Couldn’t make the XFS image. \(String(cString: error))") }
         guard renamex_np(image.path, destination.path, UInt32(RENAME_EXCL)) == 0 else {
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno), userInfo: [NSFilePathErrorKey: destination.path])
-        }
-    }
-
-    // The guest mounts the new filesystem after mkfs. Publish only after its
-    // clean shutdown has committed all writes to the temporary image.
-    private func formatInGuest(_ image: URL, _ tool: GuestTools.Tool, _ cache: URL?) throws {
-        let paths = try locateBundledUnkernelArtifacts()
-        try GuestTools(cache: cache).withTree(tool: tool, guest: paths.lisafsd) { tree in
-            var error = [CChar](repeating: 0, count: 4096)
-            let volume = paths.kernel.withCString { k in
-                tree.withCString { g in
-                    var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, memory_mib: 256, read_only: false)
-                    return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
-                }
-            }
-            guard let volume else { throw SetupError("Couldn’t format \(rawValue). \(String(cString: error))") }
-            guard cladefs_fskit_unmount(volume) == 0 else {
-                throw SetupError("Couldn’t finish writing the \(rawValue) image.")
-            }
         }
     }
 }
@@ -86,7 +52,6 @@ enum DiskImageFormat: String, CaseIterable {
 struct NewDiskImageView: View {
     let model: CladeFSModel
     let actions: WindowActions
-    @State private var format: DiskImageFormat = .ext4
     @State private var amount = "4"
     @State private var unit: UInt64 = 1024
     @State private var mount = true
@@ -95,17 +60,15 @@ struct NewDiskImageView: View {
     @State private var saved: URL?
 
     private var sizeMiB: UInt64? {
-        guard let size = UInt64(amount), size <= 1_048_576 / unit,
-              size * unit >= format.minimumMiB else { return nil }
+        guard let size = UInt64(amount), size <= XfsImage.maximumMiB / unit,
+              size * unit >= XfsImage.minimumMiB else { return nil }
         return size * unit
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Form {
-                Picker("Format", selection: $format) {
-                    ForEach(DiskImageFormat.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }
+                LabeledContent("Format", value: "XFS")
                 HStack {
                     TextField("Size", text: $amount)
                     Picker("Unit", selection: $unit) {
@@ -118,7 +81,7 @@ struct NewDiskImageView: View {
             .formStyle(.grouped)
             .frame(height: 166)
             .disabled(busy || saved != nil)
-            Text(sizeMiB == nil ? "Enter a whole number between \(format.minimumMiB) MiB and 1 TiB." : format.requirements)
+            Text(sizeMiB == nil ? "Enter a whole number between \(XfsImage.minimumMiB) MiB and \(XfsImage.maximumMiB / 1024) GiB." : "Grows CladeFS’s built-in XFS to the size you choose.")
                 .foregroundStyle(.secondary)
             if let errorMessage { Text(errorMessage).foregroundStyle(.red).textSelection(.enabled) }
             HStack {
@@ -151,7 +114,6 @@ struct NewDiskImageView: View {
             guard response == .OK, let url = panel.url else { return }
             busy = true
             errorMessage = nil
-            let selected = format
             window.standardWindowButton(.closeButton)?.isEnabled = false
             Task {
                 defer {
@@ -160,7 +122,7 @@ struct NewDiskImageView: View {
                 }
                 do {
                     try await Task.detached(priority: .userInitiated) {
-                        try selected.create(at: url, sizeMiB: sizeMiB)
+                        try XfsImage.create(at: url, sizeMiB: sizeMiB)
                     }.value
                     saved = url
                     if mount {

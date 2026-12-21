@@ -27,10 +27,10 @@
          let flipped = self.mapped.swap(mapped, Ordering::Relaxed) != mapped;
 --- a/crates/cladefs_core/src/dax.rs
 +++ b/crates/cladefs_core/src/dax.rs
-@@ -1678,11 +1678,9 @@ impl Window {
-         source_offset: u64,
-         private: Private,
-     ) -> (Vec<PartSlab>, Vec<Arc<dyn Source>>) {
+@@ -1945,11 +1945,9 @@ impl Window {
+         if state.mapping_count_after_replace(span, true) > state.max_mappings {
+             return Err(Errno::ENOMEM);
+         }
 -        // Whether the window mapped it before, whatever of it this replaces: the guest's MAP of
 -        // an extent over its own range tells it nothing (TASK-602).
 -        let first = !state.by_source.contains_key(&source_identity(source));

@@ -13,11 +13,9 @@ from pathlib import Path
 CRATES = Path(__file__).resolve().parent.parent.parent / "crates"
 # A crate's name as Rust code says it: what cladefs's own are named.
 UNDERSCORED = re.compile(r"[a-z][a-z0-9_]*")
-# cladefs's own crates named before the convention, until board 14600 renames them. None is added:
-# one renamed leaves the list.
-HYPHENATED = {
-    "cladefs-examples", "libmachine-agent", "libmachine-firecracker",
-}
+# Legacy hyphenated allowlist (now empty after board 14600 renamed the last three crates).
+# No crate may be added here.
+HYPHENATED = set()
 
 
 def crates():
