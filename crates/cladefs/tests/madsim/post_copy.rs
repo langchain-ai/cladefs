@@ -1774,7 +1774,24 @@ async fn late_abort_does_not_fence_a_reopened_source_writer() {
         g.close();
     });
     live_rx.await.unwrap();
-    let swaps_live_a = head::get(&*bucket, id_a).await.unwrap().unwrap().swaps;
+    // Reopening a quiesced Peer WAL cell starts asynchronous recovery cleanup
+    // (`PeerWalReplicator::start_recovery_cleanup`) that clears the predecessor's
+    // `wal_peer` (epoch < current writer epoch) once `sync_cell` lands cold ack.
+    // Wait for that predecessor cleanup to settle before snapshotting `swaps_live_a`
+    // so only `abort_cell_handover` could bump `<C>head` during the abort window.
+    let settle_deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    let swaps_live_a = loop {
+        let h = head::get(&*bucket, id_a).await.unwrap().unwrap();
+        if h.wal_peer.as_ref().is_none_or(|p| p.epoch == h.epoch) {
+            break h.swaps;
+        }
+        assert!(
+            madsim::time::Instant::now() < settle_deadline,
+            "reopened cell_a did not clear predecessor wal_peer: {:?}",
+            h.wal_peer
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    };
     let plan_a_late = plan_a.clone();
     mgr.spawn(async move {
         let req = AbortCellHandoverRequest { plan: Some(plan_a_late) };
