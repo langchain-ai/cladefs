@@ -31,7 +31,7 @@ use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::cell::Kind;
 use bucket_cell::fetch::Priority;
 use bucket_cell::keys::RingHold;
-use bucket_cell::layout::{CellId, Chain, Origin};
+use bucket_cell::layout::{CellId, Chain, Keys as _, Origin};
 use bucket_cell::lifecycle::{self, PromoteKeys, Promoted};
 use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::Errno;
@@ -397,6 +397,37 @@ async fn check_storage_gate(
     Ok(())
 }
 
+/// Wraps `objects.segment` so that when `Writer::upload_pregranted` reads the framed segment body
+/// (under its pregranted upload budget slot, and off async workers via `read_body_for_upload`), it
+/// best-effort seeds `cache` at the exact bucket segment key (`writer.paths().segment(...)`).
+/// Matches `local_cell::upload::gather` so `DropCell` + `ForkVersion` on the same host hits
+/// `PartCache` instead of re-fetching promoted segments from object storage.
+fn seed_segment_in_cache(
+    mut objects: bucket_cell::writer::Objects,
+    writer: &Writer<ObjectBucket>,
+    cache: Option<Arc<bucket_cell::cache::Cache>>,
+) -> bucket_cell::writer::Objects {
+    let Some(cache) = cache else {
+        return objects;
+    };
+    let seg_key = writer.paths().segment(writer.cell(), objects.footer.segment, writer.epoch());
+    let inner = objects.segment;
+    objects.segment = bucket_cell::writer::Body::new_async(inner.len(), move || {
+        let inner = inner.clone();
+        let cache = Arc::clone(&cache);
+        let seg_key = seg_key.clone();
+        async move {
+            let bytes = inner.read().await?;
+            // Best-effort PartCache warm-up: cache disk errors must never fail cell promotion.
+            if let Err(err) = cache.keep_framed_object(&seg_key, &bytes).await {
+                log::debug!("cladefsd: seeding part-cache for promoted segment {seg_key}: {err}");
+            }
+            Ok(bytes)
+        }
+    });
+    objects
+}
+
 /// Conservative upload-budget reservation for one staged promotion segment: accounts for raw
 /// extents, segment footer metadata (extents, frees, spent set, root, framing overhead), and the
 /// 3x concurrent memory peak during encrypted framing (`extent_frame::pack_parts` + output copy;
@@ -655,13 +686,14 @@ async fn precopy_round(
             }
         }
         if !batch.is_empty() && !*active.stop.borrow() {
-            upload_continued_batch(active, &writer, batch, slot).await?;
+            upload_continued_batch(daemon, active, &writer, batch, slot).await?;
         }
     }
     Ok(())
 }
 
 async fn upload_continued_batch(
+    daemon: &Daemon,
     active: &ActivePromotion,
     writer: &Writer<ObjectBucket>,
     batch: Vec<(ExtentId, Vec<u8>)>,
@@ -677,6 +709,7 @@ async fn upload_continued_batch(
         let unframed = SegmentBuilder::continued(active.commit_tag, batch, &mut chain);
         unframed.frame_as(encrypting, framing)
     };
+    let objects = seed_segment_in_cache(objects, writer, crate::storage::opened_cache(daemon));
     let segment =
         writer.add_segment(objects).map_err(|err| format!("staging pre-copy segment: {err}"))?;
     if bucket_cell::buggify_fault!("promote::precopy_upload_err", 0.10) {
@@ -865,6 +898,7 @@ async fn precopy_live_pass(
         .try_encrypting()
         .map_err(|err| bucket_err_status("getting encrypting key", err))?;
     let framing = staged.writer.framing();
+    let cache = crate::storage::opened_cache(daemon);
 
     for chunk in chunks {
         let est_bytes: u64 = chunk.iter().map(|(_, len)| *len).sum();
@@ -905,6 +939,7 @@ async fn precopy_live_pass(
         let batch_bytes: u64 = batch.iter().map(|(_, b)| b.len() as u64).sum();
         let objects = SegmentBuilder::continued(staged.commit_tag, batch, &mut staged.chain)
             .frame_as(&encrypting, framing);
+        let objects = seed_segment_in_cache(objects, &staged.writer, cache.clone());
         let seg = staged
             .writer
             .add_segment(objects)
@@ -1015,6 +1050,7 @@ async fn finish_cutover(
                     .try_encrypting()
                     .map_err(|err| bucket_err_status("getting encrypting key", err))?;
                 let framing = writer.framing();
+                let cache = crate::storage::opened_cache(daemon);
 
                 // Partition `remaining` into budget-bounded segment chunks. Every chunk except the
                 // last is an intermediate `Continued` segment; the last chunk (even if empty) ends
@@ -1058,6 +1094,7 @@ async fn finish_cutover(
                     let chunk_bytes: u64 = extents.iter().map(|(_, b)| b.len() as u64).sum();
                     let objects = SegmentBuilder::continued(commit_tag, extents, &mut chain)
                         .frame_as(&encrypting, framing);
+                    let objects = seed_segment_in_cache(objects, &writer, cache.clone());
                     let seg = match writer.add_segment(objects) {
                         Ok(seg) => seg,
                         Err(err) => {
@@ -1128,6 +1165,7 @@ async fn finish_cutover(
                 let objects = SegmentBuilder::from(final_commit)
                     .close(&mut chain)
                     .frame_as(encrypting, framing);
+                let objects = seed_segment_in_cache(objects, &writer, cache);
                 let last_seg = match writer.add_segment(objects) {
                     Ok(seg) => seg,
                     Err(err) => {

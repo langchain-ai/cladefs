@@ -3135,6 +3135,240 @@ async fn ephemeral_promotion_survives_crashes_and_takeover() {
     }
 }
 
+/// Regression test: promoting an ephemeral cell (both direct `PromoteEphemeralCell` and
+/// `PrepareEphemeralPromotion` pre-copy + cutover delta) must seed the host's `PartCache` with
+/// every uploaded framed segment so `MakeVersion` -> `SyncCell` -> `DropCell` ->
+/// `ForkCell(ephemeral=true)` on the same host reads back all promoted extents from `PartCache`
+/// with zero bucket GETs for segment tails or payloads.
+#[madsim::test]
+async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
+    use bucket_cell::object_bucket::{Request, Upload};
+    use bucket_cell::trace::Source;
+    use cladefs::cladefsd::control::proto::{
+        DropCellRequest, ForkCellRequest, MakeVersionRequest, PrepareEphemeralPromotionRequest,
+        PromoteEphemeralCellRequest, SyncCellRequest,
+    };
+
+    let (bucket, faults) = world();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, _roots) =
+        hosts_keeping(1, &bucket, Kept { part_cache: true, ephemeral: true, ..Kept::NONE });
+    let _ended = Ended(vec![nodes[0].id()]);
+    let handle = madsim::runtime::Handle::current();
+    let node = || handle.get_node(nodes[0].id()).unwrap();
+    let mgr = manager();
+
+    for use_precopy in [false, true] {
+        let (_parent, child) = fork_ephemeral(&node(), &mgr).await.unwrap();
+        let child_id = cladefs::CellId { tenant: 0, id: child };
+        let expected: std::collections::BTreeMap<u64, Vec<u8>> =
+            (1..=6u64).map(|seq| (seq, block_of(if use_precopy { 20 } else { 10 }, seq))).collect();
+
+        if use_precopy {
+            let (written_tx, written_rx) = tokio::sync::oneshot::channel::<()>();
+            let (delta_tx, delta_rx) = tokio::sync::oneshot::channel::<()>();
+            let guest_task = node().spawn({
+                let expected = expected.clone();
+                async move {
+                    let guest = guest().await;
+                    let opened = guest.open_cell(child_id).await.unwrap();
+                    assert_eq!(opened, child);
+                    for seq in 1..=4u64 {
+                        let ext = cladefs::ExtentId { cell: child, sequence: seq };
+                        guest.write(ext, 0, &expected[&seq]).await.unwrap();
+                        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                    }
+                    let _ = written_tx.send(());
+                    delta_rx.await.unwrap();
+                    for seq in 5..=6u64 {
+                        let ext = cladefs::ExtentId { cell: child, sequence: seq };
+                        guest.write(ext, 0, &expected[&seq]).await.unwrap();
+                        guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                    }
+                    guest.close();
+                }
+            });
+            written_rx.await.unwrap();
+
+            let segs_before_precopy = bucket.stats().uploaded(Upload::Segments);
+            mgr.spawn(async move {
+                connect(1)
+                    .await
+                    .prepare_ephemeral_promotion(PrepareEphemeralPromotionRequest {
+                        tenant: 0,
+                        cell: child,
+                        token: 1,
+                    })
+                    .await
+                    .unwrap();
+            })
+            .await
+            .unwrap();
+
+            // Wait for background pre-copy to upload at least one `Continued` segment for 1..=4.
+            let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+            while bucket.stats().uploaded(Upload::Segments) <= segs_before_precopy {
+                assert!(
+                    madsim::time::Instant::now() < deadline,
+                    "pre-copy never uploaded a segment"
+                );
+                madsim::time::sleep(Duration::from_millis(50)).await;
+            }
+
+            let _ = delta_tx.send(());
+            guest_task.await.unwrap();
+        } else {
+            node()
+                .spawn({
+                    let expected = expected.clone();
+                    async move {
+                        let guest = guest().await;
+                        let opened = guest.open_cell(child_id).await.unwrap();
+                        assert_eq!(opened, child);
+                        for (seq, block) in expected {
+                            let ext = cladefs::ExtentId { cell: child, sequence: seq };
+                            guest.write(ext, 0, &block).await.unwrap();
+                            guest.commit(cladefs::Commit::Uploaded).await.unwrap();
+                        }
+                        guest.close();
+                    }
+                })
+                .await
+                .unwrap();
+        }
+
+        // Wait briefly if `guest.close()` is still releasing the cell handle on the daemon.
+        let promoted = mgr
+            .spawn(async move {
+                for _ in 0..20 {
+                    match connect(1)
+                        .await
+                        .promote_ephemeral_cell(PromoteEphemeralCellRequest {
+                            tenant: 0,
+                            cell: child,
+                            token: 1,
+                        })
+                        .await
+                    {
+                        Ok(resp) => return resp.into_inner(),
+                        Err(status)
+                            if cladefs::cladefsd::control::errno(&status)
+                                == Some(cladefs::Errno::EBUSY) =>
+                        {
+                            madsim::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        Err(status) => panic!("PromoteEphemeralCell failed: {status}"),
+                    }
+                }
+                panic!("PromoteEphemeralCell stayed EBUSY");
+            })
+            .await
+            .unwrap();
+
+        let min_segments = if use_precopy { 2 } else { 1 };
+        assert!(
+            promoted.segments_uploaded >= min_segments,
+            "use_precopy={use_precopy}: expected >= {min_segments} uploaded segments, got {}",
+            promoted.segments_uploaded
+        );
+
+        let grandchild = mgr
+            .spawn(async move {
+                let mut client = connect(1).await;
+                let version = client
+                    .make_version(MakeVersionRequest { tenant: 0, cell: child, keep_last: 0 })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .version;
+                client.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await.unwrap();
+                client.drop_cell(DropCellRequest { tenant: 0, cell: child }).await.unwrap();
+                client
+                    .fork_cell(ForkCellRequest {
+                        tenant: 0,
+                        cell: child,
+                        version,
+                        persistent: Some(false),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .cell
+            })
+            .await
+            .unwrap();
+
+        let daemon = daemon_on(nodes[0].id()).expect("daemon booted");
+        let fetches_before = cladefs::bucket::memory_on(daemon.host()).fetches();
+        let stats_before = bucket.stats();
+
+        let read_back = node()
+            .spawn({
+                let seqs: Vec<u64> = expected.keys().copied().collect();
+                async move {
+                    let guest = guest().await;
+                    let opened = guest
+                        .open_cell(cladefs::CellId { tenant: 0, id: grandchild })
+                        .await
+                        .unwrap();
+                    assert_eq!(opened, grandchild);
+                    let mut got = Vec::with_capacity(seqs.len());
+                    for seq in seqs {
+                        let ext = cladefs::ExtentId { cell: child, sequence: seq };
+                        let bytes = guest.read(ext, 0, 4096).await.unwrap();
+                        got.push((seq, bytes));
+                    }
+                    guest.close();
+                    got
+                }
+            })
+            .await
+            .unwrap();
+
+        for (seq, bytes) in read_back {
+            assert_eq!(bytes, expected[&seq], "use_precopy={use_precopy}: mismatch at seq {seq}");
+        }
+
+        let fetches_after = cladefs::bucket::memory_on(daemon.host()).fetches();
+        let stats_after = bucket.stats();
+        let part_cache_parts = fetches_after.parts(Source::PartCache).count
+            - fetches_before.parts(Source::PartCache).count;
+        let part_cache_tails =
+            fetches_after.tails(Source::PartCache) - fetches_before.tails(Source::PartCache);
+        let bucket_parts =
+            fetches_after.parts(Source::Bucket).count - fetches_before.parts(Source::Bucket).count;
+        let bucket_tails =
+            fetches_after.tails(Source::Bucket) - fetches_before.tails(Source::Bucket);
+        let bucket_get_ranges =
+            stats_after.requests(Request::GetRange) - stats_before.requests(Request::GetRange);
+
+        assert_eq!(
+            bucket_parts, 0,
+            "use_precopy={use_precopy}: promoted extents must not miss PartCache to bucket \
+             (bucket_parts={bucket_parts}, part_cache_parts={part_cache_parts})"
+        );
+        assert_eq!(
+            bucket_tails, 0,
+            "use_precopy={use_precopy}: promoted segment tails must not miss PartCache to bucket \
+             (bucket_tails={bucket_tails}, part_cache_tails={part_cache_tails})"
+        );
+        assert_eq!(
+            bucket_get_ranges, 0,
+            "use_precopy={use_precopy}: expected 0 bucket range GETs on warm readback \
+             (got {bucket_get_ranges})"
+        );
+        assert!(
+            part_cache_parts >= min_segments,
+            "use_precopy={use_precopy}: expected >= {min_segments} PartCache part hits, got {part_cache_parts}"
+        );
+        assert!(
+            part_cache_tails >= min_segments,
+            "use_precopy={use_precopy}: expected >= {min_segments} PartCache tail hits, got {part_cache_tails}"
+        );
+    }
+}
+
 /// The first block of `extent` of `cell`, read by a guest on `host`, as a guest started again does
 /// if its host is: a host whose daemon's boot fails, its disk failing as the seed says, is started
 /// again, and a guest of it ends with it (board 7050). `host` gives its node anew each try: a
