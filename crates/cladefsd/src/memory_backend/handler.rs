@@ -1689,9 +1689,6 @@ impl Vm {
         deadline: Instant,
         within: Duration,
     ) -> Result<(T, Vec<File>), Error> {
-        #[cfg(target_os = "linux")]
-        const MAX_PENDING_FAULTS: usize = 4096;
-
         let daemon = self.tenant.daemon();
         #[cfg(target_os = "linux")]
         let filling = &self.filling;
@@ -1713,9 +1710,10 @@ impl Vm {
                         .map_err(|e| Error::io("its faults during handshake", e))?
                     {
                         Next::Fault(fault) => {
-                            if pending_faults.len() >= MAX_PENDING_FAULTS {
+                            if pending_faults.len() >= uffd::MAX_PENDING_FAULTS {
                                 return Err(Error::protocol(format!(
-                                    "too many pending faults ({MAX_PENDING_FAULTS}) during handshake"
+                                    "too many pending faults ({}) during handshake",
+                                    uffd::MAX_PENDING_FAULTS
                                 )));
                             }
                             pending_faults.push_back(fault);
@@ -1724,7 +1722,7 @@ impl Vm {
                             check_within(deadline, within, daemon)?;
                             return Ok(());
                         }
-                        Next::Nothing => {}
+                        Next::Event | Next::Nothing => {}
                     }
                 }
             }
@@ -1865,7 +1863,7 @@ impl Vm {
     /// Installs the pages extent device `device`'s window maps from `at`, `len` bytes, its
     /// pieces', ahead of the guest's touches: a hint, which fails changing nothing (logged), and
     /// ends nothing.
-    fn prefault(&self, device: &str, at: u64, len: u64) -> Result<(), Errno> {
+    fn prefault(&mut self, device: &str, at: u64, len: u64) -> Result<(), Errno> {
         let index = self.window_of(device).ok_or(Errno::ENOENT)?;
         let (ps, size) = (page_size(), self.regions[index].described.size as u64);
         let whole = at.is_multiple_of(ps) && len.is_multiple_of(ps);
@@ -2200,6 +2198,10 @@ impl Vm {
                 {
                     continue;
                 }
+            }
+            #[cfg(target_os = "linux")]
+            if !self.window_dispatch.pending_faults.is_empty() {
+                continue;
             }
             // All queues empty: block until a fault or bell wakeup arrives. Shorten the sleep
             // bound while a draining reclaim pass is waiting for a `DiskReclaimPool` permit
@@ -2688,7 +2690,6 @@ impl Vm {
         from: u64,
         bytes: &[u8],
     ) -> Result<(), Error> {
-        let ps = page_size();
         let len = bytes.len();
         let base = self.regions[index].described.base_host_virt_addr;
         if let Some(disk) = self.regions[index].disk() {
@@ -2701,37 +2702,15 @@ impl Vm {
         // parked reader is woken until the caller's final health check succeeds and calls
         // `uffd.wake(...)` (review 398 finding 2431).
         self.check_image_healthy(index, &format!("materializing node {node}"))?;
-        // Fast path: install the whole node in one `UFFDIO_COPY` ioctl (`DONTWAKE`); fall back to
-        // page-by-page if part of the range was already populated (`EEXIST`), crossed a VMA
-        // boundary after a partial-node resize (`ENOENT`), or made partial progress (`EAGAIN`).
-        match self.uffd().copy_dontwake(base + from, bytes, false) {
-            Ok(()) => {}
-            Err(err)
-                if matches!(
-                    err.raw_os_error(),
-                    Some(libc::EEXIST | libc::ENOENT | libc::EAGAIN)
-                ) =>
-            {
-                for off in (0..len).step_by(ps as usize) {
-                    self.check_image_healthy(index, &format!("materializing node {node}"))?;
-                    let address = base + from + off as u64;
-                    match self.uffd().copy_dontwake(address, &bytes[off..off + ps as usize], false)
-                    {
-                        Ok(()) => {}
-                        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                        Err(err) => {
-                            return Err(Error::io(
-                                format!("installing disk page {address:#x}"),
-                                err,
-                            ));
-                        }
-                    }
-                }
-            }
-            Err(err) => {
-                return Err(Error::io(format!("installing disk node {:#x}", base + from), err));
-            }
-        }
+        // Fast path: install the whole node in one `UFFDIO_COPY` ioctl (`DONTWAKE`), resuming
+        // partial `EAGAIN` progress, draining pending events on zero-progress `EAGAIN`, skipping
+        // already-populated (`EEXIST`) pages, and splitting across adjacent VMAs on `ENOENT`.
+        self.uffd_copy(
+            base + from,
+            bytes,
+            uffd::Install { protected: false, wake: false },
+            &format!("installing disk node {:#x}", base + from),
+        )?;
         let region = &mut self.regions[index];
         cut(&mut region.pieces, from, from + len as u64);
         if let Some(disk) = region.disk_mut() {
@@ -2953,9 +2932,6 @@ impl Vm {
     /// Firecracker until its `UFFD_EVENT_REMAP` is read, and any concurrent page faults are queued
     /// in `pending_faults` up to `MAX_PENDING_FAULTS`.
     fn answered(&mut self, id: u64, deadline: Instant) -> Result<(), Error> {
-        #[cfg(target_os = "linux")]
-        const MAX_PENDING_FAULTS: usize = 4096;
-
         loop {
             if crate::drain::draining(self.tenant.daemon()) {
                 return Err(Error::cancelled("the daemon drains"));
@@ -3002,15 +2978,17 @@ impl Vm {
                         Error::io(format!("its faults while waiting for map {id}"), e)
                     })? {
                         Next::Fault(fault) => {
-                            if self.window_dispatch.pending_faults.len() >= MAX_PENDING_FAULTS {
+                            if self.window_dispatch.pending_faults.len() >= uffd::MAX_PENDING_FAULTS
+                            {
                                 return Err(Error::protocol(format!(
-                                    "too many pending faults ({MAX_PENDING_FAULTS}) while waiting for map {id}"
+                                    "too many pending faults ({}) while waiting for map {id}",
+                                    uffd::MAX_PENDING_FAULTS
                                 )));
                             }
                             self.window_dispatch.pending_faults.push_back(fault);
                         }
                         Next::Also => self.window_dispatch.bell.answer(),
-                        Next::Nothing => {}
+                        Next::Event | Next::Nothing => {}
                     }
                 }
                 #[cfg(target_os = "linux")]

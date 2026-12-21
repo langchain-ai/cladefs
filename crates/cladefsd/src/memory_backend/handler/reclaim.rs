@@ -956,7 +956,7 @@ impl Vm {
             match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
-                Ok(Next::Nothing) => {}
+                Ok(Next::Event | Next::Nothing) => {}
                 Err(err) => return Err(Error::io("its faults", err)),
             }
         }
@@ -1054,7 +1054,7 @@ impl Vm {
             match self.uffd().next(100, Some(bell.fd())) {
                 Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                 Ok(Next::Also) => bell.answer(),
-                Ok(Next::Nothing) => {}
+                Ok(Next::Event | Next::Nothing) => {}
                 Err(err) => return Err(Error::io("its faults", err)),
             }
         }
@@ -1119,9 +1119,12 @@ impl Vm {
                     Error::io(format!("registering reclaim {:#x}", base + uz.start), err)
                 })?;
             }
-            self.uffd().writeprotect(base + r.start, r.end - r.start, true).map_err(|err| {
-                Error::io(format!("protecting reclaim {:#x}", base + r.start), err)
-            })?;
+            self.uffd_writeprotect(
+                base + r.start,
+                r.end - r.start,
+                true,
+                &format!("protecting reclaim {:#x}", base + r.start),
+            )?;
         }
         self.reclaim.wp = Some(ReclaimWpState { base, protect_ranges, deferred_wp: Vec::new() });
         let verify_result =
@@ -1407,7 +1410,7 @@ impl Vm {
 
     #[cfg(target_os = "linux")]
     pub(super) fn unprotect_reclaim(
-        &self,
+        &mut self,
         index: usize,
         base: u64,
         ranges: &[Range<u64>],
@@ -1415,28 +1418,38 @@ impl Vm {
         // Attempt every release even if one fails. Continuing with WP left
         // armed could strand a vCPU indefinitely.
         let mut result = Ok(());
-        let mut failed = |op: &str, range: &Range<u64>, err: std::io::Error| {
-            self.tenant
-                .daemon()
-                .memory_backends
-                .diagnostics
-                .counters
-                .reclaim_errors
-                .fetch_add(1, Ordering::Relaxed);
-            let context = format!(
-                "reclaim cleanup disk={:?} op={op} range={range:#x?}",
-                self.regions[index].disk().map(|d| d.id)
-            );
-            log::error!("{context} error={err}");
-            result = Err(Error::io(context, err));
-        };
+        let disk_id = self.regions[index].disk().map(|d| d.id);
         for r in ranges {
-            if let Err(err) = self.uffd().writeprotect(base + r.start, r.end - r.start, false) {
-                failed("unprotect", r, err);
+            if let Err(err) = self.uffd_writeprotect(
+                base + r.start,
+                r.end - r.start,
+                false,
+                &format!("reclaim cleanup disk={disk_id:?} op=unprotect range={r:#x?}"),
+            ) {
+                self.tenant
+                    .daemon()
+                    .memory_backends
+                    .diagnostics
+                    .counters
+                    .reclaim_errors
+                    .fetch_add(1, Ordering::Relaxed);
+                log::error!("{err}");
+                result = Err(err);
             }
-            for uz in self.regions[index].layout.unregistered_zeros_in(r.clone()) {
+            let unregistered = self.regions[index].layout.unregistered_zeros_in(r.clone());
+            for uz in unregistered {
                 if let Err(err) = self.uffd().unregister(base + uz.start, uz.end - uz.start) {
-                    failed("unregister", &uz, err);
+                    self.tenant
+                        .daemon()
+                        .memory_backends
+                        .diagnostics
+                        .counters
+                        .reclaim_errors
+                        .fetch_add(1, Ordering::Relaxed);
+                    let context =
+                        format!("reclaim cleanup disk={disk_id:?} op=unregister range={uz:#x?}");
+                    log::error!("{context} error={err}");
+                    result = Err(Error::io(context, err));
                 }
             }
         }
@@ -1743,7 +1756,7 @@ impl Vm {
                 match self.uffd().next(100, Some(bell.fd())) {
                     Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                     Ok(Next::Also) => bell.answer(),
-                    Ok(Next::Nothing) => {}
+                    Ok(Next::Event | Next::Nothing) => {}
                     Err(err) => return Err(Error::io("its faults", err)),
                 }
             })();
@@ -2347,10 +2360,12 @@ impl Vm {
                 }
             }
             if arm_err.is_none()
-                && let Err(err) =
-                    self.uffd().writeprotect(base + r.start, r.end - r.start, true).map_err(|err| {
-                        Error::io(format!("protecting reclaim {:#x}", base + r.start), err)
-                    })
+                && let Err(err) = self.uffd_writeprotect(
+                    base + r.start,
+                    r.end - r.start,
+                    true,
+                    &format!("protecting reclaim {:#x}", base + r.start),
+                )
             {
                 arm_err = Some(err);
             }

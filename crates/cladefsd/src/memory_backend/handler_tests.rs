@@ -1051,3 +1051,823 @@ fn disk_commit_memory_governs_active_pooled_and_wakes_waiters_on_release() {
     mem.govern(2 << 20, 4 << 20, 0);
     assert_eq!(mem.pooled_bytes(), 0, "govern(..., 0) must drain idle per-VM buffer pools");
 }
+
+#[cfg(target_os = "linux")]
+mod uffd_eagain_tests {
+    use super::*;
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+    use std::os::fd::BorrowedFd;
+    use std::sync::Mutex;
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum FakePage {
+        Zero,
+        Bytes(Vec<u8>),
+        Continued { protected: bool },
+    }
+
+    struct FakeUffdState {
+        ps: u64,
+        /// Installed pages by virtual address.
+        pages: BTreeMap<u64, FakePage>,
+        /// Maximum bytes a single `zero_once` / `copy_once` / `continue_once` may install before
+        /// stopping with partial `FillOutcome::Again { copied }`.
+        max_fill_bytes: u64,
+        /// Number of pending non-cooperative mm changes (`ctx->mmap_changing`). Decremented ONLY
+        /// when `next()` reads a `Next::Event`, so blind retries without draining events stall.
+        mmap_changing: usize,
+        /// Queued messages returned by `next()`.
+        queue: VecDeque<Next>,
+        /// Scripted `(trigger_call_index, queued_messages)` injected into `queue` and
+        /// `mmap_changing` before the N-th ioctl call.
+        scripts: VecDeque<(usize, Vec<Next>)>,
+        call_count: usize,
+        /// Optional VMA boundary: any multi-page call straddling this address returns `ENOENT`.
+        vma_split: Option<u64>,
+        /// Unmapped single-page addresses that always return `ENOENT`.
+        unmapped: BTreeSet<u64>,
+        /// Recorded `(op, start, len)` calls to assert partial progress never re-sends a prefix.
+        calls: Vec<(&'static str, u64, u64)>,
+        /// Recorded `(start, len)` wake calls.
+        wakes: Vec<(u64, u64)>,
+        /// Recorded writeprotect calls `(start, len, protected)`.
+        wps: Vec<(u64, u64, bool)>,
+        /// When true, `next()` endlessly returns `Next::Event` without clearing `mmap_changing`,
+        /// modeling an adversarial VMM flooding non-cooperative events.
+        flood_events: bool,
+    }
+
+    struct FakeUffd(Mutex<FakeUffdState>);
+
+    impl FakeUffd {
+        fn new(ps: u64) -> Self {
+            Self(Mutex::new(FakeUffdState {
+                ps,
+                pages: BTreeMap::new(),
+                max_fill_bytes: u64::MAX,
+                mmap_changing: 0,
+                queue: VecDeque::new(),
+                scripts: VecDeque::new(),
+                call_count: 0,
+                vma_split: None,
+                unmapped: BTreeSet::new(),
+                calls: Vec::new(),
+                wakes: Vec::new(),
+                wps: Vec::new(),
+                flood_events: false,
+            }))
+        }
+
+        fn state(&self) -> std::sync::MutexGuard<'_, FakeUffdState> {
+            self.0.lock().unwrap()
+        }
+    }
+
+    impl FakeUffdState {
+        fn maybe_trigger_script(&mut self) {
+            let idx = self.call_count;
+            self.call_count += 1;
+            while self.scripts.front().is_some_and(|(at, _)| *at == idx) {
+                let (_, msgs) = self.scripts.pop_front().unwrap();
+                for msg in msgs {
+                    if matches!(msg, Next::Event) {
+                        self.mmap_changing += 1;
+                    }
+                    self.queue.push_back(msg);
+                }
+            }
+        }
+
+        fn check_vma(&self, start: u64, len: u64) -> std::io::Result<()> {
+            if let Some(split) = self.vma_split
+                && start < split
+                && start + len > split
+            {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            if len == self.ps && self.unmapped.contains(&start) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            Ok(())
+        }
+
+        fn fill_range(
+            &mut self,
+            op: &'static str,
+            start: u64,
+            len: u64,
+            mut make_page: impl FnMut(u64) -> FakePage,
+        ) -> std::io::Result<uffd::FillOutcome> {
+            self.calls.push((op, start, len));
+            self.maybe_trigger_script();
+            if self.mmap_changing > 0 {
+                return Ok(uffd::FillOutcome::Again { copied: 0 });
+            }
+            self.check_vma(start, len)?;
+            let ps = self.ps;
+            let mut copied = 0u64;
+            while copied < len {
+                let addr = start + copied;
+                if self.unmapped.contains(&addr) {
+                    return if copied > 0 {
+                        Ok(uffd::FillOutcome::Again { copied })
+                    } else {
+                        Err(std::io::Error::from_raw_os_error(libc::ENOENT))
+                    };
+                }
+                if self.pages.contains_key(&addr) {
+                    return if copied > 0 {
+                        Ok(uffd::FillOutcome::Again { copied })
+                    } else {
+                        Ok(uffd::FillOutcome::Exists)
+                    };
+                }
+                if copied >= self.max_fill_bytes {
+                    return Ok(uffd::FillOutcome::Again { copied });
+                }
+                let page = make_page(copied);
+                self.pages.insert(addr, page);
+                copied += ps;
+            }
+            Ok(uffd::FillOutcome::Done)
+        }
+    }
+
+    impl uffd::Userfaultfd for FakeUffd {
+        fn next(&self, _timeout_ms: i32, _also: Option<BorrowedFd<'_>>) -> std::io::Result<Next> {
+            let mut st = self.state();
+            if st.flood_events {
+                return Ok(Next::Event);
+            }
+            let Some(msg) = st.queue.pop_front() else {
+                return Ok(Next::Nothing);
+            };
+            if matches!(msg, Next::Event) {
+                st.mmap_changing = st.mmap_changing.saturating_sub(1);
+            }
+            Ok(msg)
+        }
+
+        fn zero_once(&self, start: u64, len: u64) -> std::io::Result<uffd::FillOutcome> {
+            self.state().fill_range("zero", start, len, |_| FakePage::Zero)
+        }
+
+        fn copy_once(
+            &self,
+            start: u64,
+            bytes: &[u8],
+            _install: uffd::Install,
+        ) -> std::io::Result<uffd::FillOutcome> {
+            let ps = self.state().ps as usize;
+            self.state().fill_range("copy", start, bytes.len() as u64, |off| {
+                let o = off as usize;
+                FakePage::Bytes(bytes[o..o + ps].to_vec())
+            })
+        }
+
+        fn continue_once(
+            &self,
+            start: u64,
+            len: u64,
+            install: uffd::Install,
+        ) -> std::io::Result<uffd::FillOutcome> {
+            self.state().fill_range("continue", start, len, |_| FakePage::Continued {
+                protected: install.protected,
+            })
+        }
+
+        fn writeprotect_once(
+            &self,
+            start: u64,
+            len: u64,
+            protected: bool,
+        ) -> std::io::Result<bool> {
+            let mut st = self.state();
+            st.calls.push(("wp", start, len));
+            st.maybe_trigger_script();
+            if st.mmap_changing > 0 {
+                return Ok(false);
+            }
+            st.wps.push((start, len, protected));
+            Ok(true)
+        }
+
+        fn register_wp(&self, _start: u64, _len: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn unregister(&self, _start: u64, _len: u64) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        fn wake(&self, start: u64, len: u64) -> std::io::Result<()> {
+            self.state().wakes.push((start, len));
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn uffd_post_copy_and_ops_resume_partial_eagain_and_drain_events() {
+        let ps = page_size();
+        let ps_usize = ps as usize;
+        let base = 0x1000_0000u64;
+
+        // Build a 16-page (64 KiB) post-copy chunk:
+        // - pages 0..6: all zeros (`UFFDIO_ZEROPAGE` run of 6 pages)
+        // - pages 6..12: distinct non-zero payloads (`UFFDIO_COPY` run of 6 pages)
+        // - pages 12..16: all zeros (`UFFDIO_ZEROPAGE` run of 4 pages)
+        let mut chunk = vec![0u8; 16 * ps_usize];
+        for p in 6..12usize {
+            chunk[p * ps_usize..(p + 1) * ps_usize].fill((0x40 + p) as u8);
+        }
+
+        let fake = FakeUffd::new(ps);
+        let pre_zero_sentinel = vec![0xee; ps_usize];
+        let pre_copy_sentinel = vec![0xdd; ps_usize];
+        let fault_before_remap_1 = Fault { address: base + 99 * ps, wp: false, minor: false };
+        let fault_before_remap_2 = Fault { address: base + 100 * ps, wp: true, minor: false };
+        {
+            let mut st = fake.state();
+            // Force partial EAGAIN every 2 pages so every multi-page run must resume from `copied`.
+            st.max_fill_bytes = 2 * ps;
+            // Pre-populate page 3 (mid-zero-run) and page 9 (mid-copy-run): the kernel reports
+            // partial `EAGAIN` up to the present page and `EEXIST` when starting at it.
+            st.pages.insert(base + 3 * ps, FakePage::Bytes(pre_zero_sentinel.clone()));
+            st.pages.insert(base + 9 * ps, FakePage::Bytes(pre_copy_sentinel.clone()));
+            // Trigger `mmap_changing` (with a queued Fault ahead of `Next::Event`) during both
+            // the zero run and the copy run.
+            st.scripts.push_back((1, vec![Next::Fault(fault_before_remap_1), Next::Event]));
+            st.scripts.push_back((6, vec![Next::Fault(fault_before_remap_2), Next::Event]));
+        }
+
+        let mut pending_faults = VecDeque::new();
+        let mut never_stop = || Ok(());
+        {
+            let mut ops = uffd::Ops::new(
+                &fake,
+                &mut pending_faults,
+                Instant::now() + Duration::from_secs(5),
+                &mut never_stop,
+            );
+            post_copy::install_ram_pages(&mut ops, base, &chunk).unwrap();
+        }
+
+        // Both faults queued ahead of `Next::Event` were preserved in FIFO order, never dropped.
+        assert_eq!(
+            pending_faults.into_iter().collect::<Vec<_>>(),
+            vec![fault_before_remap_1, fault_before_remap_2]
+        );
+
+        let st = fake.state();
+        assert_eq!(st.mmap_changing, 0, "all non-cooperative events must be drained");
+        // Verify exact contents of all 16 pages: pre-existing pages untouched, all others installed.
+        for p in 0..16u64 {
+            let addr = base + p * ps;
+            let actual = st.pages.get(&addr).expect("page installed");
+            if p == 3 {
+                assert_eq!(actual, &FakePage::Bytes(pre_zero_sentinel.clone()));
+            } else if p == 9 {
+                assert_eq!(actual, &FakePage::Bytes(pre_copy_sentinel.clone()));
+            } else if (6..12).contains(&p) {
+                assert_eq!(actual, &FakePage::Bytes(vec![(0x40 + p) as u8; ps_usize]));
+            } else {
+                assert_eq!(actual, &FakePage::Zero);
+            }
+        }
+        // `EEXIST` on `wake: true` paths must wake the already-present pages.
+        assert_eq!(st.wakes, vec![(base + 3 * ps, ps), (base + 9 * ps, ps)]);
+        // Confirm calls resumed strictly from `copied` (never re-issuing an installed prefix):
+        // after call 0 installed 0..2, call 1 (zero-progress EAGAIN) and call 2 both start at 2*ps.
+        assert_eq!(st.calls[0], ("zero", base, 6 * ps));
+        assert_eq!(st.calls[1], ("zero", base + 2 * ps, 4 * ps));
+        assert_eq!(st.calls[2], ("zero", base + 2 * ps, 4 * ps));
+        assert_eq!(st.calls[3], ("zero", base + 3 * ps, 3 * ps)); // Exists -> skip 1 page
+        assert_eq!(st.calls[4], ("zero", base + 4 * ps, 2 * ps));
+        drop(st);
+
+        // DONTWAKE (`wake: false`) must NOT call `wake` on `EEXIST`, AND multi-page `ENOENT` across
+        // a VMA split must fall back to single-page copies while still failing on an unmapped page.
+        let fake_vma = FakeUffd::new(ps);
+        {
+            let mut st = fake_vma.state();
+            st.vma_split = Some(base + 2 * ps);
+            st.pages.insert(base + ps, FakePage::Zero);
+        }
+        let mut pending = VecDeque::new();
+        let data = vec![0x77u8; 4 * ps_usize];
+        {
+            let mut ops = uffd::Ops::new(
+                &fake_vma,
+                &mut pending,
+                Instant::now() + Duration::from_secs(5),
+                &mut never_stop,
+            );
+            ops.copy(base, &data, uffd::Install { protected: false, wake: false }, "test split")
+                .unwrap();
+        }
+        assert!(fake_vma.state().wakes.is_empty(), "DONTWAKE must not wake on EEXIST");
+        assert_eq!(fake_vma.state().pages.get(&(base + ps)), Some(&FakePage::Zero));
+        for p in [0u64, 2, 3] {
+            assert_eq!(
+                fake_vma.state().pages.get(&(base + p * ps)),
+                Some(&FakePage::Bytes(vec![0x77u8; ps_usize]))
+            );
+        }
+
+        // Single unmapped page must still fail hard with ENOENT.
+        fake_vma.state().unmapped.insert(base + 10 * ps);
+        {
+            let mut ops = uffd::Ops::new(
+                &fake_vma,
+                &mut pending,
+                Instant::now() + Duration::from_secs(5),
+                &mut never_stop,
+            );
+            let err = ops
+                .copy(
+                    base + 10 * ps,
+                    &vec![0x11u8; ps_usize],
+                    uffd::Install { protected: false, wake: false },
+                    "unmapped page",
+                )
+                .unwrap_err();
+            assert!(err.to_string().contains("unmapped page"), "{err}");
+        }
+
+        // `writeprotect` must retry across `mmap_changing` `EAGAIN` after draining Fault + Event.
+        let fake_wp = FakeUffd::new(ps);
+        let wp_fault = Fault { address: base + 5 * ps, wp: false, minor: true };
+        fake_wp.state().scripts.push_back((0, vec![Next::Fault(wp_fault), Next::Event]));
+        let mut wp_pending = VecDeque::new();
+        {
+            let mut ops = uffd::Ops::new(
+                &fake_wp,
+                &mut wp_pending,
+                Instant::now() + Duration::from_secs(5),
+                &mut never_stop,
+            );
+            ops.writeprotect(base, 4 * ps, true, "test wp").unwrap();
+        }
+        assert_eq!(wp_pending.into_iter().collect::<Vec<_>>(), vec![wp_fault]);
+        assert_eq!(fake_wp.state().wps, vec![(base, 4 * ps, true)]);
+
+        // Stuck zero-progress EAGAIN with no events must respect `deadline` and `check_stop`.
+        let stuck = FakeUffd::new(ps);
+        stuck.state().mmap_changing = 1;
+        let mut stuck_pending = VecDeque::new();
+        {
+            let mut ops = uffd::Ops::new(
+                &stuck,
+                &mut stuck_pending,
+                Instant::now() + Duration::from_millis(15),
+                &mut never_stop,
+            );
+            let err = ops.zero(base, ps, "stuck zero").unwrap_err();
+            assert!(err.to_string().contains("EAGAIN timed out"), "{err}");
+        }
+
+        // An endless stream of non-fault events during `drain_events` must also respect
+        // `check_stop` and `deadline` without spinning forever.
+        let flood = FakeUffd::new(ps);
+        {
+            let mut st = flood.state();
+            st.mmap_changing = 1;
+            st.flood_events = true;
+        }
+        let mut flood_pending = VecDeque::new();
+        {
+            let mut ops = uffd::Ops::new(
+                &flood,
+                &mut flood_pending,
+                Instant::now() + Duration::from_millis(15),
+                &mut never_stop,
+            );
+            let err = ops.zero(base, ps, "flood deadline").unwrap_err();
+            assert!(err.to_string().contains("EAGAIN timed out"), "{err}");
+        }
+        let mut stop_after = 0usize;
+        let mut stop_soon = || {
+            stop_after += 1;
+            if stop_after >= 5 { Err(Error::peer_gone("VM stopped during flood")) } else { Ok(()) }
+        };
+        {
+            let mut ops = uffd::Ops::new(
+                &flood,
+                &mut flood_pending,
+                Instant::now() + Duration::from_secs(5),
+                &mut stop_soon,
+            );
+            let err = ops.zero(base, ps, "flood stop").unwrap_err();
+            assert!(err.to_string().contains("VM stopped during flood"), "{err}");
+        }
+    }
+
+    #[test]
+    fn uffd_fault_install_inner_resumes_continue_and_copy_across_eagain() {
+        crate::tests::host();
+        let ps = page_size();
+        let ps_usize = ps as usize;
+        let daemon = crate::Daemon::process();
+        let tenant = crate::server::default_tenant().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cell_path = dir.path().join("install-eagain");
+        let pages_total = 6u64;
+        let payload: Vec<u8> = (0..(pages_total as usize * ps_usize))
+            .map(|i| ((i / ps_usize) as u8).wrapping_mul(17).wrapping_add(1))
+            .collect();
+
+        // Linux-only unit test, outside the simulation.
+        let (embedded, cached, placement) = daemon.block_on(async {
+            let cell_id = crate::cells::create(
+                daemon,
+                cell_path.clone(),
+                16 << 20,
+                cladefs_core::CellId { tenant: 0, id: 0 },
+                (None, bucket_cell::cell::Kind::Disk, None, true),
+            )
+            .await
+            .unwrap();
+            let extent_id = ExtentId { cell: cell_id.id, sequence: 1 };
+            let embedded =
+                crate::embedded::embed_at(daemon, &cell_path, tenant.memory_arena().clone())
+                    .await
+                    .unwrap();
+            let open = embedded.open_cell();
+            open.write(extent_id, 0, &[cladefs_core::VolatileSlice::from(payload.as_slice())])
+                .await
+                .unwrap();
+            open.commit(None).await.unwrap();
+            let (cached, within) =
+                open.extent_for_list(extent_id, 0, payload.len() as u64).await.unwrap();
+            assert_eq!(within, payload.len() as u64);
+            let placements = cached.place(0..pages_total).await.unwrap();
+            assert_eq!(placements.len(), 1);
+            cached.clone().bring_in(0).await.unwrap();
+            (embedded, cached, placements[0].clone())
+        });
+
+        let base = 0x2000_0000u64;
+        let make_region = |piece_at: PhysLocation| {
+            let mut region = Region::new(GuestRegion {
+                base_host_virt_addr: base,
+                size: (pages_total * ps) as usize,
+                offset: 0,
+                page_size: ps_usize,
+                pmem_id: Some("disk".into()),
+                guest_phys_addr: None,
+            });
+            region.pieces.insert(
+                0,
+                Piece {
+                    len: pages_total * ps,
+                    cached: cached.clone(),
+                    page: 0,
+                    at: piece_at,
+                    placed: None,
+                },
+            );
+            region
+        };
+
+        // 1. `UFFDIO_CONTINUE` path (`present.at == expected`): partial EAGAIN every 2 pages,
+        //    `EEXIST` on page 3, and `mmap_changing` gated on Fault + Event drain.
+        let regions = [make_region(placement.at)];
+        let fake = FakeUffd::new(ps);
+        let queued_fault = Fault { address: base + 50 * ps, wp: false, minor: false };
+        {
+            let mut st = fake.state();
+            st.max_fill_bytes = 2 * ps;
+            st.pages.insert(base + 3 * ps, FakePage::Zero);
+            st.scripts.push_back((1, vec![Next::Fault(queued_fault), Next::Event]));
+        }
+        let mut pending = VecDeque::new();
+        let mut never_stop = || Ok(());
+        let missing = faults::install_inner_on(
+            &regions,
+            daemon.runtime().handle(),
+            &fake,
+            &mut pending,
+            &mut never_stop,
+            0,
+            0,
+            pages_total * ps,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::Wake,
+                write_protect: true,
+                stale_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        assert_eq!(pending.into_iter().collect::<Vec<_>>(), vec![queued_fault]);
+        {
+            let st = fake.state();
+            assert_eq!(st.mmap_changing, 0);
+            assert_eq!(st.wakes, vec![(base + 3 * ps, ps)]);
+            for p in 0..pages_total {
+                let expected =
+                    if p == 3 { FakePage::Zero } else { FakePage::Continued { protected: true } };
+                assert_eq!(st.pages.get(&(base + p * ps)), Some(&expected));
+            }
+            // Resumed from `copied = 2*ps`, never re-continuing pages 0..2.
+            assert_eq!(st.calls[0], ("continue", base, 6 * ps));
+            assert_eq!(st.calls[1], ("continue", base + 2 * ps, 4 * ps));
+            assert_eq!(st.calls[2], ("continue", base + 2 * ps, 4 * ps));
+        }
+
+        // 2. `UFFDIO_COPY` fallback path (`present.at != expected`): zero-progress EAGAIN gated
+        //    on Event drain plus `EEXIST` with `DontWake` (must NOT wake).
+        let shifted = PhysLocation { arena: placement.at.arena, offset: placement.at.offset + ps };
+        let regions_copy = [make_region(shifted)];
+        let fake_copy = FakeUffd::new(ps);
+        {
+            let mut st = fake_copy.state();
+            st.pages.insert(base + ps, FakePage::Zero);
+            st.scripts.push_back((0, vec![Next::Event]));
+        }
+        let mut pending_copy = VecDeque::new();
+        let missing = faults::install_inner_on(
+            &regions_copy,
+            daemon.runtime().handle(),
+            &fake_copy,
+            &mut pending_copy,
+            &mut never_stop,
+            0,
+            0,
+            3 * ps,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::DontWake,
+                write_protect: false,
+                stale_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        {
+            let st = fake_copy.state();
+            assert_eq!(st.mmap_changing, 0);
+            assert!(st.wakes.is_empty(), "DontWake copy fallback must not wake on EEXIST");
+            assert_eq!(st.pages.get(&base), Some(&FakePage::Bytes(payload[0..ps_usize].to_vec())));
+            assert_eq!(st.pages.get(&(base + ps)), Some(&FakePage::Zero));
+            assert_eq!(
+                st.pages.get(&(base + 2 * ps)),
+                Some(&FakePage::Bytes(payload[2 * ps_usize..3 * ps_usize].to_vec()))
+            );
+        }
+
+        // 3. Multi-page `UFFDIO_CONTINUE` crossing a VMA split (`ENOENT`) must fall back to
+        //    single-page CONTINUE, while a single unmapped page must still fail hard.
+        let fake_split = FakeUffd::new(ps);
+        fake_split.state().vma_split = Some(base + 2 * ps);
+        let mut pending_split = VecDeque::new();
+        let missing = faults::install_inner_on(
+            &regions,
+            daemon.runtime().handle(),
+            &fake_split,
+            &mut pending_split,
+            &mut never_stop,
+            0,
+            0,
+            4 * ps,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::DontWake,
+                write_protect: false,
+                stale_fallback: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(missing, None);
+        for p in 0..4u64 {
+            assert_eq!(
+                fake_split.state().pages.get(&(base + p * ps)),
+                Some(&FakePage::Continued { protected: false })
+            );
+        }
+        let fake_unmapped = FakeUffd::new(ps);
+        fake_unmapped.state().unmapped.insert(base);
+        let err = faults::install_inner_on(
+            &regions,
+            daemon.runtime().handle(),
+            &fake_unmapped,
+            &mut pending_split,
+            &mut never_stop,
+            0,
+            0,
+            2 * ps,
+            InstallOptions {
+                refetch: RefetchPolicy::PresentOnly,
+                wake: WakePolicy::DontWake,
+                write_protect: false,
+                stale_fallback: false,
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("installing"), "{err}");
+
+        cached.unplace(0..pages_total);
+        drop(regions);
+        drop(regions_copy);
+        drop(cached);
+        drop(embedded);
+    }
+
+    #[test]
+    fn uffd_kernel_install_ram_handles_real_eagain_partial_and_remap() {
+        let ps = page_size() as usize;
+        // SAFETY: `SYS_userfaultfd` with `UFFD_USER_MODE_ONLY` takes no pointer arguments.
+        let fd =
+            unsafe { libc::syscall(libc::SYS_userfaultfd, libc::O_CLOEXEC | libc::O_NONBLOCK | 1) };
+        if fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EPERM) {
+                eprintln!("skipping real-kernel uffd test: {err}");
+                return;
+            }
+            panic!("SYS_userfaultfd failed: {err}");
+        }
+        // SAFETY: `fd` is a newly created userfaultfd owned here.
+        let file = unsafe { File::from_raw_fd(fd as i32) };
+        // `UFFDIO_API` with `UFFD_FEATURE_EVENT_REMAP` (`1 << 2`).
+        let mut api = [0xaau64, 1 << 2, 0];
+        // SAFETY: `api` matches `struct uffdio_api` (three u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(file.as_raw_fd(), 0xc018_aa3f_u64 as _, api.as_mut_ptr()) },
+            0,
+            "UFFDIO_API: {}",
+            std::io::Error::last_os_error()
+        );
+        let raw_uffd = file.as_raw_fd();
+        let kernel = uffd::Kernel::new(file).unwrap();
+
+        // Map 10 pages:
+        // - pages 0..4: zero-run partial-EAGAIN test
+        // - pages 4..8: copy-run partial-EAGAIN test
+        // - pages 8..10: real `mremap` (`UFFD_EVENT_REMAP`) + `mmap_changing` EAGAIN test
+        let total = 10 * ps;
+        // SAFETY: Anonymous private mapping owned by this test and unmapped before return.
+        let mapping = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                total,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(mapping, libc::MAP_FAILED, "mmap: {}", std::io::Error::last_os_error());
+        struct Unmap(*mut libc::c_void, usize);
+        impl Drop for Unmap {
+            fn drop(&mut self) {
+                // SAFETY: Unmaps the reservation created above.
+                unsafe { libc::munmap(self.0, self.1) };
+            }
+        }
+        let _guard = Unmap(mapping, total);
+        let base = mapping as u64;
+
+        // Register all 10 pages for MISSING | WP (`3`).
+        let mut reg = [base, total as u64, 3u64, 0];
+        // SAFETY: `reg` matches `struct uffdio_register` (four u64s).
+        assert_eq!(
+            unsafe { libc::ioctl(raw_uffd, 0xc020_aa00_u64 as _, reg.as_mut_ptr()) },
+            0,
+            "UFFDIO_REGISTER: {}",
+            std::io::Error::last_os_error()
+        );
+
+        // 1. Real kernel partial-progress `EAGAIN` on both `UFFDIO_ZEROPAGE` and `UFFDIO_COPY`:
+        //    pre-populate page 1 and page 5, then run `install_ram_pages` over pages 0..8.
+        let sentinel_a = vec![0xaau8; ps];
+        let sentinel_b = vec![0xbbu8; ps];
+        assert_eq!(
+            kernel
+                .copy_once(
+                    base + ps as u64,
+                    &sentinel_a,
+                    uffd::Install { protected: false, wake: true }
+                )
+                .unwrap(),
+            uffd::FillOutcome::Done
+        );
+        assert_eq!(
+            kernel
+                .copy_once(
+                    base + 5 * ps as u64,
+                    &sentinel_b,
+                    uffd::Install { protected: false, wake: true }
+                )
+                .unwrap(),
+            uffd::FillOutcome::Done
+        );
+
+        let mut ram = vec![0u8; 8 * ps];
+        for p in 4..8usize {
+            ram[p * ps..(p + 1) * ps].fill((0x30 + p) as u8);
+        }
+        let mut pending = VecDeque::new();
+        let mut never_stop = || Ok(());
+        {
+            let mut ops = uffd::Ops::new(
+                &kernel,
+                &mut pending,
+                Instant::now() + Duration::from_secs(10),
+                &mut never_stop,
+            );
+            post_copy::install_ram_pages(&mut ops, base, &ram).unwrap();
+        }
+        for p in 0..8usize {
+            // SAFETY: Every page in `0..8` is now populated and readable.
+            let slice =
+                unsafe { std::slice::from_raw_parts((mapping as *const u8).add(p * ps), ps) };
+            let expected_byte = match p {
+                1 => 0xaa,
+                5 => 0xbb,
+                0 | 2 | 3 => 0x00,
+                _ => (0x30 + p) as u8,
+            };
+            assert!(slice.iter().all(|&b| b == expected_byte), "page {p} content mismatch");
+        }
+
+        // 2. Real kernel `UFFD_FEATURE_EVENT_REMAP` (`ctx->mmap_changing > 0`):
+        //    block a second thread inside `mremap` onto page 9 so `ctx->mmap_changing == 1` and
+        //    `UFFD_EVENT_REMAP` is pending, then run `install_ram_pages` on page 8 and
+        //    `writeprotect` on page 8 through `uffd::Ops`.
+        let remap_dst = (base + 9 * ps as u64) as usize;
+        // Linux-only unit test, outside the simulation.
+        let remapper = std::thread::spawn(move || {
+            // SAFETY: Stages a 1-page private mapping and moves it onto page 9 of `mapping`.
+            let tmp = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    ps,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            assert_ne!(tmp, libc::MAP_FAILED);
+            let mut tmp_reg = [tmp as u64, ps as u64, 3u64, 0];
+            // SAFETY: Registers `tmp` on the same uffd so `mremap` emits `UFFD_EVENT_REMAP`.
+            assert_eq!(
+                unsafe { libc::ioctl(raw_uffd, 0xc020_aa00_u64 as _, tmp_reg.as_mut_ptr()) },
+                0
+            );
+            // SAFETY: Atomically replaces page 9; blocks in `userfaultfd_event_wait_completion`
+            // with `ctx->mmap_changing == 1` until `Ops` reads `UFFD_EVENT_REMAP`.
+            let moved = unsafe {
+                libc::mremap(
+                    tmp,
+                    ps,
+                    ps,
+                    libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED,
+                    remap_dst as *mut libc::c_void,
+                )
+            };
+            assert_eq!(moved as usize, remap_dst, "mremap: {}", std::io::Error::last_os_error());
+        });
+
+        // Wait until `UFFD_EVENT_REMAP` is actually queued on `raw_uffd` (`POLLIN`), proving
+        // `ctx->mmap_changing == 1` before calling `install_ram_pages` (so the first ioctl MUST
+        // observe real kernel `EAGAIN`).
+        let mut pfd = libc::pollfd { fd: raw_uffd, events: libc::POLLIN, revents: 0 };
+        // SAFETY: Valid single `pollfd` on live `raw_uffd`.
+        assert_eq!(
+            unsafe { libc::poll(&mut pfd, 1, 5_000) },
+            1,
+            "mremap did not queue UFFD_EVENT_REMAP"
+        );
+        assert_eq!(
+            kernel
+                .copy_once(
+                    base + 8 * ps as u64,
+                    &vec![0x55u8; ps],
+                    uffd::Install { protected: false, wake: true },
+                )
+                .unwrap(),
+            uffd::FillOutcome::Again { copied: 0 },
+            "expected real kernel EAGAIN while mremap holds ctx->mmap_changing"
+        );
+
+        let page8 = vec![0x55u8; ps];
+        {
+            let mut ops = uffd::Ops::new(
+                &kernel,
+                &mut pending,
+                Instant::now() + Duration::from_secs(10),
+                &mut never_stop,
+            );
+            post_copy::install_ram_pages(&mut ops, base + 8 * ps as u64, &page8).unwrap();
+            ops.writeprotect(base + 8 * ps as u64, ps as u64, true, "wp after remap").unwrap();
+            ops.writeprotect(base + 8 * ps as u64, ps as u64, false, "unwp after remap").unwrap();
+        }
+        remapper.join().unwrap();
+        // SAFETY: Page 8 was populated above and is readable.
+        let slice8 = unsafe { std::slice::from_raw_parts((mapping as *const u8).add(8 * ps), ps) };
+        assert!(slice8.iter().all(|&b| b == 0x55));
+    }
+}

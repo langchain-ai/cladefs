@@ -1646,16 +1646,12 @@ impl Vm {
                     return Ok(ColdFinishOutcome::Done);
                 }
                 let address = self.regions[index].described.base_host_virt_addr + offset;
-                match self.uffd().copy_dontwake(address, &page, false) {
-                    Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                    Err(err) => {
-                        return Err(Error::io(
-                            format!("installing backing page at {address:#x}"),
-                            err,
-                        ));
-                    }
-                }
+                self.uffd_copy(
+                    address,
+                    &page,
+                    uffd::Install { protected: false, wake: false },
+                    &format!("installing backing page at {address:#x}"),
+                )?;
                 self.check_image_healthy(
                     index,
                     &format!("installing backing page at {offset:#x}"),

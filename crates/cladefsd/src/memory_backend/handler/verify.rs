@@ -390,6 +390,8 @@ impl Vm {
                         )
                     });
                     let mut clean_ram_blocks: Option<Arc<BlockDevice>> = None;
+                    let mut local_pending_faults: std::collections::VecDeque<Fault> =
+                        std::collections::VecDeque::new();
                     let abort_scan =
                         |uffd: &mut Option<Box<dyn Userfaultfd>>, fault_addr: Option<u64>| {
                             abort.store(true, Ordering::Release);
@@ -419,18 +421,23 @@ impl Vm {
                         };
                     while !verifying.is_finished() {
                         let Some(active_uffd) = uffd.as_deref() else { break };
-                        let fault = match active_uffd.next(10, None) {
-                            Ok(Next::Fault(fault)) => fault,
-                            Ok(Next::Nothing | Next::Also) => continue,
-                            Err(err) => {
-                                fatal.get_or_insert_with(|| Error::io("its faults", err));
-                                abort_scan(&mut uffd, None);
-                                break;
+                        let fault = if let Some(fault) = local_pending_faults.pop_front() {
+                            fault
+                        } else {
+                            match active_uffd.next(10, None) {
+                                Ok(Next::Fault(fault)) => fault,
+                                Ok(Next::Event | Next::Nothing | Next::Also) => continue,
+                                Err(err) => {
+                                    fatal.get_or_insert_with(|| Error::io("its faults", err));
+                                    abort_scan(&mut uffd, None);
+                                    break;
+                                }
                             }
                         };
                         let address = fault.address & !(ps - 1);
                         if let Err(err) = self.resolve_persist_fault(
                             active_uffd,
+                            &mut local_pending_faults,
                             fault,
                             &mut clean_ram_blocks,
                             &mut materialized_nodes,
@@ -445,13 +452,16 @@ impl Vm {
                             break;
                         }
                     }
-                    verifying.join().unwrap_or_else(|_| {
+                    let outcome = verifying.join().unwrap_or_else(|_| {
                         Err(Error::internal("verify_disk_dax worker thread panicked"))
-                    })
+                    });
+                    (outcome, local_pending_faults)
                 });
+                let (scanned, local_pending_faults) = scanned;
                 if let Some(active_uffd) = uffd {
                     self.filling = Filling::Faults(active_uffd);
                 }
+                self.window_dispatch.pending_faults.extend(local_pending_faults);
                 for (ridx, node, range) in materialized_nodes {
                     let region = &mut self.regions[ridx];
                     cut(&mut region.pieces, range.start, range.end);

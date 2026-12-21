@@ -71,6 +71,40 @@ impl Incoming {
     }
 }
 
+/// Installs a post-copy RAM chunk at `address` through `ops`, coalescing contiguous all-zero runs
+/// onto `UFFDIO_ZEROPAGE` and non-zero runs onto `UFFDIO_COPY`. Both paths resume from partial
+/// `EAGAIN` progress and drain pending non-cooperative events before retrying.
+pub(super) fn install_ram_pages(
+    ops: &mut uffd::Ops<'_>,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), Error> {
+    // Keep untouched memory on the shared zero page. Coalesce contiguous
+    // runs so entirely empty chunks take only one ioctl.
+    let page = page_size() as usize;
+    let mut pages = bytes.chunks_exact(page).map(|p| p.iter().all(|&b| b == 0)).peekable();
+    let mut pos = 0;
+    while let Some(zero) = pages.next() {
+        let begin = pos;
+        pos += page;
+        while pages.next_if_eq(&zero).is_some() {
+            pos += page;
+        }
+        let addr = address + begin as u64;
+        if zero {
+            ops.zero(addr, (pos - begin) as u64, "installing RAM")?;
+        } else {
+            ops.copy(
+                addr,
+                &bytes[begin..pos],
+                uffd::Install { protected: false, wake: true },
+                "installing RAM",
+            )?;
+        }
+    }
+    Ok(())
+}
+
 impl Vm {
     pub(super) fn pull_ram(&mut self, index: usize, offset: u64) -> Result<bool, Error> {
         let Some(incoming) = &mut self.incoming else { return Ok(false) };
@@ -96,25 +130,7 @@ impl Vm {
         for node in first..=last {
             nodes.entry(node).or_default();
         }
-        // Keep untouched memory on the shared zero page. Coalesce contiguous
-        // runs so entirely empty chunks take only one ioctl.
-        let page = page_size() as usize;
-        let mut pages = bytes.chunks_exact(page).map(|p| p.iter().all(|&b| b == 0)).peekable();
-        let mut pos = 0;
-        while let Some(zero) = pages.next() {
-            let begin = pos;
-            pos += page;
-            while pages.next_if_eq(&zero).is_some() {
-                pos += page;
-            }
-            let addr = address + begin as u64;
-            if zero {
-                self.uffd().zero(addr, (pos - begin) as u64)
-            } else {
-                self.uffd().copy(addr, &bytes[begin..pos], false)
-            }
-            .map_err(|err| Error::io("installing RAM", err))?;
-        }
+        self.with_uffd_ops(|ops| install_ram_pages(ops, address, bytes))?;
         self.incoming.as_mut().expect("one installer").installed(index, start);
         Ok(())
     }

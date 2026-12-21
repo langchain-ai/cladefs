@@ -260,6 +260,7 @@ impl Vm {
     pub(super) fn resolve_persist_fault(
         &self,
         uffd: &dyn Userfaultfd,
+        pending_faults: &mut std::collections::VecDeque<Fault>,
         fault: Fault,
         clean_ram_blocks: &mut Option<Arc<BlockDevice>>,
         materialized_nodes: &mut Vec<(usize, u64, Range<u64>)>,
@@ -284,6 +285,8 @@ impl Vm {
             let _ = uffd.wake(address, ps);
             return Ok(false);
         }
+        let daemon = self.tenant.daemon();
+        let gone = &self.gone;
         if fault.wp {
             if self.regions[index].layout.is_unregistered_zeros(offset) {
                 // A concurrent fault resolution may already have woken the waiter.
@@ -302,8 +305,9 @@ impl Vm {
                 }
                 disk_dirty.push((index, offset, node));
             }
-            uffd.writeprotect(address, ps, false)
-                .map_err(|err| Error::io(format!("unprotecting {address:#x}"), err))?;
+            let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+            uffd::Ops::new(uffd, pending_faults, Instant::now() + ANSWER, &mut check_stop)
+                .writeprotect(address, ps, false, &format!("unprotecting {address:#x}"))?;
             return Ok(false);
         }
         let is_disk = self.regions[index].disk().is_some();
@@ -321,6 +325,7 @@ impl Vm {
             self.check_image_healthy(index, "installing persist fault pages")?;
             let stale = self.install_inner(
                 uffd,
+                pending_faults,
                 index,
                 offset,
                 ps,
@@ -382,16 +387,14 @@ impl Vm {
                     if !pending_discards.is_empty() {
                         zero_discarded_bytes(image_start + offset, &mut page, &pending_discards);
                     }
-                    match uffd.copy(address, &page, false) {
-                        Ok(()) => {}
-                        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                        Err(err) => {
-                            return Err(Error::io(
-                                format!("installing backing page at {address:#x}"),
-                                err,
-                            ));
-                        }
-                    }
+                    let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+                    uffd::Ops::new(uffd, pending_faults, Instant::now() + ANSWER, &mut check_stop)
+                        .copy(
+                            address,
+                            &page,
+                            uffd::Install { protected: false, wake: true },
+                            &format!("installing backing page at {address:#x}"),
+                        )?;
                 }
                 uffd.wake(address, ps).map_err(|err| Error::io("waking persist fault", err))?;
                 return Ok(!is_disk);
@@ -424,35 +427,13 @@ impl Vm {
                 zero_discarded_bytes(start, &mut bytes, &pending_discards);
             }
             let base = self.regions[index].described.base_host_virt_addr;
-            match uffd.copy(base + from, &bytes, false) {
-                Ok(()) => {}
-                Err(err)
-                    if matches!(
-                        err.raw_os_error(),
-                        Some(libc::EEXIST | libc::ENOENT | libc::EAGAIN)
-                    ) =>
-                {
-                    for off in (0..len).step_by(ps as usize) {
-                        let page_addr = base + from + off as u64;
-                        match uffd.copy(page_addr, &bytes[off..off + ps as usize], false) {
-                            Ok(()) => {}
-                            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                            Err(err) => {
-                                return Err(Error::io(
-                                    format!("installing backing page at {page_addr:#x}"),
-                                    err,
-                                ));
-                            }
-                        }
-                    }
-                }
-                Err(err) => {
-                    return Err(Error::io(
-                        format!("installing backing node at {:#x}", base + from),
-                        err,
-                    ));
-                }
-            }
+            let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+            uffd::Ops::new(uffd, pending_faults, Instant::now() + ANSWER, &mut check_stop).copy(
+                base + from,
+                &bytes,
+                uffd::Install { protected: false, wake: true },
+                &format!("installing backing node at {:#x}", base + from),
+            )?;
             materialized_nodes.push((index, node, from..to));
             uffd.wake(base + from, len as u64)
                 .map_err(|err| Error::io("waking persist fault", err))?;
@@ -482,6 +463,8 @@ impl Vm {
         };
         let mut materialized_nodes: Vec<(usize, u64, Range<u64>)> = Vec::new();
         let mut disk_dirty: Vec<(usize, u64, u64)> = Vec::new();
+        let mut local_pending_faults: std::collections::VecDeque<Fault> =
+            std::collections::VecDeque::new();
         let abort = AtomicBool::new(false);
         let result = std::thread::scope(|scope| {
             let (peer, guest, regions) = (&self.peer, &*self.guest, &self.regions[..]);
@@ -525,19 +508,24 @@ impl Vm {
             // No return while it runs: the scope would wait for it.
             while !keeping.is_finished() {
                 let Some(active_uffd) = uffd.as_deref() else { break };
-                let fault = match active_uffd.next(10, None) {
-                    Ok(Next::Fault(fault)) => fault,
-                    Ok(Next::Nothing | Next::Also) => continue,
-                    Err(err) => {
-                        fatal.get_or_insert_with(|| Error::io("its faults", err));
-                        abort_scan(&mut uffd, None);
-                        break;
+                let fault = if let Some(fault) = local_pending_faults.pop_front() {
+                    fault
+                } else {
+                    match active_uffd.next(10, None) {
+                        Ok(Next::Fault(fault)) => fault,
+                        Ok(Next::Event | Next::Nothing | Next::Also) => continue,
+                        Err(err) => {
+                            fatal.get_or_insert_with(|| Error::io("its faults", err));
+                            abort_scan(&mut uffd, None);
+                            break;
+                        }
                     }
                 };
                 let address = fault.address & !(ps - 1);
                 let at = format!("a fault at {address:#x} as its memory was persisted");
                 match self.resolve_persist_fault(
                     active_uffd,
+                    &mut local_pending_faults,
                     fault,
                     &mut clean_ram_blocks,
                     &mut materialized_nodes,
@@ -568,6 +556,7 @@ impl Vm {
         if let Some(active_uffd) = uffd {
             self.filling = Filling::Faults(active_uffd);
         }
+        self.window_dispatch.pending_faults.extend(local_pending_faults);
         for (index, node, range) in materialized_nodes {
             let region = &mut self.regions[index];
             cut(&mut region.pieces, range.start, range.end);

@@ -1275,7 +1275,7 @@ impl Vm {
                 match self.uffd().next(100, Some(bell.fd())) {
                     Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
                     Ok(Next::Also) => bell.answer(),
-                    Ok(Next::Nothing) => {}
+                    Ok(Next::Event | Next::Nothing) => {}
                     Err(err) => return Err(Error::io("its faults", err)),
                 }
             }
@@ -1312,7 +1312,7 @@ impl Vm {
         match self.uffd().next(100, Some(bell.fd())) {
             Ok(Next::Fault(fault)) => self.fault_sync(fault)?,
             Ok(Next::Also) => bell.answer(),
-            Ok(Next::Nothing) => {}
+            Ok(Next::Event | Next::Nothing) => {}
             Err(err) => return Err(Error::io("its faults", err)),
         }
         Ok(())
@@ -1733,9 +1733,12 @@ impl Vm {
                     Error::io(format!("registering collapse {:#x}", base + uz.start), err)
                 })?;
             }
-            self.uffd().writeprotect(base + r.start, r.end - r.start, true).map_err(|err| {
-                Error::io(format!("protecting collapse {:#x}", base + r.start), err)
-            })?;
+            self.uffd_writeprotect(
+                base + r.start,
+                r.end - r.start,
+                true,
+                &format!("protecting collapse {:#x}", base + r.start),
+            )?;
         }
         let pagemap = self.guest.private_pages().map_err(|err| Error::io("its pagemap", err))?;
 
@@ -1832,18 +1835,12 @@ impl Vm {
         }
 
         for dirty in dirty_nodes {
-            let len = (dirty.end - dirty.start) as usize;
-            for off in (0..len).step_by(ps as usize) {
-                let page_off = dirty.start + off as u64;
-                let address = base + page_off;
-                match self.uffd().copy(address, &dirty.bytes[off..off + ps as usize], false) {
-                    Ok(()) => {}
-                    Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-                    Err(err) => {
-                        return Err(Error::io(format!("installing disk page {address:#x}"), err));
-                    }
-                }
-            }
+            self.uffd_copy(
+                base + dirty.start,
+                &dirty.bytes,
+                uffd::Install { protected: false, wake: true },
+                &format!("installing disk node {:#x}", base + dirty.start),
+            )?;
             let region = &mut self.regions[index];
             cut(&mut region.pieces, dirty.start, dirty.end);
             if let Some(disk) = region.disk_mut() {

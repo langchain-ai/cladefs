@@ -48,7 +48,7 @@ impl Vm {
                         self.fault(fault)?;
                         Ok(true)
                     }
-                    Next::Also | Next::Nothing => Ok(false),
+                    Next::Event | Next::Also | Next::Nothing => Ok(false),
                 }
             }
             Filling::Closed | Filling::Eager => Ok(false),
@@ -69,7 +69,7 @@ impl Vm {
                     }
                     // Rung as the reader passed an event on: what shortens the wait for it.
                     Next::Also => self.window_dispatch.bell.answer(),
-                    Next::Nothing => {}
+                    Next::Event | Next::Nothing => {}
                 }
             }
             // Nothing faults: what it waits for is the reader's.
@@ -112,6 +112,64 @@ impl Vm {
             Filling::Closed => &uffd::Closed,
             Filling::Eager => unreachable!("a userfaultfd's call for a VM process with none"),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn check_uffd_retry_stop(
+        daemon: &crate::Daemon,
+        gone: &AtomicBool,
+    ) -> Result<(), Error> {
+        if crate::drain::draining(daemon) {
+            return Err(Error::cancelled("the daemon drains"));
+        }
+        if gone.load(Ordering::Acquire) {
+            return Err(Error::peer_gone("the VM process went"));
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn with_uffd_ops<T>(
+        &mut self,
+        f: impl FnOnce(&mut uffd::Ops<'_>) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let uffd: &dyn Userfaultfd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => &uffd::Closed,
+            Filling::Eager => unreachable!("a userfaultfd's call for a VM process with none"),
+        };
+        let daemon = self.tenant.daemon();
+        let gone = &self.gone;
+        let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+        let mut ops = uffd::Ops::new(
+            uffd,
+            &mut self.window_dispatch.pending_faults,
+            Instant::now() + ANSWER,
+            &mut check_stop,
+        );
+        f(&mut ops)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn uffd_copy(
+        &mut self,
+        start: u64,
+        bytes: &[u8],
+        install: uffd::Install,
+        what: &str,
+    ) -> Result<(), Error> {
+        self.with_uffd_ops(|ops| ops.copy(start, bytes, install, what))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(super) fn uffd_writeprotect(
+        &mut self,
+        start: u64,
+        len: u64,
+        protected: bool,
+        what: &str,
+    ) -> Result<(), Error> {
+        self.with_uffd_ops(|ops| ops.writeprotect(start, len, protected, what))
     }
 
     /// Lists every node of its guest memory resolved, ahead of any touch, for a VM process with no
@@ -241,9 +299,7 @@ impl Vm {
             if disk_dirtied {
                 self.disable_vq_fast_path(index);
             }
-            self.uffd()
-                .writeprotect(address, ps, false)
-                .map_err(|err| Error::io(format!("unprotecting {address:#x}"), err))?;
+            self.uffd_writeprotect(address, ps, false, &format!("unprotecting {address:#x}"))?;
             return Ok(FaultOutcome::Resolved(None));
         }
         if !self.regions[index].is_window() && self.pull_ram(index, offset)? {
@@ -382,10 +438,10 @@ impl Vm {
         not(target_os = "linux"),
         allow(unused_variables, reason = "eager parts are paged in before send_map")
     )]
-    pub(super) fn install(&self, index: usize, offset: u64, len: u64) -> Result<(), Error> {
+    pub(super) fn install(&mut self, index: usize, offset: u64, len: u64) -> Result<(), Error> {
         match &self.filling {
             #[cfg(target_os = "linux")]
-            Filling::Faults(uffd) => self.install_with(&**uffd, index, offset, len, false),
+            Filling::Faults(_) => self.install_with_wp(index, offset, len, false, false),
             #[cfg(target_os = "linux")]
             Filling::Closed => Err(Error::peer_gone("userfaultfd closed (VM gone)")),
             // Already paged in before `send_map` by `page_in_pieces`.
@@ -401,7 +457,7 @@ impl Vm {
         allow(unused_variables, reason = "eager parts are paged in before send_map")
     )]
     pub(super) fn install_dontwake(
-        &self,
+        &mut self,
         index: usize,
         offset: u64,
         len: u64,
@@ -414,7 +470,7 @@ impl Vm {
         allow(unused_variables, reason = "eager parts are paged in before send_map")
     )]
     pub(super) fn install_dontwake_wp(
-        &self,
+        &mut self,
         index: usize,
         offset: u64,
         len: u64,
@@ -422,7 +478,7 @@ impl Vm {
     ) -> Result<(), Error> {
         match &self.filling {
             #[cfg(target_os = "linux")]
-            Filling::Faults(uffd) => self.install_with_wp(&**uffd, index, offset, len, true, wp),
+            Filling::Faults(_) => self.install_with_wp(index, offset, len, true, wp),
             #[cfg(target_os = "linux")]
             Filling::Closed => Err(Error::peer_gone("userfaultfd closed (VM gone)")),
             // Already paged in before `send_map` by `page_in_pieces`.
@@ -445,17 +501,27 @@ impl Vm {
     /// `BlockDevice` (board 15793).
     #[cfg(target_os = "linux")]
     pub(super) fn install_dontwake_wp_or_stale(
-        &self,
+        &mut self,
         index: usize,
         offset: u64,
         len: u64,
         wp: bool,
     ) -> Result<Option<(u64, u64)>, Error> {
-        let Filling::Faults(uffd) = &self.filling else {
-            return Ok(None);
+        let uffd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
+            // Already paged in before `send_map` by `page_in_pieces`.
+            Filling::Eager => return Ok(None),
         };
-        self.install_inner(
-            &**uffd,
+        let daemon = self.tenant.daemon();
+        let gone = &self.gone;
+        let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+        install_inner_on(
+            &self.regions,
+            &self.runtime,
+            uffd,
+            &mut self.window_dispatch.pending_faults,
+            &mut check_stop,
             index,
             offset,
             len,
@@ -511,34 +577,43 @@ impl Vm {
         }
         bucket_cell::buggify::probe("fdisk_retired_piece_recovered");
         self.check_image_healthy(index, &format!("installing backing page at {offset:#x}"))?;
-        match self.uffd().copy_dontwake(address, &page, force_wp) {
-            Ok(()) => {}
-            Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {}
-            Err(err) => {
-                return Err(Error::io(format!("installing backing page at {address:#x}"), err));
-            }
-        }
+        self.uffd_copy(
+            address,
+            &page,
+            uffd::Install { protected: force_wp, wake: false },
+            &format!("installing backing page at {address:#x}"),
+        )?;
         self.check_image_healthy(index, &format!("installing backing page at {offset:#x}"))?;
         Ok(())
     }
 
-    /// Non-blocking variant of [`Vm::install_with`]: installs all already-present pages in
+    /// Non-blocking variant of [`Vm::install_with_wp`]: installs all already-present pages in
     /// `offset..offset + len` and returns `Ok(None)` when the entire range was installed, or
     /// `Ok(Some((at, remaining_len)))` as soon as a page's part is missing/evicted so the caller
     /// can re-enqueue it asynchronously without calling `block_on(bring_in)` on `Vm::run` (review
     /// 380 finding 2298).
     #[cfg(target_os = "linux")]
     pub(super) fn try_install_present(
-        &self,
+        &mut self,
         index: usize,
         offset: u64,
         len: u64,
     ) -> Result<Option<(u64, u64)>, Error> {
-        let Filling::Faults(uffd) = &self.filling else {
-            return Ok(None);
+        let uffd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
+            // Already paged in before `send_map` by `page_in_pieces`.
+            Filling::Eager => return Ok(None),
         };
-        self.install_inner(
-            &**uffd,
+        let daemon = self.tenant.daemon();
+        let gone = &self.gone;
+        let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+        install_inner_on(
+            &self.regions,
+            &self.runtime,
+            uffd,
+            &mut self.window_dispatch.pending_faults,
+            &mut check_stop,
             index,
             offset,
             len,
@@ -551,34 +626,38 @@ impl Vm {
         )
     }
 
-    /// [`Vm::install`] / [`Vm::install_dontwake`] through `uffd`: fast-paths already-present runs
-    /// and batches contiguous pages into one `UFFDIO_CONTINUE` ioctl per run (falling back
-    /// page-by-page on `EEXIST`) rather than issuing one `block_on` and one ioctl per 4 KiB page
+    /// [`Vm::install`] / [`Vm::install_dontwake`]: fast-paths already-present runs and batches
+    /// contiguous pages into one `UFFDIO_CONTINUE` ioctl per run, resuming from partial `EAGAIN`
+    /// counts, draining pending events on zero-progress `EAGAIN`, and skipping already-present
+    /// (`EEXIST`) pages rather than issuing one `block_on` and one ioctl per 4 KiB page
     /// (board 15486, review 399 finding 2433).
     #[cfg(target_os = "linux")]
-    pub(super) fn install_with(
-        &self,
-        uffd: &dyn Userfaultfd,
-        index: usize,
-        offset: u64,
-        len: u64,
-        dontwake: bool,
-    ) -> Result<(), Error> {
-        self.install_with_wp(uffd, index, offset, len, dontwake, false)
-    }
-
-    #[cfg(target_os = "linux")]
     pub(super) fn install_with_wp(
-        &self,
-        uffd: &dyn Userfaultfd,
+        &mut self,
         index: usize,
         offset: u64,
         len: u64,
         dontwake: bool,
         wp: bool,
     ) -> Result<(), Error> {
-        let missing = self.install_inner(
+        let uffd = match &self.filling {
+            Filling::Faults(uffd) => &**uffd,
+            Filling::Closed => return Err(Error::peer_gone("userfaultfd closed (VM gone)")),
+            Filling::Eager => {
+                return Err(Error::internal(
+                    "install_with_wp called on eager VM without userfaultfd",
+                ));
+            }
+        };
+        let daemon = self.tenant.daemon();
+        let gone = &self.gone;
+        let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+        let missing = install_inner_on(
+            &self.regions,
+            &self.runtime,
             uffd,
+            &mut self.window_dispatch.pending_faults,
+            &mut check_stop,
             index,
             offset,
             len,
@@ -597,150 +676,198 @@ impl Vm {
     pub(super) fn install_inner(
         &self,
         uffd: &dyn Userfaultfd,
+        pending_faults: &mut std::collections::VecDeque<Fault>,
         index: usize,
         offset: u64,
         len: u64,
         opts: InstallOptions,
     ) -> Result<Option<(u64, u64)>, Error> {
-        let allow_sync_refetch = matches!(opts.refetch, RefetchPolicy::SyncRefetch);
-        let dontwake = matches!(opts.wake, WakePolicy::DontWake);
-        let wp = opts.write_protect;
-        let allow_stale_fallback = opts.stale_fallback;
-        let ps = page_size();
-        let region = &self.regions[index];
-        let base = region.described.base_host_virt_addr;
-        let mut at = offset;
-        while at < offset + len {
-            let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
-                at += ps;
-                continue;
-            };
-            if at >= piece_offset + piece.len {
-                at += ps;
-                continue;
-            }
-            let end = (offset + len).min(piece_offset + piece.len);
-            // COPY/CONTINUE never overwrite present pages (EEXIST). A live file
-            // piece must nevertheless never point into a zero or lazy mapping.
-            if let Some(disk) = region.disk()
-                && (ranges_overlap(&disk.lazy_ranges, at..end)
-                    || !region.layout.unregistered_zeros_in(at..end).is_empty())
-            {
-                return Err(Error::conflict(disk.monitor.conflict(
-                    disk.id,
-                    format!(
-                        "install over lazy/zero mapping offset={at:#x} end={end:#x} wp={wp} gen={}",
-                        disk.lru_gen
-                    ),
-                )));
-            }
-            let pages_left = (end - at) / ps;
-            let page = piece.page + (at - piece_offset) / ps;
-            let expected = PhysLocation {
-                arena: piece.at.arena,
-                offset: piece.at.offset + (at - piece_offset),
-            };
-            let advanced = loop {
-                let mut installed: Option<Result<u64, std::io::Error>> = None;
-                piece.cached.each_present(page..page + pages_left, &mut |present| {
-                    if installed.is_some() || present.page != page {
-                        return;
-                    }
-                    let address = base + at;
-                    let run_pages = present.count.min(pages_left);
-                    let run_bytes = run_pages * ps;
-                    installed = Some(
-                        if let Some(slab) = present.slab
-                            && present.at == expected
-                        {
-                            // In the VM's page tables from now on: punched as it is freed.
-                            slab.list();
-                            let do_continue = |addr: u64, bytes: u64| {
-                                if dontwake {
-                                    uffd.continue_dontwake(addr, bytes, wp)
+        let daemon = self.tenant.daemon();
+        let gone = &self.gone;
+        let mut check_stop = || Self::check_uffd_retry_stop(daemon, gone);
+        install_inner_on(
+            &self.regions,
+            &self.runtime,
+            uffd,
+            pending_faults,
+            &mut check_stop,
+            index,
+            offset,
+            len,
+            opts,
+        )
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn install_inner_on(
+    regions: &[Region],
+    runtime: &tokio::runtime::Handle,
+    uffd: &dyn Userfaultfd,
+    pending_faults: &mut std::collections::VecDeque<Fault>,
+    check_stop: &mut dyn FnMut() -> Result<(), Error>,
+    index: usize,
+    offset: u64,
+    len: u64,
+    opts: InstallOptions,
+) -> Result<Option<(u64, u64)>, Error> {
+    enum Step {
+        Advance(u64),
+        Exists(u64),
+        RetryAfterEvents,
+        RetrySinglePage,
+    }
+
+    let allow_sync_refetch = matches!(opts.refetch, RefetchPolicy::SyncRefetch);
+    let dontwake = matches!(opts.wake, WakePolicy::DontWake);
+    let wp = opts.write_protect;
+    let allow_stale_fallback = opts.stale_fallback;
+    let ps = page_size();
+    let region = &regions[index];
+    let base = region.described.base_host_virt_addr;
+    let install = uffd::Install { protected: wp, wake: !dontwake };
+    let mut at = offset;
+    while at < offset + len {
+        let Some((&piece_offset, piece)) = region.pieces.range(..=at).next_back() else {
+            at += ps;
+            continue;
+        };
+        if at >= piece_offset + piece.len {
+            at += ps;
+            continue;
+        }
+        let end = (offset + len).min(piece_offset + piece.len);
+        // COPY/CONTINUE never overwrite present pages (EEXIST). A live file
+        // piece must nevertheless never point into a zero or lazy mapping.
+        if let Some(disk) = region.disk()
+            && (ranges_overlap(&disk.lazy_ranges, at..end)
+                || !region.layout.unregistered_zeros_in(at..end).is_empty())
+        {
+            return Err(Error::conflict(disk.monitor.conflict(
+                disk.id,
+                format!(
+                    "install over lazy/zero mapping offset={at:#x} end={end:#x} wp={wp} gen={}",
+                    disk.lru_gen
+                ),
+            )));
+        }
+        let pages_left = (end - at) / ps;
+        let page = piece.page + (at - piece_offset) / ps;
+        let expected =
+            PhysLocation { arena: piece.at.arena, offset: piece.at.offset + (at - piece_offset) };
+        let mut zero_progress_retries = 0u32;
+        let mut single_page = false;
+        let deadline = Instant::now() + ANSWER;
+        let advanced = loop {
+            let mut step: Option<Result<Step, std::io::Error>> = None;
+            piece.cached.each_present(page..page + pages_left, &mut |present| {
+                if step.is_some() || present.page != page {
+                    return;
+                }
+                let address = base + at;
+                let run_pages = if single_page { 1 } else { present.count.min(pages_left) };
+                let run_bytes = run_pages * ps;
+                step = Some(
+                    if let Some(slab) = present.slab
+                        && present.at == expected
+                    {
+                        // In the VM's page tables from now on: punched as it is freed.
+                        slab.list();
+                        match uffd.continue_once(address, run_bytes, install) {
+                            Ok(uffd::FillOutcome::Done) => Ok(Step::Advance(run_bytes)),
+                            Ok(uffd::FillOutcome::Again { copied }) if copied > 0 => {
+                                if copied > run_bytes || !copied.is_multiple_of(ps) {
+                                    Err(std::io::Error::other(format!(
+                                        "invalid partial continue count {copied} of {run_bytes}"
+                                    )))
                                 } else {
-                                    uffd.continue_(addr, bytes, wp)
+                                    Ok(Step::Advance(copied))
                                 }
-                            };
-                            match do_continue(address, run_bytes) {
-                                Ok(()) => Ok(run_bytes),
-                                Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
-                                    if run_pages > 1 {
-                                        let mut res = Ok(run_bytes);
-                                        for off in (0..run_bytes).step_by(ps as usize) {
-                                            match do_continue(address + off, ps) {
-                                                Ok(()) => {}
-                                                Err(e)
-                                                    if e.raw_os_error() == Some(libc::EEXIST) => {}
-                                                Err(e) => {
-                                                    res = Err(e);
-                                                    break;
-                                                }
+                            }
+                            Ok(uffd::FillOutcome::Again { .. }) => Ok(Step::RetryAfterEvents),
+                            Ok(uffd::FillOutcome::Exists) => Ok(Step::Exists(address)),
+                            Err(err)
+                                if err.raw_os_error() == Some(libc::ENOENT) && run_bytes > ps =>
+                            {
+                                Ok(Step::RetrySinglePage)
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        let mut bytes = vec![0; ps as usize];
+                        present
+                            .slab
+                            .map_or(Err(std::io::ErrorKind::NotFound.into()), |slab| {
+                                slab.read(present.at.offset - slab.location().offset, &mut bytes)
+                            })
+                            .and_then(|()| {
+                                uffd.copy_once(address, &bytes, install).and_then(|outcome| {
+                                    match outcome {
+                                        uffd::FillOutcome::Done => Ok(Step::Advance(ps)),
+                                        uffd::FillOutcome::Again { copied } if copied > 0 => {
+                                            if copied > ps || !copied.is_multiple_of(ps) {
+                                                Err(std::io::Error::other(format!(
+                                                    "invalid partial copy count {copied} of {ps}"
+                                                )))
+                                            } else {
+                                                Ok(Step::Advance(copied))
                                             }
                                         }
-                                        res
-                                    } else {
-                                        Ok(ps)
-                                    }
-                                }
-                                Err(err) => Err(err),
-                            }
-                        } else {
-                            let mut bytes = vec![0; ps as usize];
-                            present
-                                .slab
-                                .map_or(Err(std::io::ErrorKind::NotFound.into()), |slab| {
-                                    slab.read(
-                                        present.at.offset - slab.location().offset,
-                                        &mut bytes,
-                                    )
-                                })
-                                .and_then(|()| {
-                                    let res = if dontwake {
-                                        uffd.copy_dontwake(address, &bytes, wp)
-                                    } else {
-                                        uffd.copy(address, &bytes, wp)
-                                    };
-                                    match res {
-                                        Ok(()) => Ok(ps),
-                                        Err(err) if err.raw_os_error() == Some(libc::EEXIST) => {
-                                            Ok(ps)
+                                        uffd::FillOutcome::Again { .. } => {
+                                            Ok(Step::RetryAfterEvents)
                                         }
-                                        Err(err) => Err(err),
+                                        uffd::FillOutcome::Exists => Ok(Step::Exists(address)),
                                     }
                                 })
-                        },
-                    );
-                });
-                match installed {
-                    Some(Ok(bytes)) => break bytes,
-                    Some(Err(err)) => {
-                        return Err(Error::io(format!("installing {:#x}", base + at), err));
+                            })
+                    },
+                );
+            });
+            match step {
+                Some(Ok(Step::Advance(bytes))) => break bytes,
+                Some(Ok(Step::Exists(addr))) => {
+                    if !dontwake {
+                        uffd.wake(addr, ps)
+                            .map_err(|err| Error::io(format!("waking {addr:#x}"), err))?;
                     }
-                    // Not yet present or evicted before the look: return remaining range when
-                    // non-blocking (review 380 finding 2298), or page in synchronously on barrier
-                    // / prefault paths.
-                    None => {
-                        if !allow_sync_refetch {
+                    break ps;
+                }
+                Some(Ok(Step::RetryAfterEvents)) => {
+                    // Cache part lock has been released by `each_present`; drain pending uffd
+                    // events (preserving faults in `pending_faults`) before retrying.
+                    let mut ops = uffd::Ops::new(uffd, pending_faults, deadline, check_stop);
+                    ops.wait_for_eagain_clear(&mut zero_progress_retries)?;
+                }
+                Some(Ok(Step::RetrySinglePage)) => {
+                    single_page = true;
+                }
+                Some(Err(err)) => {
+                    return Err(Error::io(format!("installing {:#x}", base + at), err));
+                }
+                // Not yet present or evicted before the look: return remaining range when
+                // non-blocking (review 380 finding 2298), or page in synchronously on barrier
+                // / prefault paths.
+                None => {
+                    if !allow_sync_refetch {
+                        return Ok(Some((at, (offset + len) - at)));
+                    }
+                    if allow_stale_fallback && piece.cached.is_retired() {
+                        return Ok(Some((at, (offset + len) - at)));
+                    }
+                    // cladefs: outside the simulation: a VM memory thread blocks on the
+                    // runtime.
+                    match runtime.block_on(piece.cached.clone().bring_in(page)) {
+                        Ok(_) => {}
+                        Err(Errno::ENOENT) if allow_stale_fallback => {
                             return Ok(Some((at, (offset + len) - at)));
                         }
-                        if allow_stale_fallback && piece.cached.is_retired() {
-                            return Ok(Some((at, (offset + len) - at)));
-                        }
-                        // cladefs: outside the simulation: a VM memory thread blocks on the
-                        // runtime.
-                        match self.runtime.block_on(piece.cached.clone().bring_in(page)) {
-                            Ok(_) => {}
-                            Err(Errno::ENOENT) if allow_stale_fallback => {
-                                return Ok(Some((at, (offset + len) - at)));
-                            }
-                            Err(errno) => return Err(Error::cell("paging in", errno)),
-                        }
+                        Err(errno) => return Err(Error::cell("paging in", errno)),
                     }
                 }
-            };
-            at += advanced;
-        }
-        Ok(None)
+            }
+        };
+        at += advanced;
     }
+    Ok(None)
 }

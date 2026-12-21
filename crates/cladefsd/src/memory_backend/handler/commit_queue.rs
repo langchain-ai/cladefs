@@ -641,7 +641,7 @@ impl Vm {
                             handle.reply_bell.answer();
                             Ok(())
                         }
-                        Ok(Next::Nothing) => Ok(()),
+                        Ok(Next::Event | Next::Nothing) => Ok(()),
                         Err(err) => Err(Error::io("polling faults", err)),
                     },
                     Filling::Closed | Filling::Eager => handle
@@ -787,7 +787,7 @@ impl Vm {
                                     }
                                 }
                                 Ok(Next::Also) => self.window_dispatch.bell.answer(),
-                                Ok(Next::Nothing) => {}
+                                Ok(Next::Event | Next::Nothing) => {}
                                 Err(err) => {
                                     log::error!(
                                         "cladefsd: polling faults while quiescing commit queue for \
@@ -854,7 +854,7 @@ impl Vm {
                     {
                         Next::Fault(fault) => self.fault_sync(fault)?,
                         Next::Also => reply_bell.answer(),
-                        Next::Nothing => {}
+                        Next::Event | Next::Nothing => {}
                     }
                 }
                 Filling::Closed | Filling::Eager => {
