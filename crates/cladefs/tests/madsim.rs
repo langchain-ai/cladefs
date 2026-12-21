@@ -3160,6 +3160,8 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
 
     for use_precopy in [false, true] {
         let (_parent, child) = fork_ephemeral(&node(), &mgr).await.unwrap();
+        let daemon = daemon_on(nodes[0].id()).expect("daemon booted");
+        let host_bucket = daemon.home_bucket().expect("host home bucket");
         let child_id = cladefs::CellId { tenant: 0, id: child };
         let expected: std::collections::BTreeMap<u64, Vec<u8>> =
             (1..=6u64).map(|seq| (seq, block_of(if use_precopy { 20 } else { 10 }, seq))).collect();
@@ -3190,7 +3192,7 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
             });
             written_rx.await.unwrap();
 
-            let segs_before_precopy = bucket.stats().uploaded(Upload::Segments);
+            let segs_before_precopy = host_bucket.stats().uploaded(Upload::Segments);
             mgr.spawn(async move {
                 connect(1)
                     .await
@@ -3207,7 +3209,7 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
 
             // Wait for background pre-copy to upload at least one `Continued` segment for 1..=4.
             let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
-            while bucket.stats().uploaded(Upload::Segments) <= segs_before_precopy {
+            while host_bucket.stats().uploaded(Upload::Segments) <= segs_before_precopy {
                 assert!(
                     madsim::time::Instant::now() < deadline,
                     "pre-copy never uploaded a segment"
@@ -3299,9 +3301,8 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
             .await
             .unwrap();
 
-        let daemon = daemon_on(nodes[0].id()).expect("daemon booted");
         let fetches_before = cladefs::bucket::memory_on(daemon.host()).fetches();
-        let stats_before = bucket.stats();
+        let stats_before = host_bucket.stats();
 
         let read_back = node()
             .spawn({
@@ -3331,7 +3332,7 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
         }
 
         let fetches_after = cladefs::bucket::memory_on(daemon.host()).fetches();
-        let stats_after = bucket.stats();
+        let stats_after = host_bucket.stats();
         let part_cache_parts = fetches_after.parts(Source::PartCache).count
             - fetches_before.parts(Source::PartCache).count;
         let part_cache_tails =
