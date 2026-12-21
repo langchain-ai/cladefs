@@ -162,7 +162,7 @@ test_suite(
     visibility = ["//visibility:public"],
 )
 
-# Coverage-guided madsim fuzz tests (run with `--config=madsim-fuzz`).
+# Coverage-guided madsim fuzz tests (run with always-on SanCov `--config=madsim`).
 test_suite(
     name = "madsim_fuzz_tests",
     tags = [

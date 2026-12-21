@@ -198,16 +198,28 @@ reaching what those can't reach, or reach only by luck: a pure function's edge c
 malformed inputs, an interleaving. A unit test restating its code (a map's insert and remove, a
 getter, a constant) is never written; one found is deleted, saying so in a `Weakens-tests:` line.
 
-## One simulator: the madsim world
+## One simulator: the unified coverage-guided madsim world
 
-The user's rule (2026-11-27, board 14493), FoundationDB's way: cladefs has one simulator, the madsim
-world (`crates/cladefs/tests/madsim.rs`, doc-24), which runs real cladefsd daemons under one seed.
-`local_cell::sim` (`crates/local_cell/src/sim`) is frozen: no new feature, step, profile or check
-goes into it. A new feature's simulation goes into the madsim world. `local_cell::sim`'s step families
-move there one by one as workloads in its swarm, each family's rule searches moving with it, and are
-deleted from `local_cell::sim` once the madsim world catches their rules (boards 14565-14571).
-A rare interleaving comes from a BUGGIFY site in production code (`bucket_cell::buggify`), never from
-a harness faking it; seeds cost compute, run in parallel, not a cheaper simulator.
+The user's rule (2026-11-27, board 14493; unified 2026-12-20), FoundationDB's way: cladefs has one
+simulator, the unified coverage-guided MadSim world (`crates/cladefs/tests/sim/`, shared by
+`crates/cladefs/tests/madsim_fuzz.rs` and `crates/cladefs/tests/madsim.rs`, doc-24), which runs real
+`cladefsd` daemons under one seed with always-on LLVM SanCov + CmpLog + protocol `StateTrace`
+(`--config=madsim`; `local_cell::sim` has been retired and deleted).
+
+- **Impossible to bypass:** Every distributed enum (`Fsync`, `FsyncLevel`, `Kind`, `CellKind`,
+  `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`, `Decision`),
+  daemon config section (`BucketConfig`, `DaemonConfig`, `DiskDefaultsConfig`, `DiskEntryConfig`,
+  `MemoryConfig`, `PeersConfig`), and `bucket_cell::Rules` entry is exhaustively matched in
+  `crates/cladefs/tests/sim/coverage_guards.rs` (`#[deny(clippy::wildcard_enum_match_arm)]`);
+  every proto RPC in `cladefsd.proto` and `peer.proto` is inventoried in
+  `crates/cladefs/tests/sim/rpc_inventory.rs` (checked in CI by `scripts/tests/test_sim_exhaustiveness.py`
+  and `scripts/test-weakening.py`); request builders in `sim/rpc.rs` ban `..Default::default()`
+  (`scripts/rust-rules.py`'s `sim-no-default-request`); and `sim_corpus_reaches_all_modes_and_buggify_sites`
+  asserts at runtime that every active mode, config family, Peer WAL phase, and live SanCov edge
+  coverage is hit.
+- A rare interleaving comes from a `BUGGIFY` site in production code (`bucket_cell::buggify`), never
+  from a harness faking it; seeds and coverage-guided mutations cost compute, run in parallel, not a
+  cheaper simulator.
 
 ## A daemon's state lives on Host/Daemon, not in statics (or say why)
 
@@ -227,11 +239,13 @@ the daemon's (a listener, a cell's I/O, a client of a service) gets a path in it
 
 Every tool below runs through Bazel (never raw `cargo`):
 
-- **MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test`):** Deterministic
-  multi-host simulator running real `cladefsd` daemons, collectors, and bucket faults under one
-  seed (`crates/cladefs/tests/madsim.rs`, `workloads/`). Inject rare interleavings in production
-  code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`),
-  and record protocol violations with `buggify::violated(...)`.
+- **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):**
+  Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd`
+  daemons, collectors, Peer WAL, ephemeral migrations/promotions, persistent handovers, GCS
+  regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov
+  8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`). Inject
+  rare interleavings in production code with `bucket_cell::buggify!` / `buggify::hold(...)`
+  (enabled via `buggify::enable(seed)`), and record protocol violations with `buggify::violated(...)`.
 - **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):**
   Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via
   `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`). Every rule/guard must

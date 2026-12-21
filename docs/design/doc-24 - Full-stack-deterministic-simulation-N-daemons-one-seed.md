@@ -796,3 +796,42 @@ night, where our soak runs 2,000 a profile; and code probes, situations rather t
   them out.
 - The simulation does not cover the kernel paths (DAX, FUSE, userfaultfd), which keep their own
   tools.
+
+
+## Unified coverage-guided MadSim architecture (2026-12-20)
+
+Following PR #320 (distributed Peer WAL, `storage` v12 / `layout` v44), the fragmented simulation
+harnesses (`madsim.rs` + `madsim/world.rs` + `madsim/workloads/*`, standalone `madsim_fuzz.rs`, and
+the frozen legacy `crates/local_cell/src/sim/`) were rewritten into one unified, coverage-guided
+MadSim architecture:
+
+1. **Always-on LLVM SanCov + CmpLog + `StateTrace` (`--config=madsim`):**
+   - `--config=madsim` enables `--//tools/bazel:fuzz=true` unconditionally (`--config=madsim-fuzz`
+     is retained as an alias). Every instrumented `cladefs_rust_library` links
+     `//crates/fuzz_engine:sancov_rt` (`crates/fuzz_engine/src/sancov_rt.c`, `alwayslink = True`)
+     so every MadSim test binary links cleanly while `fuzz_engine::CoverageMap` and `CmpLogGuard`
+     read live 8-bit edge counters and comparison operands.
+   - `fuzz_engine` supports fixed-width record-aligned mutation (`RecordLayout`, `mutate_records`)
+     and record-first crash minimization so mutations insert, delete, swap, duplicate, and splice
+     whole distributed operations cleanly.
+2. **One shared engine in `crates/cladefs/tests/sim/`:**
+   - `cluster.rs` (instance-scoped `Cluster` with zero process-global state leaks across iterations),
+     `config.rs` (all real daemon `Config` knobs including Peer WAL, alternating AZs, scoped sites,
+     multi-disk JBOD, NVMe part cache, zstd on/off, `defer_warm`, `inline_cleanup`, `RatchetPolicy`,
+     storage v11 rolling-upgrade floor + live v12 ratchet, GCS regional/zonal, NVMe latency,
+     `BUGGIFY`), `ops.rs` (single 52-variant `Op` enum), `tape.rs` (bidirectional fixed-width byte
+     tape codec), `model.rs` (unified linearizability oracle with cold, Peer WAL, local-ordered,
+     and unsure durability tiers), `executor.rs` (running on the `sim-manager` node with an IP
+     address), `observer.rs` (`StateTrace` + `CoverageReport`), `seed_gen.rs` (`SeedProfile`),
+     `corpus.rs`, and `rules.rs` (negative rule searches including `wal_follows` migrated from
+     retired `crates/local_cell/src/sim/`).
+3. **Compile-time & CI exhaustiveness ("pit of success"):**
+   - `sim/coverage_guards.rs` (`#[deny(clippy::wildcard_enum_match_arm)]`) exhaustively matches all
+     distributed enums, daemon `Config` sections, and `bucket_cell::Rules`.
+   - `sim/rpc_inventory.rs` + `scripts/tests/test_sim_exhaustiveness.py` verify 1-to-1 coverage of
+     every `rpc` in `cladefsd.proto` and `peer.proto`, with `scripts/test-weakening.py` guarding
+     `OutOfScope` exemptions.
+   - `sim/rpc.rs` + `scripts/rust-rules.py` (`sim-no-default-request`) ban `..Default::default()`
+     on control-API request structs inside `tests/sim/`.
+   - `sim_corpus_reaches_all_modes_and_buggify_sites` verifies at runtime that the unified corpus
+     reaches every active mode, bucket backend, Peer WAL milestone, and live SanCov edges.

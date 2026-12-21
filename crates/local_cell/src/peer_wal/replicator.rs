@@ -386,6 +386,9 @@ impl PeerWalReplicator {
                 }
             };
             let peer = stream.peer().clone();
+            if bucket_cell::buggify!(0.25) {
+                bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+            }
             // Rule `cas_before_ack`: publish `wal_peer` in `<C>head` BEFORE using `stream` to ACK.
             if let Err(err) = self.head.set_wal_peer(Some(peer)).await {
                 stream.close(true).await;
@@ -493,6 +496,9 @@ impl PeerWalReplicator {
 
         match plan {
             ReplicatePlan::Attached(stream) => {
+                if bucket_cell::buggify!(0.15) {
+                    bucket_cell::buggify::hold(std::time::Duration::from_millis(200)).await;
+                }
                 let peer_fut = stream.append(Arc::clone(&record));
                 let cold_fut = self.cold.wait_for(seq);
                 tokio::select! {
@@ -702,6 +708,9 @@ impl PeerWalReplicator {
         };
 
         let new_peer = new_stream.peer().clone();
+        if bucket_cell::buggify!(0.25) {
+            bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+        }
         // Enter `Handoff` and compute `watermark` / initial `need_cold` in the SAME lock section
         // so every commit that snapshotted `Ctrl::Attached { old }` during `open_stream` has
         // `seq < watermark` and is guaranteed uploaded to S3 (`need_cold >= watermark - 1`) before
@@ -777,6 +786,9 @@ impl PeerWalReplicator {
             }
         }
 
+        if bucket_cell::buggify!(0.25) {
+            bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+        }
         // Swap `<C>head.wal_peer: old -> new_peer` while dual-acking continues (`zero pause`).
         match self.head.swap_wal_peer(Some(draining_peer.clone()), Some(new_peer)).await {
             Ok(true) => {
@@ -786,6 +798,9 @@ impl PeerWalReplicator {
                     g.ctrl = Ctrl::Attached { stream: Arc::clone(&new_stream) };
                 }
                 self.state_changed.notify_waiters();
+                if bucket_cell::buggify!(0.25) {
+                    bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+                }
                 // Rule `drop_after_cas`: only drop `old` AFTER the CAS succeeded!
                 old.close(true).await;
                 self.spawn_drain_watcher(new_stream);
@@ -874,6 +889,9 @@ impl PeerWalReplicator {
         if !self.wait_cold_or_closing(target_cold).await {
             return;
         }
+        if bucket_cell::buggify!(0.25) {
+            bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+        }
 
         if self.head.swap_wal_peer(Some(failed_peer.clone()), None).await.is_err() {
             return;
@@ -933,6 +951,9 @@ impl PeerWalReplicator {
                 Ctrl::Detached => (Vec::new(), None),
             }
         };
+        if bucket_cell::buggify!(0.25) {
+            bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+        }
         let res = self.head.set_wal_peer(None).await;
         if res.is_ok() {
             for stream in streams {

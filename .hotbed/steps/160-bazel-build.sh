@@ -29,7 +29,5 @@ trap '"${bazel_cmd[@]}" shutdown' EXIT
   //scripts/tests:all
 # Exercise the optimized Stateright model checker on the smallest model.
 "${bazel_cmd[@]}" test --jobs="$jobs" //crates/spec_models:placed_parts_spec_test
-"${bazel_cmd[@]}" build --jobs="$jobs" --config=madsim //:madsim_tests
-"${bazel_cmd[@]}" build --jobs="$jobs" --config=sim \
-  //crates/local_cell:shuttle_test \
-  //crates/local_cell:local_cell_sim_test
+"${bazel_cmd[@]}" build --jobs="$jobs" --config=madsim //:madsim_tests //:madsim_fuzz_tests
+"${bazel_cmd[@]}" build --jobs="$jobs" --config=sim //crates/local_cell:shuttle_test

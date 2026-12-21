@@ -4,16 +4,24 @@
 
 //! Coverage-guided fuzzing loop, corpus management, seed loading, and crash minimization.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::alloc::HeapGuard;
-use crate::mutator::{Dictionary, Rng, generate_i2s_candidates, mutate};
+use crate::mutator::{Dictionary, Rng, generate_i2s_candidates, mutate, mutate_records};
 use crate::running::{Running, Watchdog};
 use crate::sancov::{CmpEntry, CmpLogGuard, CoverageMap, sancov_active};
 use crate::state::{StateMap, StateTrace};
+
+/// Optional fixed-width schedule tape layout (`header_bytes + N * record_bytes`) enabling
+/// record-aligned mutations and record-first crash minimization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordLayout {
+    pub header_bytes: usize,
+    pub record_bytes: usize,
+}
 
 /// Configuration for a coverage-guided fuzzing run.
 #[derive(Clone, Debug)]
@@ -51,6 +59,8 @@ pub struct FuzzConfig {
     pub state_feedback: bool,
     /// The most distinct state tuples the run tracks ([`crate::state`]); past it, none is novel.
     pub max_state_features: usize,
+    /// Optional structured record layout for schedule-tape fuzzers.
+    pub record_layout: Option<RecordLayout>,
 }
 
 impl FuzzConfig {
@@ -102,7 +112,15 @@ impl FuzzConfig {
             dictionary: Vec::new(),
             state_feedback: env_u64("CLADEFS_FUZZ_STATE") != Some(0),
             max_state_features: 1 << 16,
+            record_layout: None,
         }
+    }
+
+    /// Configures record-aligned schedule mutations and record-first crash minimization.
+    pub fn record_layout(mut self, header_bytes: usize, record_bytes: usize) -> Self {
+        self.record_layout =
+            (record_bytes > 0).then_some(RecordLayout { header_bytes, record_bytes });
+        self
     }
 
     /// Sets the maximum mutated input length in bytes.
@@ -366,7 +384,20 @@ where
 
     let mut corpus: Vec<Entry> = Vec::new();
     let mut seen_hashes: HashSet<u64> = HashSet::new();
-    let mut i2s_queue: Vec<Vec<u8>> = Vec::new();
+    // Bounded FIFO queue for CmpLog input-to-state candidates so one newly discovered corpus item
+    // cannot starve structured/record mutations or bury earlier seeds (LIFO starvation).
+    const MAX_I2S_QUEUE: usize = 256;
+    let i2s_per_find = if config.record_layout.is_some() { 12 } else { 48 };
+    let i2s_per_seed = if config.record_layout.is_some() { 8 } else { 32 };
+    let mut i2s_queue: VecDeque<Vec<u8>> = VecDeque::with_capacity(MAX_I2S_QUEUE);
+    let push_i2s = |queue: &mut VecDeque<Vec<u8>>, cands: Vec<Vec<u8>>| {
+        for cand in cands {
+            if queue.len() >= MAX_I2S_QUEUE {
+                queue.pop_front();
+            }
+            queue.push_back(cand);
+        }
+    };
     let mut executions = 0u64;
     let mut cmplog_solved = 0u64;
     let mut state_finds = 0u64;
@@ -384,8 +415,8 @@ where
         executions += 1;
         if active {
             dict.absorb_cmplog(&cmps);
-            let cands = generate_i2s_candidates(&seed, &cmps, 32);
-            i2s_queue.extend(cands);
+            let cands = generate_i2s_candidates(&seed, &cmps, i2s_per_seed);
+            push_i2s(&mut i2s_queue, cands);
         }
         if !active || found.anything(feedback.guided) || corpus.is_empty() {
             corpus.push(Entry { input: seed, states: found.state_set });
@@ -406,7 +437,12 @@ where
             break;
         }
 
-        let from_i2s = if let Some(cand) = i2s_queue.pop() {
+        // Interleave CmpLog i2s candidates (25% of iterations) with evolutionary/record mutations
+        // (75%) so heavy-edge targets cannot starve `select_corpus_index` / `mutate_records`.
+        let from_i2s = if !i2s_queue.is_empty()
+            && rng.below(4) == 0
+            && let Some(cand) = i2s_queue.pop_front()
+        {
             candidate = cand;
             true
         } else {
@@ -419,7 +455,19 @@ where
             } else {
                 None
             };
-            mutate(&mut candidate, other, &dict, config.max_len, &mut rng);
+            if let Some(layout) = config.record_layout {
+                mutate_records(
+                    &mut candidate,
+                    other,
+                    &dict,
+                    layout.header_bytes,
+                    layout.record_bytes,
+                    config.max_len,
+                    &mut rng,
+                );
+            } else {
+                mutate(&mut candidate, other, &dict, config.max_len, &mut rng);
+            }
             fixup(&mut candidate, &mut rng);
             false
         };
@@ -444,8 +492,8 @@ where
                     let (_, cmps) = feedback.exec(&config, &mut target, &saved, true);
                     executions += 1;
                     dict.absorb_cmplog(&cmps);
-                    let cands = generate_i2s_candidates(&saved, &cmps, 48);
-                    i2s_queue.extend(cands);
+                    let cands = generate_i2s_candidates(&saved, &cmps, i2s_per_find);
+                    push_i2s(&mut i2s_queue, cands);
                 }
 
                 if let Some(corpus_dir) = &config.corpus_dir {
@@ -461,8 +509,8 @@ where
             let (_, cmps) = feedback.exec(&config, &mut target, &sample, true);
             executions += 1;
             dict.absorb_cmplog(&cmps);
-            let cands = generate_i2s_candidates(&sample, &cmps, 24);
-            i2s_queue.extend(cands);
+            let cands = generate_i2s_candidates(&sample, &cmps, i2s_per_find);
+            push_i2s(&mut i2s_queue, cands);
         }
     }
 
@@ -611,6 +659,30 @@ where
 {
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut best = failing.to_vec();
+
+    // Phase 0 (structured tapes): remove whole op records while preserving record alignment.
+    if let Some(RecordLayout { header_bytes, record_bytes }) = config.record_layout
+        && record_bytes > 0
+        && best.len() > header_bytes
+    {
+        let mut idx = 0usize;
+        while Instant::now() < deadline {
+            let count = (best.len().saturating_sub(header_bytes)) / record_bytes;
+            if idx >= count || count == 0 {
+                break;
+            }
+            let start = header_bytes + idx * record_bytes;
+            let end = start + record_bytes;
+            let mut trial = Vec::with_capacity(best.len() - record_bytes);
+            trial.extend_from_slice(&best[..start]);
+            trial.extend_from_slice(&best[end..]);
+            if panics(config, target, &trial) {
+                best = trial;
+                continue;
+            }
+            idx += 1;
+        }
+    }
 
     // Phase 1: binary-search chunk deletion.
     let mut chunk = (best.len() / 2).max(1);

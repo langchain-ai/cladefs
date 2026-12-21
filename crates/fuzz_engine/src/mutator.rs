@@ -209,6 +209,150 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+/// Structure-preserving mutation for byte tapes organized as a fixed-size header followed by
+/// fixed-width operation records (`header_bytes + N * record_bytes`).
+///
+/// Preserves record alignment across insert, delete, swap, duplicate, and cross-over splice
+/// mutations so mutating one op in a distributed simulation schedule does not scramble every
+/// trailing op, while still allowing occasional unaligned byte havoc (via `mutate`) to test
+/// truncation and edge lengths.
+pub fn mutate_records(
+    buf: &mut Vec<u8>,
+    other: Option<&[u8]>,
+    dict: &Dictionary,
+    header_bytes: usize,
+    record_bytes: usize,
+    max_len: usize,
+    rng: &mut Rng,
+) {
+    if record_bytes == 0 || max_len < header_bytes {
+        mutate(buf, other, dict, max_len, rng);
+        return;
+    }
+    // 20% of the time fall back to raw byte havoc to cover unaligned/truncated edge inputs.
+    if rng.below(5) == 0 {
+        mutate(buf, other, dict, max_len, rng);
+        return;
+    }
+
+    if buf.len() < header_bytes {
+        buf.resize(header_bytes, 0);
+        for byte in buf.iter_mut() {
+            *byte = rng.byte();
+        }
+    }
+    // Snap trailing partial bytes to a clean record boundary.
+    let tail = buf.len() - header_bytes;
+    let rem = tail % record_bytes;
+    if rem != 0 {
+        buf.truncate(buf.len() - rem);
+    }
+
+    let max_records = (max_len - header_bytes) / record_bytes;
+    let steps = 1 + rng.below(4);
+    for _ in 0..steps {
+        let count = (buf.len() - header_bytes) / record_bytes;
+        match rng.below(8) {
+            // Mutate 1..=2 bytes in the fixed header (topology, flags, seed, fault config).
+            0 if header_bytes > 0 => {
+                let idx = rng.below(header_bytes);
+                match rng.below(4) {
+                    0 => buf[idx] ^= 1u8 << rng.below(8),
+                    1 => buf[idx] = INTERESTING_8[rng.below(INTERESTING_8.len())],
+                    2 => buf[idx] = buf[idx].wrapping_add(1 + rng.below(15) as u8),
+                    _ => buf[idx] = rng.byte(),
+                }
+            }
+            // Mutate one field inside an existing op record.
+            1 if count > 0 => {
+                let rec = rng.below(count);
+                let field = rng.below(record_bytes);
+                let idx = header_bytes + rec * record_bytes + field;
+                match rng.below(4) {
+                    0 => buf[idx] ^= 1u8 << rng.below(8),
+                    1 => buf[idx] = INTERESTING_8[rng.below(INTERESTING_8.len())],
+                    2 => buf[idx] = buf[idx].wrapping_add(1 + rng.below(15) as u8),
+                    _ => buf[idx] = rng.byte(),
+                }
+            }
+            // Insert one fresh record (or dictionary record) at a record boundary.
+            2 if count < max_records => {
+                let pos = header_bytes + rng.below(count + 1) * record_bytes;
+                let mut rec = Vec::with_capacity(record_bytes);
+                if let Some(tok) = dict.choose(rng)
+                    && tok.len() == record_bytes
+                    && rng.bool()
+                {
+                    rec.extend_from_slice(tok);
+                } else {
+                    for _ in 0..record_bytes {
+                        rec.push(rng.byte());
+                    }
+                }
+                buf.splice(pos..pos, rec);
+            }
+            // Delete one whole op record.
+            3 if count > 1 => {
+                let rec = rng.below(count);
+                let start = header_bytes + rec * record_bytes;
+                buf.drain(start..start + record_bytes);
+            }
+            // Swap two op records (crucial for exploring crash/drain/takeover orderings).
+            4 if count >= 2 => {
+                let a = rng.below(count);
+                let mut b = rng.below(count - 1);
+                if b >= a {
+                    b += 1;
+                }
+                let start_a = header_bytes + a * record_bytes;
+                let start_b = header_bytes + b * record_bytes;
+                for offset in 0..record_bytes {
+                    buf.swap(start_a + offset, start_b + offset);
+                }
+            }
+            // Duplicate an existing op record at another record boundary.
+            5 if count > 0 && count < max_records => {
+                let src = header_bytes + rng.below(count) * record_bytes;
+                let rec = buf[src..src + record_bytes].to_vec();
+                let dst = header_bytes + rng.below(count + 1) * record_bytes;
+                buf.splice(dst..dst, rec);
+            }
+            // Record-aligned splice with another corpus schedule.
+            6 => {
+                if let Some(other) = other
+                    && other.len() >= header_bytes + record_bytes
+                {
+                    let other_count = (other.len() - header_bytes) / record_bytes;
+                    let split_a = rng.below(count + 1);
+                    let split_b = rng.below(other_count);
+                    buf.truncate(header_bytes + split_a * record_bytes);
+                    let take_recs =
+                        (other_count - split_b).min(max_records.saturating_sub(split_a));
+                    let start_b = header_bytes + split_b * record_bytes;
+                    buf.extend_from_slice(&other[start_b..start_b + take_recs * record_bytes]);
+                }
+            }
+            // Overwrite one entire op record with a dictionary record or fresh op.
+            _ if count > 0 => {
+                let start = header_bytes + rng.below(count) * record_bytes;
+                if let Some(tok) = dict.choose(rng)
+                    && tok.len() == record_bytes
+                {
+                    buf[start..start + record_bytes].copy_from_slice(tok);
+                } else {
+                    for b in &mut buf[start..start + record_bytes] {
+                        *b = rng.byte();
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if buf.len() > max_len {
+        buf.truncate(max_len);
+    }
+}
+
 /// Applies 1..=8 stacked havoc mutations to `buf`, optionally splicing with `other` and
 /// injecting tokens from `dict`.
 pub fn mutate(

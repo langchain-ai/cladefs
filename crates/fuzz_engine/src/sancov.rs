@@ -4,47 +4,17 @@
 
 //! LLVM SanitizerCoverage (`sancov-module`) runtime callbacks and edge/CmpLog tracking.
 //!
-//! When built with `--config=fuzz`, workspace crates are compiled with:
+//! When built with `--config=madsim` or `--config=fuzz`, workspace crates are compiled with:
 //! - `-Cpasses=sancov-module`
 //! - `-Cllvm-args=-sanitizer-coverage-level=3`
 //! - `-Cllvm-args=-sanitizer-coverage-inline-8bit-counters`
 //! - `-Cllvm-args=-sanitizer-coverage-pc-table`
 //! - `-Cllvm-args=-sanitizer-coverage-trace-compares`
 //!
-//! Each instrumented crate invokes [`__sanitizer_cov_8bit_counters_init`] during binary startup,
-//! registering its contiguous 8-bit edge-counter slice. During fuzzing, [`CoverageMap`] scans
-//! registered slices word-by-word (`u64`), clearing non-zero words in place so untouched cache
-//! lines are never dirtied, and buckets hit counts into AFL-style power-of-two classes.
-//!
-//! Comparison operands observed while [`CmpLogGuard`] is active are recorded into a fixed-size
-//! lock-free table so the mutator can perform input-to-state (I2S) solving and extract magic
-//! constants automatically.
-
-use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-
-/// Maximum number of SanCov 8-bit counter regions (crates / CGUs) registered in one binary.
-const MAX_REGIONS: usize = 4096;
-/// Maximum number of comparison entries captured in one CmpLog trace pass.
-const CMPLOG_CAP: usize = 512;
-
-/// Number of registered SanCov 8-bit counter regions (published with Release after slot init).
-static REGION_COUNT: AtomicUsize = AtomicUsize::new(0);
-/// Base pointers for each registered 8-bit counter region.
-static REGION_STARTS: [AtomicPtr<u8>; MAX_REGIONS] =
-    [const { AtomicPtr::new(std::ptr::null_mut()) }; MAX_REGIONS];
-/// Lengths (number of 8-bit edge counters) for each registered region.
-static REGION_LENS: [AtomicUsize; MAX_REGIONS] = [const { AtomicUsize::new(0) }; MAX_REGIONS];
-
-/// Gate controlling whether `trace_cmp*` hooks record into the CmpLog buffer.
-static RECORDING_CMP: AtomicBool = AtomicBool::new(false);
-/// Number of CmpLog entries claimed during the current trace pass.
-static CMPLOG_LEN: AtomicUsize = AtomicUsize::new(0);
-/// Left-hand operands captured by CmpLog.
-static CMPLOG_LHS: [AtomicU64; CMPLOG_CAP] = [const { AtomicU64::new(0) }; CMPLOG_CAP];
-/// Right-hand operands captured by CmpLog.
-static CMPLOG_RHS: [AtomicU64; CMPLOG_CAP] = [const { AtomicU64::new(0) }; CMPLOG_CAP];
-/// Operand byte widths (`1`, `2`, `4`, or `8`) captured by CmpLog.
-static CMPLOG_SIZE: [AtomicU8; CMPLOG_CAP] = [const { AtomicU8::new(0) }; CMPLOG_CAP];
+//! The C ABI hooks (`__sanitizer_cov_8bit_counters_init`, `__sanitizer_cov_trace_cmp*`, etc.)
+//! live in `sancov_rt.c` (`//crates/fuzz_engine:sancov_rt`, `alwayslink = True`) so every test
+//! and binary linking an instrumented library links cleanly even when it does not import
+//! `fuzz_engine`, while [`CoverageMap`] and [`CmpLogGuard`] read the exact same live tables.
 
 /// A single comparison operand pair captured by SanCov `trace-compares`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,119 +25,92 @@ pub struct CmpEntry {
 }
 
 #[cfg(fuzz)]
-mod abi {
-    use super::*;
+mod rt {
+    unsafe extern "C" {
+        fn cladefs_sancov_region_count() -> usize;
+        fn cladefs_sancov_region_get(
+            idx: usize,
+            out_start: *mut *mut u8,
+            out_len: *mut usize,
+        ) -> bool;
+        fn cladefs_cmplog_start();
+        fn cladefs_cmplog_stop();
+        fn cladefs_cmplog_len() -> usize;
+        fn cladefs_cmplog_get(
+            idx: usize,
+            out_lhs: *mut u64,
+            out_rhs: *mut u64,
+            out_size: *mut u8,
+        ) -> bool;
+    }
 
-    #[inline]
-    fn record_cmp(lhs: u64, rhs: u64, size: u8) {
-        if !RECORDING_CMP.load(Ordering::Relaxed) || lhs == rhs {
-            return;
+    pub fn region_count() -> usize {
+        // SAFETY: atomic load in `sancov_rt.c`.
+        unsafe { cladefs_sancov_region_count() }
+    }
+
+    pub fn region_get(idx: usize) -> Option<(*mut u8, usize)> {
+        let mut start = std::ptr::null_mut();
+        let mut len = 0usize;
+        // SAFETY: valid out pointers; atomic loads in `sancov_rt.c`.
+        if unsafe { cladefs_sancov_region_get(idx, &mut start, &mut len) }
+            && !start.is_null()
+            && len > 0
+        {
+            Some((start, len))
+        } else {
+            None
         }
-        let idx = CMPLOG_LEN.fetch_add(1, Ordering::Relaxed);
-        if idx < CMPLOG_CAP {
-            CMPLOG_LHS[idx].store(lhs, Ordering::Relaxed);
-            CMPLOG_RHS[idx].store(rhs, Ordering::Relaxed);
-            CMPLOG_SIZE[idx].store(size, Ordering::Relaxed);
+    }
+
+    pub fn cmplog_start() {
+        // SAFETY: atomic stores in `sancov_rt.c`.
+        unsafe { cladefs_cmplog_start() }
+    }
+
+    pub fn cmplog_stop() {
+        // SAFETY: atomic store in `sancov_rt.c`.
+        unsafe { cladefs_cmplog_stop() }
+    }
+
+    pub fn cmplog_len() -> usize {
+        // SAFETY: atomic load in `sancov_rt.c`.
+        unsafe { cladefs_cmplog_len() }
+    }
+
+    pub fn cmplog_get(idx: usize) -> Option<super::CmpEntry> {
+        let mut lhs = 0u64;
+        let mut rhs = 0u64;
+        let mut size = 0u8;
+        // SAFETY: valid out pointers; atomic loads in `sancov_rt.c`.
+        if unsafe { cladefs_cmplog_get(idx, &mut lhs, &mut rhs, &mut size) } {
+            Some(super::CmpEntry { lhs, rhs, size })
+        } else {
+            None
         }
     }
+}
 
-    /// LLVM SanCov callback registering a crate's 8-bit edge-counter slice at startup.
-    ///
-    /// # Safety
-    /// Called by compiler-generated startup constructors with valid `[start, stop)` counter slice.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn __sanitizer_cov_8bit_counters_init(start: *mut u8, stop: *mut u8) {
-        if start.is_null() || stop.is_null() || stop <= start {
-            return;
-        }
-        // SAFETY: `start` and `stop` bound one static `__sancov_cntrs` section.
-        let len = unsafe { stop.offset_from(start) } as usize;
-        if len == 0 {
-            return;
-        }
-        let slot = REGION_COUNT.fetch_add(1, Ordering::AcqRel);
-        if slot < MAX_REGIONS {
-            REGION_STARTS[slot].store(start, Ordering::Release);
-            REGION_LENS[slot].store(len, Ordering::Release);
-        }
+#[cfg(not(fuzz))]
+mod rt {
+    pub fn region_count() -> usize {
+        0
     }
 
-    /// LLVM SanCov callback registering PC table entries (retained for ABI compatibility).
-    ///
-    /// # Safety
-    /// Called by compiler-generated startup constructors.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn __sanitizer_cov_pcs_init(
-        _pcs_beg: *const usize,
-        _pcs_end: *const usize,
-    ) {
+    pub fn region_get(_idx: usize) -> Option<(*mut u8, usize)> {
+        None
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_cmp1(arg1: u8, arg2: u8) {
-        record_cmp(u64::from(arg1), u64::from(arg2), 1);
+    pub fn cmplog_start() {}
+
+    pub fn cmplog_stop() {}
+
+    pub fn cmplog_len() -> usize {
+        0
     }
 
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_cmp2(arg1: u16, arg2: u16) {
-        record_cmp(u64::from(arg1), u64::from(arg2), 2);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_cmp4(arg1: u32, arg2: u32) {
-        record_cmp(u64::from(arg1), u64::from(arg2), 4);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_cmp8(arg1: u64, arg2: u64) {
-        record_cmp(arg1, arg2, 8);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_const_cmp1(arg1: u8, arg2: u8) {
-        record_cmp(u64::from(arg1), u64::from(arg2), 1);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_const_cmp2(arg1: u16, arg2: u16) {
-        record_cmp(u64::from(arg1), u64::from(arg2), 2);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_const_cmp4(arg1: u32, arg2: u32) {
-        record_cmp(u64::from(arg1), u64::from(arg2), 4);
-    }
-
-    #[unsafe(no_mangle)]
-    pub extern "C" fn __sanitizer_cov_trace_const_cmp8(arg1: u64, arg2: u64) {
-        record_cmp(arg1, arg2, 8);
-    }
-
-    /// LLVM SanCov switch-table comparison callback.
-    ///
-    /// # Safety
-    /// `cases` points to compiler-emitted static table `[count, bit_width, case_0, ..., case_n]`.
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn __sanitizer_cov_trace_switch(val: u64, cases: *const u64) {
-        if !RECORDING_CMP.load(Ordering::Relaxed) || cases.is_null() {
-            return;
-        }
-        // SAFETY: LLVM emits `cases` as `[num_cases, bit_width, case_vals...]`.
-        let count = unsafe { *cases } as usize;
-        // SAFETY: `cases` has at least two header words.
-        let bits = unsafe { *cases.add(1) };
-        let size = match bits {
-            8 => 1,
-            16 => 2,
-            32 => 4,
-            _ => 8,
-        };
-        let limit = count.min(16);
-        for i in 0..limit {
-            // SAFETY: `i < count` stays within the compiler-emitted switch table.
-            let case_val = unsafe { *cases.add(2 + i) };
-            record_cmp(val, case_val, size);
-        }
+    pub fn cmplog_get(_idx: usize) -> Option<super::CmpEntry> {
+        None
     }
 }
 
@@ -178,12 +121,10 @@ mod abi {
 /// Deduplicating and merging intervals avoids scanning the same counter section hundreds of times
 /// per fuzz iteration.
 fn unique_regions() -> Vec<(*mut u8, usize)> {
-    let count = REGION_COUNT.load(Ordering::Acquire).min(MAX_REGIONS);
+    let count = rt::region_count();
     let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(count);
     for i in 0..count {
-        let start = REGION_STARTS[i].load(Ordering::Acquire);
-        let len = REGION_LENS[i].load(Ordering::Acquire);
-        if !start.is_null() && len > 0 {
+        if let Some((start, len)) = rt::region_get(i) {
             let s = start as usize;
             intervals.push((s, s.saturating_add(len)));
         }
@@ -361,24 +302,18 @@ pub struct CmpLogGuard;
 impl CmpLogGuard {
     /// Resets the CmpLog ring buffer and activates comparison recording.
     pub fn start() -> Self {
-        CMPLOG_LEN.store(0, Ordering::Relaxed);
-        RECORDING_CMP.store(true, Ordering::Relaxed);
+        rt::cmplog_start();
         Self
     }
 
     /// Stops comparison recording and drains all captured comparison pairs.
     pub fn finish(self) -> Vec<CmpEntry> {
-        RECORDING_CMP.store(false, Ordering::Relaxed);
-        let n = CMPLOG_LEN.load(Ordering::Relaxed).min(CMPLOG_CAP);
+        rt::cmplog_stop();
+        let n = rt::cmplog_len();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {
-            let size = CMPLOG_SIZE[i].load(Ordering::Relaxed);
-            if matches!(size, 1 | 2 | 4 | 8) {
-                out.push(CmpEntry {
-                    lhs: CMPLOG_LHS[i].load(Ordering::Relaxed),
-                    rhs: CMPLOG_RHS[i].load(Ordering::Relaxed),
-                    size,
-                });
+            if let Some(entry) = rt::cmplog_get(i) {
+                out.push(entry);
             }
         }
         std::mem::forget(self);
@@ -388,6 +323,6 @@ impl CmpLogGuard {
 
 impl Drop for CmpLogGuard {
     fn drop(&mut self) {
-        RECORDING_CMP.store(false, Ordering::Relaxed);
+        rt::cmplog_stop();
     }
 }

@@ -238,9 +238,6 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             fuzz_secs="5" if full else "2",
         ))
 
-    if full:
-        linux.append(linux_entry("sim", "sim"))
-
     if want("madsim"):
         if full:
             linux.append(linux_entry(

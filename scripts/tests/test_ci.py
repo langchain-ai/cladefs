@@ -72,7 +72,7 @@ def packages():
 class Ci(unittest.TestCase):
     def test_each_part_installs_its_own_tools_alone(self):
         installed = packages()
-        self.assertEqual(sorted(installed), sorted(["workspace", "sim", "madsim", "shuttle",
+        self.assertEqual(sorted(installed), sorted(["workspace", "madsim", "shuttle",
                                                     "clippy", "fuzz", "scripts", "guest", "go",
                                                     "firecracker", "worker"]))
         for package, users in OWN.items():
@@ -285,7 +285,6 @@ class Ci(unittest.TestCase):
         self.assertEqual(main_by_name["clippy"]["clippy_part"], "all")
         self.assertIn("fuzz", main_by_name)
         self.assertEqual(main_by_name["fuzz"]["fuzz_secs"], "5")
-        self.assertIn("sim", main_by_name)
         self.assertEqual(main_by_name["madsim"]["madsim_seeds"], 200)
         self.assertEqual(main_by_name["madsim"]["madsim_searches"], 1)
         self.assertEqual(main_by_name["madsim"]["madsim_shard"], "")

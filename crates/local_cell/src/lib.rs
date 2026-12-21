@@ -197,8 +197,6 @@ mod relocations;
 mod seals;
 mod segments;
 pub mod shared;
-#[cfg(test)]
-mod sim;
 mod state;
 mod sync;
 pub use sync::wait_here;

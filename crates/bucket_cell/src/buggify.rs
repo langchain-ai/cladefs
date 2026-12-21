@@ -49,11 +49,20 @@ pub fn fires(file: &'static str, line: u32, p: f64) -> bool {
     RUN.with(|run| {
         let mut run = run.borrow_mut();
         let Some(run) = run.as_mut() else { return false };
-        let on = *run.sites.entry((file, line)).or_insert_with(|| {
+        let seed = run.seed;
+        let (on, asked, _fired) = run.sites.entry((file, line)).or_insert_with(|| {
             // One in four, as `hash(seed, file, line)` says.
-            mix(run.seed ^ mix(fnv(file) ^ u64::from(line))).is_multiple_of(4)
+            let enabled = mix(seed ^ mix(fnv(file) ^ u64::from(line))).is_multiple_of(4);
+            (enabled, 0, 0)
         });
-        on && (run.next() as f64 / u64::MAX as f64) < p
+        *asked = asked.saturating_add(1);
+        let enabled = *on;
+        let hit = enabled && (run.next() as f64 / u64::MAX as f64) < p;
+        if hit {
+            let entry = run.sites.get_mut(&(file, line)).expect("inserted above");
+            entry.2 = entry.2.saturating_add(1);
+        }
+        hit
     })
 }
 
@@ -232,8 +241,8 @@ thread_local! {
 #[cfg(any(test, feature = "testing"))]
 struct Run {
     seed: u64,
-    /// The sites asked about, and whether this run switched each on.
-    sites: std::collections::BTreeMap<(&'static str, u32), bool>,
+    /// The sites asked about: `(enabled_for_run, asked_count, fired_count)`.
+    sites: std::collections::BTreeMap<(&'static str, u32), (bool, u64, u64)>,
     state: u64,
 }
 
@@ -277,7 +286,22 @@ pub fn sites() -> Vec<String> {
     RUN.with(|run| match &*run.borrow() {
         None => vec!["buggify off".to_owned()],
         Some(run) => (run.sites.iter())
-            .map(|((file, line), on)| format!("{file}:{line} {}", if *on { "on" } else { "off" }))
+            .map(|((file, line), (on, _, _))| {
+                format!("{file}:{line} {}", if *on { "on" } else { "off" })
+            })
+            .collect(),
+    })
+}
+
+/// Per-site `(asked, fired)` counts for the current thread's simulation run.
+#[cfg(any(test, feature = "testing"))]
+pub fn site_counts() -> Vec<((&'static str, u32), u64, u64)> {
+    RUN.with(|run| match &*run.borrow() {
+        None => Vec::new(),
+        Some(run) => run
+            .sites
+            .iter()
+            .map(|(&(file, line), &(_, asked, fired))| ((file, line), asked, fired))
             .collect(),
     })
 }

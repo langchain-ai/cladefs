@@ -66,6 +66,13 @@ tokio::select! { _ = a => {} _ = b => {} }
                 self.assertEqual([m.line for m in hits if m.rule == "unseeded-rand"], [3, 4])
                 self.assertEqual([m.line for m in hits if m.rule == "madsim-tempfile"], [5])
                 seen.update(expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_file = Path(tmp) / "crates/cladefs/tests/sim/rpc.rs"
+            sim_file.parent.mkdir(parents=True)
+            sim_file.write_text("let _ = CreateCellRequest { id: 1, ..Default::default() };\n")
+            hits = rules.check([tmp])
+            self.assertEqual({m.rule for m in hits}, {"sim-no-default-request"})
+            seen.add("sim-no-default-request")
         self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
 
     def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
@@ -806,6 +813,28 @@ class UnbiasedSelect(unittest.TestCase):
                 async fn f() { tokio::select! { _ = a => {} _ = b => {} } }
             }
             """), [])
+
+
+class SimNoDefaultRequest(unittest.TestCase):
+    """Unified simulator files under tests/sim/ must construct proto request fields explicitly."""
+
+    def test_flags_default_struct_update_only_under_tests_sim(self):
+        src = textwrap.dedent("""\
+            let a = CreateCellRequest { cell_id: 1, ..Default::default() };
+            let b = TakeCellRequest { cell_id: 1, ..TakeCellRequest::default() };
+            let c = CreateCellRequest { cell_id: 1, fsync: 0 }; // explicit
+            // ..Default::default() in a comment is fine
+        """)
+        self.assertEqual(
+            [m.line for m in rules.sim_no_default_request(
+                Path("crates/cladefs/tests/sim/rpc.rs"), src)],
+            [1, 2],
+        )
+        self.assertEqual(
+            [m.line for m in rules.sim_no_default_request(
+                Path("crates/cladefs/tests/madsim/wal.rs"), src)],
+            [],
+        )
 
 
 if __name__ == "__main__":

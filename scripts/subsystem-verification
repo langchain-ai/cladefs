@@ -34,7 +34,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 # Inline cleanup also ships with hostile listing bounds (bucket_cell::cleanup::tests),
 # shuttle close/drain/handoff schedules (local_cell::upload::shuttle_tests),
 # transient bucket refusal recovery (cladefsd::tests::transient), and hand mutants.
-madsim //crates/cladefs:madsim_test cladefs/tests/madsim/workloads/cleanup.rs writer_inline_cleanup_keeps_live_cells_and_versions
+madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs writer_inline_cleanup_keeps_live_cells_and_versions
   cleanup.rs refs.rs
 e2e //crates/cladefs:cli_refusals_test cladefs/tests/cli_refusals.rs malformed_arguments_are_rejected_before_startup
   bin/cladefs-gc-fill.rs
@@ -297,7 +297,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
   cell/handoff.rs cell/opening.rs cell/punch.rs cell/write.rs deferral.rs dir.rs durability.rs extents.rs footprint.rs
   framed.rs frames.rs framing.rs golden.rs held.rs host.rs kept.rs layout.rs lib.rs
   making.rs mem.rs metered.rs on_disk.rs pages.rs pool.rs posix_wal/format.rs
-  posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs sim/mod.rs sim/world.rs
+  posix_wal/mod.rs raw.rs relocations.rs seals.rs segments.rs shared.rs
   state.rs sync.rs takings.rs timings.rs untrusted.rs upload.rs upload/encrypted.rs upload/gather.rs
   upload/open.rs upload/runtime.rs upload/shuttle_tests.rs upload/version.rs upload/wal_attach.rs
   uploads.rs wal.rs wal_volume.rs written.rs

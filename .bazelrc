@@ -100,7 +100,10 @@ build:sim --//tools/bazel:failpoints=true
 build:sim --@rules_rust//rust/settings:extra_rustc_flags=-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 build:sim --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 
-# Deterministic full-stack simulation under madsim (doc-24, TASK-685.12).
+# Deterministic full-stack simulation under madsim (doc-24, TASK-685.12): always compiled with
+# LLVM SanCov 8-bit edge counters and CmpLog (`--//tools/bazel:fuzz=true`) so every MadSim run
+# (local, PR CI, nightly, Hotbed) has live coverage guidance and coverage observability with one
+# shared Bazel build cache.
 # Uses host glibc + hermetic lld on Linux (native dlsym(RTLD_NEXT) interposition for madsim)
 # and native toolchain on macOS; optimized with line-tables debuginfo, failpoints, debug assertions,
 # and overflow checks enabled. Intentionally omits --stamp so CLADEFS_BUILD_COMMIT stays constant
@@ -109,10 +112,11 @@ build:madsim -c opt
 build:madsim --strip=never
 build:madsim --//tools/bazel:failpoints=true
 build:madsim --//tools/bazel:madsim=true
+build:madsim --//tools/bazel:fuzz=true
 build:madsim --@rules_rust//rust/settings:extra_rustc_flags=--cfg=madsim,-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 build:madsim --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 
-# Alias kept for compatibility with existing scripts/docs.
+# Aliases kept for compatibility with existing scripts/docs.
 build:sim-madsim --config=madsim
 
 # Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
@@ -124,9 +128,8 @@ build:fuzz --//tools/bazel:fuzz=true
 build:fuzz --@rules_rust//rust/settings:extra_rustc_flags=-Cdebuginfo=1,-Cstrip=none,-Cpanic=unwind,-Cdebug-assertions=yes,-Coverflow-checks=yes,-Cforce-frame-pointers=yes
 build:fuzz --@rules_rust//rust/settings:per_crate_rustc_flag=@-Copt-level=3
 
-# Coverage-guided madsim fuzzing (deterministic full-stack simulation + LLVM SanCov + CmpLog).
+# Alias for `--config=madsim` (which now enables LLVM SanCov + CmpLog unconditionally).
 build:madsim-fuzz --config=madsim
-build:madsim-fuzz --//tools/bazel:fuzz=true
 
 # Guest Linux kernel build (uses host rustup nightly-2026-10-12 + rust-src + kbuild toolchain).
 build:guest-kernel --action_env=CARGO_HOME

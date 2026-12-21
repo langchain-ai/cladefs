@@ -26,7 +26,7 @@ pub mod state;
 
 pub use alloc::{BoundedAlloc, HeapGuard};
 pub use cursor::InputCursor;
-pub use engine::{FuzzConfig, FuzzStats, run, run_stateful, run_with_fixup};
+pub use engine::{FuzzConfig, FuzzStats, RecordLayout, run, run_stateful, run_with_fixup};
 pub use running::Running;
-pub use sancov::sancov_active;
+pub use sancov::{CoverageMap, sancov_active};
 pub use state::StateTrace;

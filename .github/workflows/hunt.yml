@@ -187,7 +187,7 @@ jobs:
           - suite: fuzz_tests
             config: fuzz
           - suite: madsim_fuzz_tests
-            config: madsim-fuzz
+            config: madsim
     env:
       # Opt + SanCov Bazel builds match ci.yml's heavy Linux jobs: budget 2 GiB
       # JVM heap, 2 GiB overhead and two 2 GiB actions (build-resources.sh).
@@ -202,8 +202,8 @@ jobs:
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz-corpus
-          key: fuzz-corpus-v1-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: fuzz-corpus-v1-${{ matrix.suite }}-
+          key: fuzz-corpus-v2-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-corpus-v2-${{ matrix.suite }}-
       # The log is in the artifact, and the step ends with what scripts/fuzz-digest.py finds in it,
       # in its log and its summary: the log runs to thousands of lines (board 17465).
       # Each harness its corpus's directory (fuzz_engine: CLADEFS_FUZZ_CORPUS_DIR/NAME), written
@@ -254,7 +254,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fuzz-corpus
-          key: fuzz-corpus-v1-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
+          key: fuzz-corpus-v2-${{ matrix.suite }}-${{ github.run_id }}-${{ github.run_attempt }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

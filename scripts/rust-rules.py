@@ -752,6 +752,9 @@ def simulated_crates():
                 match = re.match(r"^@{0,2}//crates/([^:/]+):", label)
                 if match:
                     crates.add(match.group(1))
+    # `fuzz_engine` is the host-side fuzz/coverage harness driver (real host corpus/crash I/O,
+    # wall-clock watchdog, SanCov table reader), not a simulated daemon/storage crate.
+    crates.discard("fuzz_engine")
     if "cladefsd" not in crates:
         raise ValueError("madsim_test no longer links the daemon")
     return crates
@@ -886,7 +889,7 @@ MADSIM_OK = ("outside the simulation", "not(madsim)")
 # code scanned because `madsim_test` links `*_testing` / `feature = "testing"` helpers.
 NON_MADSIM_TESTS = ("test", 'feature="shuttle"', 'feature="loom"')
 MADSIM_TEST_SRCS = re.compile(
-    r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)|crates/cladefs/tests/common/budgets\.rs$"
+    r"crates/[^/]+/tests/madsim(?:_fuzz)?(?:/|\.rs$)|crates/cladefs/tests/sim/|crates/cladefs/tests/common/budgets\.rs$"
 )
 
 
@@ -1014,6 +1017,25 @@ def flat_refs_list(path, text):
                 "delimiter listing, or justify with a `flat-refs-list:` comment")
 
 
+SIM_DEFAULT_REQ = re.compile(r"\.\.\s*(?:[A-Za-z0-9_:]*Request|Default)::default\(\)")
+
+
+def sim_no_default_request(path, text):
+    """Unified simulator code (`crates/cladefs/tests/sim/`) must construct every control-API
+    request field explicitly (no `..Default::default()` or `..*Request::default()`), so newly added
+    proto fields force a compile-time decision in the simulator instead of silently defaulting."""
+    posix = path.as_posix()
+    if "crates/cladefs/tests/sim/" not in posix:
+        return
+    for number, line in enumerate(text.splitlines(), 1):
+        code = line.split("//", 1)[0]
+        if SIM_DEFAULT_REQ.search(code):
+            yield Match(
+                path, number, "sim-no-default-request",
+                "construct proto request fields explicitly in `tests/sim/` (via `sim/rpc.rs`) "
+                "instead of using `..Default::default()` / `..*Request::default()`")
+
+
 # Each rule, and the mutants of the bugs it is from.
 RULES = [
     (outside_the_seam, []),
@@ -1024,6 +1046,7 @@ RULES = [
     (unseeded_rand, []),
     (madsim_tempfile, []),
     (unbiased_select, []),
+    (sim_no_default_request, []),
     (flat_refs_list, [
         "writer-cleanup-flat-lists-refs",
         "collector-stale-pin-relist-flat-lists-refs",

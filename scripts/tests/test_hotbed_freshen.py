@@ -127,9 +127,8 @@ done
                         ["build", "//vendor:sashiko_opt", "//:release_bins", "//crates/...",
                          "//go/...", "//guest/tests/...", "//scripts/tests:all"],
                         ["test", "//crates/spec_models:placed_parts_spec_test"],
-                        ["build", "--config=madsim", "//:madsim_tests"],
-                        ["build", "--config=sim", "//crates/local_cell:shuttle_test",
-                         "//crates/local_cell:local_cell_sim_test"],
+                        ["build", "--config=madsim", "//:madsim_tests", "//:madsim_fuzz_tests"],
+                        ["build", "--config=sim", "//crates/local_cell:shuttle_test"],
                     ]
                     if fail_on == grpc:
                         expected = expected[:1]

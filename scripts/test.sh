@@ -179,9 +179,8 @@ if part unit; then
     )
 fi
 if part sim; then
-    source "$root/scripts/lib/bazel-test.sh"
-    bazel_check_test_args "scripts/test.sh (sim)" "$@"
-    (cd "$root" && bazel test --keep_going --config=sim //crates/local_cell:local_cell_sim_test)
+    echo "scripts/test.sh: 'sim' (legacy local_cell::sim) was retired into the unified MadSim simulator; use CLADEFS_TEST_PARTS=madsim" >&2
+    exit 1
 fi
 # Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
 if part fuzz; then
@@ -197,7 +196,7 @@ if part fuzz; then
         cd "$root"
         bazel test --keep_going --config=fuzz \
             ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:fuzz_tests
-        bazel test --keep_going --config=madsim-fuzz \
+        bazel test --keep_going --config=madsim \
             ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:madsim_fuzz_tests
     )
 fi

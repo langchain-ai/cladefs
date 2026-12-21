@@ -12,10 +12,8 @@
 #   branches.md     the protocol files' branch coverage, and each branch side no seed took
 #                   (scripts/coverage-branches.py)
 #
-#   scripts/sim-coverage.sh local [OUT]    local_cell::sim's profiles: the storage layer's
-#                                          simulation, its rule searches aside (macOS or Linux)
-#   scripts/sim-coverage.sh madsim [OUT]   the full-stack simulation (crates/cladefs/tests/
-#                                          madsim.rs), its rule searches aside, over
+#   scripts/sim-coverage.sh madsim [OUT]   the unified full-stack simulation (crates/cladefs/tests/
+#                                          madsim.rs + tests/sim/), its rule searches aside, over
 #                                          CLADEFS_MADSIM_SEEDS seeds (20 unless said) from
 #                                          MADSIM_TEST_SEED's (1 unless said), each a process of
 #                                          its own as scripts/test.sh runs them (Linux, as its
@@ -29,24 +27,13 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
-which=${1:?usage: scripts/sim-coverage.sh local|madsim [OUT]}
+which=${1:?usage: scripts/sim-coverage.sh madsim [OUT]}
 out=${2:-$root/target/sim-coverage/$which}
 toolchain=${CLADEFS_COVERAGE_TOOLCHAIN:-nightly-2026-10-12}
 mkdir -p "$out"
 
 cov=(cargo "+$toolchain" llvm-cov)
 case "$which" in
-local)
-    # Its profiles, test_holds! and the like; not its searches (test_needs!, test_leaks!), which
-    # run with a rule off, reaching what the protocol never does.
-    profiles='test(/^sim::/) & not test(/_needs?_/)'
-    export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/coverage
-    "${cov[@]}" clean --workspace
-    "${cov[@]}" nextest --manifest-path "$root/Cargo.toml" --branch --cargo-profile sim \
-        -p local_cell --no-report -E "$profiles"
-    "${cov[@]}" report --manifest-path "$root/Cargo.toml" --branch --profile sim --json \
-        --output-path "$out/coverage.json"
-    ;;
 madsim)
     export RUSTFLAGS="--cfg madsim" CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}/madsim-coverage
     "${cov[@]}" clean --workspace
@@ -61,7 +48,7 @@ madsim)
         --output-path "$out/coverage.json"
     ;;
 *)
-    echo "usage: scripts/sim-coverage.sh local|madsim [OUT]" >&2
+    echo "usage: scripts/sim-coverage.sh madsim [OUT] (local_cell::sim was retired into madsim)" >&2
     exit 2
     ;;
 esac

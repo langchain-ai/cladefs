@@ -104,9 +104,15 @@ _REWIND_COV_BIN_DATA = select({
     "//conditions:default": [],
 })
 
+_FUZZ_SANCOV_RT_DEP = select({
+    "//tools/bazel:fuzz_enabled": ["//crates/fuzz_engine:sancov_rt"],
+    "//conditions:default": [],
+})
+
 def cladefs_rust_library(
         name,
         edition = "2024",
+        link_deps = None,
         rustc_env = None,
         rustc_flags = None,
         sancov = True,
@@ -117,6 +123,14 @@ def cladefs_rust_library(
     fuzz_flags = _FUZZ_SANCOV_FLAGS if sancov else _FUZZ_CFG_FLAGS
     cov_flags = _REWIND_COV_LIB_FLAGS + fuzz_flags
     merged_rustc_flags = (rustc_flags + cov_flags) if rustc_flags != None else cov_flags
+    if sancov:
+        if link_deps == None:
+            merged_link_deps = _FUZZ_SANCOV_RT_DEP
+        else:
+            merged_link_deps = link_deps + _FUZZ_SANCOV_RT_DEP
+        kwargs = dict(kwargs, link_deps = merged_link_deps)
+    elif link_deps != None:
+        kwargs = dict(kwargs, link_deps = link_deps)
     rust_library(
         name = name,
         edition = edition,
@@ -258,6 +272,7 @@ def cladefs_rust_test(
     }
     if rustc_env:
         merged_rustc_env.update(rustc_env)
+    merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
 
     if isolated or hvf_entitlement:
@@ -275,7 +290,7 @@ def cladefs_rust_test(
             env = merged_env,
             data = merged_data,
             rustc_env = merged_rustc_env,
-            rustc_flags = rustc_flags,
+            rustc_flags = merged_rustc_flags,
             link_deps = merged_link_deps,
             tags = bin_tags,
             target_compatible_with = target_compatible_with,
@@ -345,7 +360,7 @@ def cladefs_rust_test(
         env = merged_env,
         data = merged_data,
         rustc_env = merged_rustc_env,
-        rustc_flags = rustc_flags,
+        rustc_flags = merged_rustc_flags,
         link_deps = merged_link_deps,
         **dict(kwargs, **extra)
     )
@@ -382,12 +397,11 @@ def cladefs_rust_fuzz_test(
     # the diagnostic in test.log even when the test never returns.
     if "--nocapture" not in merged_args:
         merged_args.append("--nocapture")
-    merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     cladefs_rust_test(
         name = name,
         deps = merged_deps,
         tags = merged_tags,
         args = merged_args,
-        rustc_flags = merged_rustc_flags,
+        rustc_flags = rustc_flags,
         **kwargs
     )

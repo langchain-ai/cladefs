@@ -30,7 +30,7 @@ pub async fn open<D: Dir>(
 pub(super) struct Cancel(pub(super) Option<BoxFuture<'static, ()>>);
 
 impl Cancel {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shuttle"))]
     pub(super) fn none() -> Self {
         Self(None)
     }

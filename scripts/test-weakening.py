@@ -315,6 +315,14 @@ def scope_losses(removed, added, old_file, new_file):
             if not any(a.path == line.path and a.text.strip() == line.text.strip() for a in added):
                 yield line
     for line in added:
+        if (
+            line.path == "crates/cladefs/tests/sim/rpc_inventory.rs"
+            and "RpcCoverage::OutOfScope" in line.text
+            and not any(
+                r.path == line.path and r.text.strip() == line.text.strip() for r in removed
+            )
+        ):
+            yield line
         if SCANNER.match(line.path) and re.match(r"""^\s*["'][\w./*-]+["']\s*,""", line.text):
             if enclosing_tuple(new_file(line.path), line.number) in exemption_tuples:
                 if not any(r.path == line.path and r.text.strip() == line.text.strip() for r in removed):

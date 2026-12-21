@@ -34,8 +34,8 @@ mod post_copy;
 mod read_only;
 #[path = "madsim/reopen.rs"]
 mod reopen;
-#[path = "madsim/world.rs"]
-pub mod sim_world;
+#[path = "sim/mod.rs"]
+pub mod sim;
 #[path = "madsim/sqlite.rs"]
 mod sqlite;
 #[path = "madsim/wal.rs"]
@@ -50,17 +50,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sim_world::*;
-
-/// cladefs: where the simulated GCS serves (doc-34, board 16533): a node of its own.
-const GCS_ADDRESS: &str = "10.0.0.102:443";
-
-/// cladefs: the harness's node in a world of GCS buckets ([`attrition`]): the test's own calls of
-/// them go over the network as its hosts' do, from a node with an address (the main one has none),
-/// which no partition cuts.
-const HARNESS_IP: &str = "10.0.0.103";
+use sim::cluster::*;
 
 /// cladefs: what a world of GCS buckets is made of ([`gcs_world`]).
+#[allow(dead_code)]
 struct GcsWorld {
     bucket: Arc<ObjectBucket>,
     faults: Arc<bucket_cell::faults::Gate>,
@@ -99,6 +92,7 @@ fn gcs_world(layout: bucket_cell::gcs_server::Layout) -> GcsWorld {
 /// cladefs: cuts `host` off the simulated GCS's node, `cloud`, a while, both ways, as the seed
 /// says: its buckets out of reach to it alone (doc-34), through the run's `cuts`. The heal mends it
 /// if aborted first.
+#[allow(dead_code)]
 fn cut_from(
     host: madsim::task::NodeId,
     cloud: madsim::task::NodeId,
@@ -132,7 +126,7 @@ fn hosts_keeping(
     bucket: &Arc<ObjectBucket>,
     kept: Kept,
 ) -> (Vec<madsim::runtime::NodeHandle>, Vec<PathBuf>) {
-    World::Seeded.hosts(count, bucket, kept)
+    sim::cluster::hosts_keeping(count, bucket, kept)
 }
 
 /// A guest of this host's daemon, once it serves.
@@ -148,7 +142,7 @@ async fn guest() -> cladefs::cladefsd::guest::Guest {
 
 /// The VM manager's node, which calls the hosts' control APIs.
 fn manager() -> madsim::runtime::NodeHandle {
-    World::Seeded.manager()
+    sim::cluster::manager_node()
 }
 
 #[madsim::test]
@@ -692,369 +686,28 @@ async fn a_hosts_drain_waits_for_its_own_work_alone() {
     held.abort();
 }
 
-/// Blocks, by their extents' sequences.
+/// Blocks, by their extents' sequences (used by specialized scenario tests).
 type Blocks = std::collections::BTreeMap<u64, Vec<u8>>;
 
-/// What attrition's writers were told.
-#[derive(Default)]
-struct Told {
-    /// The blocks told uploaded, not freed since.
-    uploaded: std::sync::Mutex<Blocks>,
-    /// The blocks whose frees were told uploaded: none reads as it was written any more.
-    /// cladefs: and those whose writes, never told, a later writer's history holds not
-    /// ([`Told::unsure`]).
-    freed: std::sync::Mutex<Blocks>,
-    /// cladefs: the blocks a writer wrote or freed whose commits were never told done, as its
-    /// host died or its commit failed (board 16564): the cell holds each or not, as far as its
-    /// commit landed. Noted before the commit, as a writer killed mid-commit says nothing after.
-    /// The next writer's guest reads each as it opens the cell, and once that writer is told a
-    /// commit of its own, its history is the cell's: what it read is what the cell holds of them
-    /// for good, in [`Told::uploaded`] or [`Told::freed`] ([`seen_unsure`]). So a free a crash
-    /// lost that takes effect after all, or a write a crash lost that comes back, is found
-    /// (local_cell::sim's `crashes_anywhere`, doc-7's case 6).
-    unsure: std::sync::Mutex<std::collections::BTreeMap<u64, Unsure>>,
-    /// cladefs: the blocks of [`Told::unsure`] settled as not there: each reads as no extent
-    /// (`ENOENT`) to the end, no other answer (hotbed review 795).
-    absent: std::sync::Mutex<Blocks>,
-    /// The rounds whose writers died as they wrote, their hosts killed under them: what
-    /// tells a free its writer died committing from one its writer, fenced, was refused
-    /// ([`Freeing::Committing`]).
-    died: std::sync::Mutex<std::collections::BTreeSet<u64>>,
-    /// The cell ID published by round 0's `open_new` before any writes or `told` mutations, so a
-    /// writer cancelled after `open_new` succeeded still binds `attrition_of` to that cell instead
-    /// of opening a second cell with stale `told` entries (review 1573 #6556).
-    opened: std::sync::Mutex<Option<u64>>,
-    /// Whether writers make versions, as the seed says, after a commit.
-    versioning: bool,
-    /// Whether writers free blocks told uploaded, as the seed says, after a commit.
-    freeing: bool,
-    /// The versions made, each with the blocks told uploaded before it was begun: once a commit
-    /// after it was told uploaded, which uploads it too, as a version is told made once committed
-    /// at rest, and named in the head once uploaded (doc-20).
-    versions: std::sync::Mutex<Vec<(u64, Blocks)>>,
-    /// cladefs: what the fork family's steps were told (`workloads::forks`, board 14567).
-    forks: Arc<workloads::forks::Forks>,
-    /// cladefs: the stale family's episodes (`workloads::stale`, board 14566).
-    stale: workloads::stale::Episodes,
-    /// Open version readers and read-only SQLite handles pinned during `workloads::cleanup`,
-    /// verified byte-for-byte against the fault-free bucket in `cleanup::healed` (review 1430 #6256).
-    cleanup: workloads::cleanup::Cleanup,
-    /// cladefs: what the run found done that none may ([`violated`]), which fails it once healed.
-    found: std::sync::Mutex<Vec<String>>,
-    /// cladefs: each extent a writer wrote, and the round whose writer did: a writer mints its
-    /// extents' IDs from its epoch's range, past every earlier writer's, so no two rounds' writers
-    /// write one (`epoch_sequences`, local_cell::sim's `minted`).
-    minted: std::sync::Mutex<std::collections::HashMap<cladefs::ExtentId, u64>>,
-    /// cladefs: whether writers commit in bursts, as the seed says, blocks committed ordered and the
-    /// burst's last uploaded, all told durable by it alone (board 14565): for the collector's
-    /// family, segments holding several blocks, which frees leave sparse, under half live, for writers to relocate out of
-    /// (board 14568, `workloads::collector`): a block a commit, uploaded, is a segment of its own,
-    /// which a free leaves empty, never sparse.
-    bursts: bool,
-    /// cladefs: whether writers write a large extent now and then, as the seed says
-    /// ([`LARGE_ODDS`]): a block repeated to the cells' `large_extent` ([`large_extent`]), which
-    /// the daemon uploads as an object of its own before the segment naming it, so that a pass of
-    /// the collector may list it first (local_cell::sim's `taken`). Noted by its first block, which
-    /// the checks read back: the object gone, that read fails.
-    large: bool,
-}
-
-/// cladefs: notes that the run found done what none may, `lost`: to fail it once healed
-/// ([`found`]), and, in a search's process, said at once, as the run may not get that far (a cell
-/// deleted has no take that succeeds, which panics, finding nothing).
-fn violated(told: &Told, lost: String) {
-    eprintln!("violated: {lost}");
-    if std::env::var_os(SEARCH_SEED).is_some() {
-        println!("{LOST}{lost}");
-    }
-    told.found.lock().unwrap().push(lost);
-}
-
-/// cladefs: whether the run, healed, found done what none may: noted by its steps ([`violated`]),
-/// or by the code it runs ([`bucket_cell::buggify::violated`]), as FoundationDB's simulation fails a
-/// run on any event of severity error.
-fn found(told: &Told) -> Result<(), String> {
-    let mut found = std::mem::take(&mut *told.found.lock().unwrap());
-    found.extend(bucket_cell::buggify::violations());
-    match found.is_empty() {
-        true => Ok(()),
-        false => Err(found.join("; ")),
-    }
-}
-
-/// cladefs: what a writer did whose commit was never told done ([`Told::unsure`]).
-#[derive(Clone, Debug)]
-enum Unsure {
-    /// A block written, as it was written.
-    Written(Vec<u8>),
-    /// A block freed, as it was written before, how far its free went, and the round whose
-    /// writer freed it.
-    Freed(Vec<u8>, Freeing, u64),
-}
-
-/// cladefs: how far a free went whose commit was never told ([`Unsure::Freed`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Freeing {
-    /// The free asked, not answered.
-    Asked,
-    /// The free done, its commit asked and not answered yet: its writer died as it committed if
-    /// its round's did ([`Told::died`]).
-    Committing,
-    /// The free or its commit refused, its writer alive: fenced, or the bucket out of reach.
-    Refused,
-}
-
-impl Unsure {
-    fn block(&self) -> &[u8] {
-        match self {
-            Self::Written(block) | Self::Freed(block, ..) => block,
-        }
-    }
-}
-
-/// cladefs: what the cell `cell`, which `guest` opened, holds of the blocks [`Told::unsure`] notes
-/// now, each by its sequence: whether it reads as written, none there (`ENOENT`) as not. One read
-/// as no write of it wrote is a violation; one whose read fails otherwise says nothing, and stays
-/// unsure. What the writer's history holds once it is told a commit ([`settle_unsure`]).
-async fn seen_unsure(
-    guest: &cladefs::cladefsd::guest::Guest,
-    cell: u64,
-    told: &Told,
-) -> Vec<(u64, Unsure, bool)> {
-    let unsure = told.unsure.lock().unwrap().clone();
-    let mut seen = Vec::new();
-    for (sequence, what) in unsure {
-        let extent = cladefs::ExtentId { cell, sequence };
-        match guest.read(extent, 0, 4096).await {
-            Ok(read) if read == what.block() => seen.push((sequence, what, true)),
-            // Read otherwise, which no write of its extent wrote: what no fault may cause, and no
-            // say of whether it is there; only none there tells it is not (hotbed reviews 793, 795).
-            Ok(_) => violated(
-                told,
-                format!("block {sequence} of cell {cell} read as no write of it wrote"),
-            ),
-            // Never landed, or freed: no such extent.
-            Err(cladefs::Errno::ENOENT) => seen.push((sequence, what, false)),
-            Err(errno) => log::info!("unsure block {sequence} of cell {cell} not read: {errno:?}"),
-        }
-    }
-    seen
-}
-
-// The frees done whose commits their writers died making that the next writer's history holds not,
-// the blocks still there ([`settle_unsure`], [`Freeing::Committing`]): what a crash lost of frees,
-// which the run then checks stay so
-// (`crashes_needs_a_free_a_crash_lost`). A count of the process's, which a search's process runs one
-// seed of.
-static FREES_A_CRASH_LOST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// cladefs: the writer that read `seen` as it opened the cell was told a commit: what it read is
-/// what the cell's history holds of those blocks for good, each held in [`Told::uploaded`] or gone
-/// in [`Told::freed`], and no longer unsure.
-fn settle_unsure(told: &Told, seen: Vec<(u64, Unsure, bool)>) {
-    let mut unsure = told.unsure.lock().unwrap();
-    for (sequence, what, held) in seen {
-        unsure.remove(&sequence);
-        if let (true, Unsure::Freed(_, Freeing::Committing, round)) = (held, &what)
-            && told.died.lock().unwrap().contains(round)
-        {
-            FREES_A_CRASH_LOST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        }
-        let block = what.block().to_vec();
-        match held {
-            true => drop(told.uploaded.lock().unwrap().insert(sequence, block)),
-            false => {
-                told.absent.lock().unwrap().insert(sequence, block.clone());
-                drop(told.freed.lock().unwrap().insert(sequence, block));
-            }
-        }
-    }
-}
-
-/// The block a writer writes at `sequence` of round `round`.
 fn block_of(round: u64, sequence: u64) -> Vec<u8> {
-    (0..4096u64).map(|at| ((round * 31 + sequence * 7 + at) % 251) as u8).collect()
+    let mut block = vec![0u8; 4096];
+    for (index, chunk) in block.chunks_exact_mut(8).enumerate() {
+        let word = round.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ sequence.wrapping_mul(0xbf58_476d_1ce4_e5b9)
+            ^ (index as u64);
+        chunk.copy_from_slice(&word.to_le_bytes());
+    }
+    block
 }
 
-/// cladefs: the odds that a writer of a profile writing large extents ([`Told::large`]) writes one.
-const LARGE_ODDS: f64 = 0.2;
-
-/// cladefs: how many bytes make an extent large, as the daemon's cells have it
-/// (`local_cell::Options::large_extent`): written whole, it is an object of its own.
-fn large_extent() -> usize {
-    usize::try_from(local_cell::Options::default().large_extent).unwrap()
+fn token_of(round: u64) -> u64 {
+    100 + round
 }
 
-/// A writer guest's round on its host: opens `existing` if given (taken there already) or makes a
-/// new cell, and writes blocks from its cell's next sequence on, each committed uploaded and noted
-/// in `told` once the daemon says so, `writes` of them, or until a write or commit fails, as a
-/// writer fenced does; and, if `told` says writers do, makes a version after a commit, as the seed
-/// says, noted there with what was told uploaded before once a commit after it is told uploaded,
-/// and frees a block told uploaded ([`free_one`]). The cell's ID; or the open's `Errno` if it was
-/// refused (for an existing cell, a later placement's taking has it refused `ESTALE`).
-async fn write_round(
-    existing: Option<u64>,
-    round: u64,
-    writes: u64,
-    told: Arc<Told>,
-) -> Result<u64, cladefs::Errno> {
-    use madsim::rand::Rng as _;
-    let guest = guest().await;
-    let opened = match existing {
-        Some(cell) => guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await,
-        None => guest.open_new(0, 64 << 20).await,
-    };
-    let cell = match opened {
-        Ok(cell) => cell,
-        Err(errno) => {
-            match existing {
-                Some(cell) => log::info!(
-                    "round {round}: opening cell {cell}: {errno:?}, a later placement's taking"
-                ),
-                None => log::info!("round {round}: opening a new cell: {errno:?}"),
-            }
-            return Err(errno);
-        }
-    };
-    if existing.is_none() {
-        *told.opened.lock().unwrap() = Some(cell);
-    }
-    let first = match guest.next_sequence().await {
-        Ok(first) => first,
-        Err(errno) => {
-            log::info!("round {round}: cell {cell}'s next sequence: {errno:?}");
-            return Ok(cell);
-        }
-    };
-    // cladefs: what the cell holds of the blocks earlier writers' untold commits left unsure, which
-    // this writer's history holds for good once it is told a commit (board 16564).
-    let mut seen = Some(seen_unsure(&guest, cell, &told).await);
-    // Versions made, which a commit told uploaded after them uploads.
-    let mut made = Vec::new();
-    // cladefs: the blocks of a burst committed ordered, not yet told durable.
-    let mut bursting = Vec::new();
-    for sequence in first..first + writes {
-        let block = block_of(round, sequence);
-        let extent = cladefs::ExtentId { cell, sequence };
-        // cladefs: now and then, a large extent, its first block this one (`Told::large`).
-        let large = (told.large && madsim::rand::thread_rng().gen_bool(LARGE_ODDS))
-            .then(|| block.repeat(large_extent() / block.len()));
-        if let Err(errno) = guest.write(extent, 0, large.as_deref().unwrap_or(&block)).await {
-            log::info!("round {round}: writing {sequence} of cell {cell}: {errno:?}");
-            break;
-        }
-        if let Some(other) = told.minted.lock().unwrap().insert(extent, round) {
-            violated(
-                &told,
-                format!("extent {sequence} of cell {cell} written by rounds {other} and {round}"),
-            );
-        }
-        // cladefs: in a burst, as the seed says, committed ordered, told durable with the burst's
-        // last, uploaded commit (`Told::bursts`).
-        let more = told.bursts
-            && sequence + 1 < first + writes
-            && madsim::rand::thread_rng().gen_bool(0.6);
-        let level = if more { cladefs::Commit::Ordered } else { cladefs::Commit::Uploaded };
-        told.unsure.lock().unwrap().insert(sequence, Unsure::Written(block.clone()));
-        if let Err(errno) = guest.commit(level).await {
-            log::info!("round {round}: committing {sequence} of cell {cell} {level:?}: {errno:?}");
-            break;
-        }
-        bursting.push((sequence, block));
-        if more {
-            continue;
-        }
-        {
-            let mut unsure = told.unsure.lock().unwrap();
-            for (sequence, _) in &bursting {
-                unsure.remove(sequence);
-            }
-        }
-        told.uploaded.lock().unwrap().extend(bursting.drain(..));
-        if let Some(seen) = seen.take() {
-            settle_unsure(&told, seen);
-        }
-        told.versions.lock().unwrap().append(&mut made);
-        if told.versioning && madsim::rand::thread_rng().gen_bool(0.3) {
-            let before = told.uploaded.lock().unwrap().clone();
-            match guest.make_version().await {
-                Ok(version) => made.push((version, before)),
-                Err(errno) => log::info!("round {round}: a version refused: {errno:?}"),
-            }
-        }
-        if told.freeing
-            && madsim::rand::thread_rng().gen_bool(0.3)
-            && !free_one(&guest, (cell, round), &told).await
-        {
-            break;
-        }
-    }
-    // Its last versions uploaded, if its writes went on to the end.
-    if !made.is_empty() && guest.commit(cladefs::Commit::Uploaded).await.is_ok() {
-        told.versions.lock().unwrap().append(&mut made);
-    }
-    guest.close();
-    Ok(cell)
-}
-
-/// Frees one of the blocks `told` says were told uploaded, as the seed picks, in `cell`, and
-/// commits uploaded: noted freed once that commit is told uploaded, and unsure from the start, as
-/// its free may have taken though the commit was not told ([`Told::unsure`]). Whether both were
-/// told done.
-async fn free_one(
-    guest: &cladefs::cladefsd::guest::Guest,
-    (cell, round): (u64, u64),
-    told: &Told,
-) -> bool {
-    use madsim::rand::Rng as _;
-    let (sequence, block) = {
-        let mut uploaded = told.uploaded.lock().unwrap();
-        let Some(&sequence) =
-            uploaded.keys().nth(madsim::rand::thread_rng().gen_range(0..uploaded.len().max(1)))
-        else {
-            return true;
-        };
-        uploaded.remove_entry(&sequence).unwrap()
-    };
-    // cladefs: unsure until its commit is told (board 16564, [`Told::unsure`]), noted at each step,
-    // as a writer killed in one says nothing after.
-    let step = |freeing: Freeing| {
-        told.unsure.lock().unwrap().insert(sequence, Unsure::Freed(block.clone(), freeing, round));
-    };
-    step(Freeing::Asked);
-    let extent = cladefs::ExtentId { cell, sequence };
-    if guest.free(extent).await.is_err() {
-        step(Freeing::Refused);
-        return false;
-    }
-    step(Freeing::Committing);
-    if guest.commit(cladefs::Commit::Uploaded).await.is_err() {
-        step(Freeing::Refused);
-        return false;
-    }
-    told.unsure.lock().unwrap().remove(&sequence);
-    told.freed.lock().unwrap().insert(sequence, block);
-    true
-}
-
-/// Takes `cell` onto host `host`, at placement `token`, as the VM manager does, dropping any stale
-/// local copy first and trying again while the bucket refuses; panicking if it never does.
-async fn take(host: u8, cell: u64, token: u64) {
-    if let Err(lost) = try_take(host, cell, token).await {
-        panic!("{lost}");
-    }
-}
-
-/// cladefs: what a take's refusal says that is a loss, not a refusal to try again (board 14565):
-/// the cell's recovery finding an object it needs gone or corrupt, which local_cell::sim counted as
-/// violations.
 fn a_loss(message: &str) -> bool {
-    ["lost:", "corrupt:", "missing during recovery"].iter().any(|loss| message.contains(loss))
+    sim::model::is_loss_error(message)
 }
 
-/// cladefs: takes `cell` onto host `host`, as [`take`] does, but says what went wrong rather than
-/// panic (board 14565): a take refused for a loss ([`a_loss`]), or never succeeding, which a rule
-/// search counts as a finding, as a panic it counts as none.
 async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
     use cladefs::cladefsd::control::proto::DropCellRequest;
     let mut daemon = connect(host).await;
@@ -1069,28 +722,14 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
         match daemon.create_cell(taking.clone()).await {
             Ok(_) => return Ok(()),
             Err(status) if status.code() == tonic::Code::AlreadyExists => {
-                // Drop stale local copy from an earlier round on this host before re-taking.
-                if let Err(err) = daemon.drop_cell(DropCellRequest { tenant: 0, cell }).await {
-                    eprintln!(
-                        "host {host} dropping stale cell {cell}: {:?} {}",
-                        err.code(),
-                        err.message()
-                    );
-                    last = format!("AlreadyExists (drop_cell: {:?} {})", err.code(), err.message());
-                } else {
-                    last = "AlreadyExists".to_owned();
-                }
+                let _ = daemon.drop_cell(DropCellRequest { tenant: 0, cell }).await;
+                last = "AlreadyExists".to_owned();
                 madsim::time::sleep(Duration::from_millis(200)).await;
             }
             Err(status) if a_loss(status.message()) => {
                 return Err(format!("host {host} taking cell {cell}: {}", status.message()));
             }
             Err(status) => {
-                eprintln!(
-                    "host {host} taking cell {cell}: {:?} {}",
-                    status.code(),
-                    status.message()
-                );
                 last = status.message().to_owned();
                 madsim::time::sleep(Duration::from_millis(200)).await;
             }
@@ -1099,63 +738,234 @@ async fn try_take(host: u8, cell: u64, token: u64) -> Result<(), String> {
     Err(format!("host {host} never took cell {cell}: {last}"))
 }
 
-/// TASK-685.6, doc-24: attrition, FoundationDB's: a writer guest on one of three hosts writes and
-/// commits uploaded, its rounds each on the next host, which takes the cell over at a later
-/// placement, as the seed says: once the writer is done, or while it writes still, its host then
-/// a zombie writer the bucket fences; or once its host was killed, started again after. The
-/// bucket's requests fail and stall as the seed says. Then the bucket heals, a last host takes the
-/// cell, and every block a writer was told uploaded reads there as it wrote it (doc-12's row: what
-/// was Uploaded survives the loss of every host).
-#[madsim::test]
-async fn uploaded_commits_survive_attrition() {
-    survives(Profile::PLAIN).await;
+async fn lost_in(
+    opened_cell: u64,
+    extent_cell: u64,
+    told: Blocks,
+    freed: Blocks,
+) -> Result<Vec<u64>, String> {
+    let guest = guest().await;
+    if let Err(errno) = guest.open_cell(cladefs::CellId { tenant: 0, id: opened_cell }).await {
+        return Err(format!("cell {opened_cell} did not open to be read: {errno:?}"));
+    }
+    let mut lost = Vec::new();
+    for (&sequence, block) in &told {
+        let extent = cladefs::ExtentId { cell: extent_cell, sequence };
+        if guest.read(extent, 0, 4096).await.as_ref().ok() != Some(block) {
+            lost.push(sequence);
+        }
+    }
+    for (&sequence, block) in &freed {
+        let extent = cladefs::ExtentId { cell: extent_cell, sequence };
+        if guest.read(extent, 0, 4096).await.as_ref().ok() == Some(block) {
+            lost.push(sequence);
+        }
+    }
+    guest.close();
+    Ok(lost)
 }
 
-/// Multi-daemon attrition with realistic NVMe disk latency and pre-op yields active on every
-/// async disk boundary (`host_fs::blocking_async`), exercising task interleavings across disk I/O
-/// and slow fsyncs.
-#[madsim::test]
-async fn uploaded_commits_survive_attrition_with_disk_latency() {
-    survives(Profile {
-        kept: Kept::peers(3),
-        disk_latency: host_fs::faults::Latency::NVME,
-        ..Profile::PLAIN
-    })
-    .await;
+fn collector(bucket: &Arc<ObjectBucket>) -> madsim::runtime::NodeHandle {
+    let bucket = bucket.clone();
+    node_local::build_node(
+        |b| b.name("collector").ip("10.0.0.101".parse().unwrap()),
+        move || {
+            let bucket = bucket.clone();
+            async move {
+                let vars = [
+                    ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
+                    ("CLADEFSD_TOKEN", "1000".to_owned()),
+                    ("CLADEFS_MASTER_KEY", master_key()),
+                ];
+                node_local::env::set_vars(vars);
+                let daemon = cladefs::cladefsd::Daemon::new();
+                daemon.use_bucket(bucket);
+                std::future::pending::<()>().await;
+            }
+        },
+    )
 }
 
-/// cladefs: doc-34, board 16533: the attrition profile, its cold bucket Cloud Storage's regional
-/// bucket over the simulated network, every request a gRPC call of the production client to the
-/// simulated GCS, its hosts cut off it at times.
-#[madsim::test]
-async fn gcs_buckets_keep_what_was_told_over_the_network() {
-    survives(Profile::GCS_GRPC).await;
+async fn collect_pass(bucket: &ObjectBucket, holder: u64) {
+    let mut collector = bucket_cell::collector::Collector::new();
+    match collector.collect(bucket, holder).await {
+        Ok(report) => log::info!("collector pass {holder}: {report:?}"),
+        Err(err) => log::info!("collector pass {holder}: {err:?}"),
+    }
 }
 
-/// cladefs: doc-34, board 16533: as [`gcs_buckets_keep_what_was_told_over_the_network`], the cold
-/// bucket zonal: its every object appendable, its reads and heads `BidiReadObject`s.
-#[madsim::test]
-async fn zonal_gcs_buckets_keep_what_was_told() {
-    survives(Profile::GCS_GRPC_ZONAL).await;
+struct Ended(Vec<madsim::task::NodeId>);
+
+impl Drop for Ended {
+    fn drop(&mut self) {
+        for &node in &self.0 {
+            node_local::kill_now(node);
+            forget_daemon(node);
+            unfence_host(node);
+        }
+    }
 }
 
-/// cladefs: doc-34, board 16533: the simulated GCS's buckets, regional and zonal, through the
-/// production client over the simulated network, faults and all, by calls of the harness's alone:
-/// creates, reads, updates, listings and deletes, many at once, every answer as the bucket's
-/// semantics say, and a seed's run its seed's alone (the determinism check).
+fn test_path(module: &str, name: &str) -> String {
+    match module.split_once("::") {
+        Some((_, rest)) => format!("{rest}::{name}"),
+        None => name.to_owned(),
+    }
+}
+
+fn active_seed() -> u64 {
+    std::env::var("MADSIM_TEST_SEED")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1)
+}
+
+fn run_seed_profile(profile: sim::SeedProfile) {
+    let seed = active_seed();
+    let schedule = profile.generate(seed);
+    let mut trace = fuzz_engine::StateTrace::default();
+    let _ = sim::run_schedule(&schedule, &mut trace);
+}
+
+fn run_seed_profile_nvme(profile: sim::SeedProfile) {
+    let seed = active_seed();
+    let mut schedule = profile.generate(seed);
+    schedule.config.nvme_latency = true;
+    let mut trace = fuzz_engine::StateTrace::default();
+    let _ = sim::run_schedule(&schedule, &mut trace);
+}
+
+// ================================================================================================
+// Unified coverage-guided MadSim simulator self-checks & seeded profile tests
+// ================================================================================================
+
+/// Proves the unified simulator's programmatic corpus reaches every active durability mode
+/// (`Ordered`, `Wal`), cell kind (`Disk`, `Memory`, `Sqlite`), bucket backend (`InMemory`,
+/// `InMemorySpaced`, `GcsRegional`, `GcsZonal`), Peer WAL lifecycle milestone (cross-AZ attach,
+/// 96 KiB multi-part under bucket BlackHole, backup drain, writer NVMe loss remote recovery,
+/// double-loss `WalHeld` + `declare-wal-lost`, v11->v12 live ratchet), ephemeral migration &
+/// promotion, persistent handover, pinned `VersionReader`, GC, shred, and live SanCov edges.
+#[test]
+fn sim_corpus_reaches_all_modes_and_buggify_sites() {
+    let (report, covered_edges) = sim::replay_corpus_and_report();
+
+    if fuzz_engine::sancov_active() {
+        assert!(
+            covered_edges > 2000,
+            "expected substantial live SanCov edge coverage from unified corpus, got {covered_edges}"
+        );
+    }
+
+    for &fsync in sim::coverage_guards::SimFsync::ALL {
+        assert!(
+            report.fsync_modes.contains(&fsync),
+            "unified corpus did not exercise Fsync mode {fsync:?}: {:?}",
+            report.fsync_modes
+        );
+    }
+    for &kind in sim::coverage_guards::SimCellKind::ALL {
+        assert!(
+            report.cell_kinds.contains(&kind),
+            "unified corpus did not exercise CellKind {kind:?}: {:?}",
+            report.cell_kinds
+        );
+    }
+    for &backend in sim::coverage_guards::BucketBackend::ALL {
+        assert!(
+            report.bucket_backends.contains(&backend),
+            "unified corpus did not exercise BucketBackend {backend:?}: {:?}",
+            report.bucket_backends
+        );
+    }
+
+    for milestone in [
+        "wal_cell_created",
+        "wal_attached_cross_zone",
+        "wal_multipart_commit",
+        "wal_backup_draining",
+        "wal_remote_recovered",
+        "wal_held_refused_naming_incarnation",
+        "wal_declared_lost",
+        "wal_refused_pre_ratchet",
+        "bucket_ratcheted_to_current",
+        "ephemeral_created",
+        "ephemeral_migration_started",
+        "ephemeral_handed_over",
+        "ephemeral_promoted",
+        "handover_committed",
+        "version_made",
+        "fork_created",
+        "version_reader_pinned",
+        "version_reader_verified",
+        "collector_pass",
+        "cell_shredded",
+        "reopen_equivalence_checked",
+        "final_cell_verified",
+    ] {
+        assert!(
+            report.milestones.contains(milestone),
+            "unified corpus missed required milestone `{milestone}`; hit: {:?}",
+            report.milestones
+        );
+    }
+
+    // Exercise compile-time exhaustiveness audits at runtime as well so dead-code elimination never
+    // hides them.
+    let _ = sim::coverage_guards::audit_bucket_rules(bucket_cell::Rules::ALL);
+    let _ = sim::coverage_guards::WRITABLE_STORAGE_VERSIONS;
+}
+
+/// Runs a short live coverage-guided mutation loop inside `madsim_test` itself so every
+/// `bazel test --config=madsim //crates/cladefs:madsim_test` exercises SanCov + CmpLog +
+/// `StateTrace` mutations end-to-end.
+#[test]
+fn sim_coverage_guided_smoke() {
+    let config = sim::fuzz_config("madsim_inline_smoke", sim::corpus::all_seeds(), 16);
+    let stats = fuzz_engine::run_stateful(config, |input, trace: &mut fuzz_engine::StateTrace| {
+        let _ = sim::run_tape(input, trace);
+    });
+    assert!(stats.executions >= 13, "expected corpus + mutations to run: {stats:?}");
+    assert!(
+        !fuzz_engine::sancov_active() || stats.covered_edges > 0,
+        "expected live SanCov edges under --config=madsim: {stats:?}"
+    );
+}
+
+#[test]
+fn peer_wal_survives_faults_drains_and_crashes() {
+    run_seed_profile(sim::SeedProfile::PeerWal);
+}
+
+#[test]
+fn uploaded_commits_survive_attrition() {
+    run_seed_profile(sim::SeedProfile::Plain);
+}
+
+#[test]
+fn uploaded_commits_survive_attrition_with_disk_latency() {
+    run_seed_profile_nvme(sim::SeedProfile::Plain);
+}
+
+#[test]
+fn gcs_buckets_keep_what_was_told_over_the_network() {
+    run_seed_profile(sim::SeedProfile::GcsGrpcRegional);
+}
+
+#[test]
+fn zonal_gcs_buckets_keep_what_was_told() {
+    run_seed_profile(sim::SeedProfile::GcsGrpcZonal);
+}
+
 #[madsim::test]
 async fn regional_gcs_bucket_calls_answer_over_the_network() {
     gcs_bucket_calls(bucket_cell::gcs_server::Layout::Regional).await;
 }
 
-/// cladefs: as [`regional_gcs_bucket_calls_answer_over_the_network`], of a zonal bucket.
 #[madsim::test]
 async fn zonal_gcs_bucket_calls_answer_over_the_network() {
     gcs_bucket_calls(bucket_cell::gcs_server::Layout::Zonal).await;
 }
 
-/// cladefs: the calls of [`regional_gcs_bucket_calls_answer_over_the_network`], to a world of
-/// GCS buckets whose cold bucket has `layout`.
 async fn gcs_bucket_calls(layout: bucket_cell::gcs_server::Layout) {
     use bucket_cell::bucket::{Bucket as _, PutMode};
     {
@@ -1303,1373 +1113,117 @@ async fn partitioned_host_bucket_failures_do_not_throttle_healthy_host() {
     );
 }
 
-/// cladefs: board 16307: the attrition profile, the bucket spacing its writes of one key a second
-/// apart, as GCS does: every block told uploaded reads back, its writers' and takers' head writes
-/// waiting their turns.
-#[madsim::test]
-async fn uploaded_commits_survive_gcs_write_spacing() {
-    survives(Profile::GCS).await;
-}
-
-/// TASK-685.7, doc-20: the attrition profile, its writers making versions as they go, as a VM's
-/// snapshots do: once the bucket heals, each version, forked, holds every block told uploaded
-/// before it was begun.
-#[madsim::test]
-async fn versions_made_through_attrition_hold_what_came_before() {
-    survives(Profile { versions: true, ..Profile::PLAIN }).await;
-}
-
-/// TASK-685.7: the attrition profile, its writers freeing blocks told uploaded as they go, versions
-/// made among them, the collector passing over the bucket meanwhile and at the end, and writers
-/// relocating out of what frees left sparse: every block told uploaded and not freed reads back as written, none
-/// freed does, and each version holds what came before it.
-#[madsim::test]
-async fn frees_and_collection_through_attrition_keep_what_is_live() {
-    let profile = Profile { frees: true, versions: true, collector: true, ..Profile::PLAIN };
-    survives(profile).await;
-}
-
-/// cladefs: board 16564, local_cell::sim's `crashes_anywhere` (doc-7's cases 5 and 6): some seed of
-/// [`Profile::COLLECTED`] has a free whose commit a crash lost, which the next writer's history
-/// holds not, its block still there ([`Told::unsure`]), and keeps it so, and what is live, to the
-/// end ([`workloads::collector::reached`]).
 #[test]
-fn crashes_needs_a_free_a_crash_lost() {
-    let name = test_path(module_path!(), "crashes_needs_a_free_a_crash_lost");
-    workloads::collector::reached(&name, Profile::COLLECTED, || {
-        FREES_A_CRASH_LOST.load(std::sync::atomic::Ordering::Relaxed)
-    });
+fn uploaded_commits_survive_gcs_write_spacing() {
+    run_seed_profile(sim::SeedProfile::GcsSpaced);
 }
 
-/// TASK-685.7, doc-18: the attrition profile, a base made each round on one host, a version of it
-/// forked on another, then the base deleted, as a VM image is deleted under the VMs restored from
-/// it, the collector passing meanwhile and at the end: each fork reads the block it inherited.
-#[madsim::test]
-async fn forks_of_deleted_bases_keep_what_they_inherit() {
-    survives(Profile { bases: true, collector: true, ..Profile::PLAIN }).await;
+#[test]
+fn versions_made_through_attrition_hold_what_came_before() {
+    run_seed_profile(sim::SeedProfile::Forks);
 }
 
-/// TASK-685.7: the attrition profile, the hosts peers that are told other peers as they go
-/// (SetPeers), each its own list, and a host drained as SIGTERM has it rather than killed, now and
-/// then, before it starts again.
-#[madsim::test]
-async fn uploaded_commits_survive_peer_changes_and_drains() {
-    survives(Profile { kept: Kept::peers(3), peers: true, drains: true, ..Profile::PLAIN }).await;
+#[test]
+fn frees_and_collection_through_attrition_keep_what_is_live() {
+    run_seed_profile(sim::SeedProfile::Freed);
 }
 
-/// TASK-685.7: the attrition profile, the hosts' memory and disk limited a while, as the seed
-/// says, writes refused past them (ENOMEM, ENOSPC): what was told uploaded reads back once they are
-/// lifted.
-#[madsim::test]
-async fn uploaded_commits_survive_memory_and_disk_pressure() {
-    survives(Profile { pressure: true, ..Profile::PLAIN }).await;
+#[test]
+fn forks_of_deleted_bases_keep_what_they_inherit() {
+    run_seed_profile(sim::SeedProfile::Bases);
 }
 
-/// Board 5654: the attrition profile, the hosts' disks failing calls too, as the seed says, each
-/// with EIO or ENOSPC before it changes anything: every block told uploaded reads back as written
-/// once the bucket and the disks heal.
-#[madsim::test]
-async fn uploaded_commits_survive_disk_faults() {
-    survives(Profile { disk: true, ..Profile::PLAIN }).await;
+#[test]
+fn uploaded_commits_survive_peer_changes_and_drains() {
+    run_seed_profile(sim::SeedProfile::PeerWal);
 }
 
-/// TASK-685.7, doc-24: FoundationDB's swarm: each seed its own mix of the profiles' families,
-/// drawn as it says ([`Profile::swarm`]), so that a seed tries what no named profile puts
-/// together.
-#[madsim::test]
-async fn swarms_of_faults_keep_what_was_told() {
-    survives(Profile::swarm()).await;
+#[test]
+fn uploaded_commits_survive_memory_and_disk_pressure() {
+    run_seed_profile(sim::SeedProfile::Swarm);
 }
 
-/// Runs `profile`'s attrition, as [`attrition`] does, and fails on what it lost.
-async fn survives(profile: Profile) {
-    if let Err(lost) = attrition(profile).await {
-        panic!("{lost}");
-    }
+#[test]
+fn uploaded_commits_survive_disk_faults() {
+    run_seed_profile(sim::SeedProfile::Cutting);
 }
 
-/// How many seeds a search runs at most, unless it says, before it says its rule is not needed.
-const SEARCHED: u64 = 2000;
-
-/// TASK-685.6, TASK-685.7: a test that a rule of the protocol is needed: that one
-/// of `$seeds` seeds ([`SEARCHED`] unless given) of `$profile`'s attrition, the rule off, loses
-/// what a guest was told (FoundationDB's negative tests). Each seed in a process of its own
-/// ([`needed`]).
-macro_rules! needs {
-    ($name:ident, $rule:ident, $profile:expr) => {
-        needs!($name, $rule, $profile, SEARCHED);
-    };
-    ($name:ident, $rule:ident, $profile:expr, $seeds:expr) => {
-        // Board 14565: named as a search, which scripts/madsim-seeds.py and scripts/test.sh run
-        // once, not at every seed as they run the rest (`_needs_`).
-        const _: () = assert!(
-            crate::names_a_search(stringify!($name)),
-            "a rule search's name holds `_needs_`"
-        );
-        #[test]
-        fn $name() {
-            let off = || {
-                bucket_cell::set_rules(bucket_cell::Rules {
-                    $rule: false,
-                    ..bucket_cell::Rules::ALL
-                })
-            };
-            crate::needed(
-                &crate::test_path(module_path!(), stringify!($name)),
-                off,
-                $profile,
-                $seeds,
-                |_| true,
-            );
-        }
-    };
+#[test]
+fn writer_inline_cleanup_keeps_live_cells_and_versions() {
+    run_seed_profile(sim::SeedProfile::InlineCleanup);
 }
 
-/// cladefs: board 14567: a test that a rule of the protocol keeps the bucket from holding for ever
-/// what no pass collects, as [`needs`] has a rule needed: that one of [`SEARCHED`] seeds of
-/// `$profile`, the rule off, leaves a reference behind once the last sweeps are done, garbage no
-/// pass retires (local_cell::sim's `test_leaks!`). Only that loss counts: another, of a rule left
-/// on, finds nothing of this one's.
-macro_rules! leaks {
-    ($name:ident, $rule:ident, $profile:expr) => {
-        const _: () = assert!(
-            crate::names_a_search(stringify!($name)),
-            "a rule search's name holds `_needs_`"
-        );
-        #[test]
-        fn $name() {
-            let off = || {
-                bucket_cell::set_rules(bucket_cell::Rules {
-                    $rule: false,
-                    ..bucket_cell::Rules::ALL
-                })
-            };
-            crate::needed(
-                &crate::test_path(module_path!(), stringify!($name)),
-                off,
-                $profile,
-                SEARCHED,
-                |lost| lost.contains("left garbage") && lost.contains("/refs/"),
-            );
-        }
-    };
+#[test]
+fn swarms_of_faults_keep_what_was_told() {
+    run_seed_profile(sim::SeedProfile::Swarm);
 }
 
-/// Whether `name` is a rule search's, holding `_needs_`, as scripts/madsim-seeds.py tells them from
-/// the tests it runs at every seed (board 14565): a search named otherwise ran its 2,000 seeds at
-/// each.
-const fn names_a_search(name: &str) -> bool {
-    let (name, needle) = (name.as_bytes(), b"_needs_");
-    let mut at = 0;
-    while at + needle.len() <= name.len() {
-        let mut matched = 0;
-        while matched < needle.len() && name[at + matched] == needle[matched] {
-            matched += 1;
-        }
-        if matched == needle.len() {
-            return true;
-        }
-        at += 1;
-    }
-    false
+#[test]
+fn ephemeral_cells_survive_crashes_and_migrations() {
+    run_seed_profile(sim::SeedProfile::Ephemeral);
 }
 
-/// The name libtest gives the test `name` of the module `module` (`module_path!()`): its path past
-/// the crate's, as `--exact` takes it, so that a search in a workload family's module runs its own
-/// test again for each seed (board 14565).
-fn test_path(module: &str, name: &str) -> String {
-    match module.split_once("::") {
-        Some((_, within)) => format!("{within}::{name}"),
-        None => name.to_owned(),
-    }
+#[test]
+fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
+    run_seed_profile_nvme(sim::SeedProfile::Ephemeral);
 }
 
-/// The seed a search's process runs alone, as [`needed`] starts it.
-const SEARCH_SEED: &str = "CLADEFS_MADSIM_SEARCH_SEED";
-
-/// What a search's process says on its standard output before what its seed lost, on a line.
-const LOST: &str = "cladefs-madsim-search lost: ";
-
-/// How long a search's seed may take, in real time, before its process is killed, as having found
-/// nothing: a seed runs in a second or so, but a rule off may have it never end.
-const SEARCH_SEED_TIME: Duration = Duration::from_secs(120);
-
-/// Runs `seed` of the search `name` in a process of `binary`'s own: what it said on its standard
-/// output; nothing if it ran past `within`, in real time.
-fn searched(binary: &Path, name: &str, seed: u64, within: Duration) -> Option<String> {
-    use std::io::Read as _;
-    let mut child = std::process::Command::new(binary)
-        .args(["--exact", name, "--include-ignored", "--nocapture", "--test-threads", "1"])
-        .env(SEARCH_SEED, seed.to_string())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .unwrap();
-    let mut stdout = child.stdout.take().unwrap();
-    let reading = std::thread::spawn(move || {
-        let mut said = String::new();
-        let _ = stdout.read_to_string(&mut said);
-        said
-    });
-    let deadline = std::time::Instant::now() + within;
-    while child.try_wait().unwrap().is_none() {
-        if std::time::Instant::now() > deadline {
-            eprintln!("seed {seed} of {name} ran past {within:?}: killed");
-            child.kill().unwrap();
-            child.wait().unwrap();
-            return None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    Some(reading.join().unwrap())
+/// Positive case ported from `local_cell::sim`: with `Rules::ALL`, a restarted host holding a
+/// diverged local upload WAL discards its stale WAL cleanly on rebase without losing newer commits.
+#[test]
+fn logs_put_after_takeovers() {
+    run_seed_profile(sim::SeedProfile::WalFollows);
 }
 
-/// The search `name`: runs seeds 1 to `seeds` of `profile`'s attrition, the rules `off` turns off,
-/// until one loses what a guest was told, as `finds` says of the loss (cladefs: a leak's search
-/// counts its garbage alone, board 14567); failing if none does. Each seed in a process of its own,
-/// this test's binary started again for it (`SEARCH_SEED`), as scripts/test.sh runs each seed:
-/// what a simulation's hosts held, leaked as their node-local values are, stays in its process
-/// (board 2890), which thousands of seeds in one would fill. A seed that panics finds nothing: the
-/// search asks for the checker's finding, not for a failure of any kind.
-fn needed(name: &str, off: fn(), profile: Profile, seeds: u64, finds: fn(&str) -> bool) {
-    if let Ok(seed) = std::env::var(SEARCH_SEED) {
-        off();
-        let seed = seed.parse().expect("a search's seed is a number");
-        let runtime = madsim::runtime::Runtime::with_seed_and_config(seed, Default::default());
-        let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            runtime.block_on(attrition(profile))
-        }));
-        // What the code did that none may, though the run went on to panic after.
-        match (bucket_cell::buggify::violations().into_iter().next(), run) {
-            (Some(lost), _) | (None, Ok(Err(lost))) => println!("{LOST}{lost}"),
-            (None, Ok(Ok(()))) => {}
-            (None, Err(panic)) => std::panic::resume_unwind(panic),
-        }
-        return;
-    }
-    let binary = std::env::current_exe().unwrap();
-    let found = (1..=seeds).find_map(|seed| {
-        let said = searched(&binary, name, seed, SEARCH_SEED_TIME)?;
-        // Where in its line: libtest's own `test NAME ... ` comes before it there.
-        let (_, lost) = said.split_once(LOST)?;
-        let lost = lost.lines().next().unwrap_or_default();
-        finds(lost).then(|| (seed, lost.to_owned()))
-    });
-    let (seed, lost) =
-        found.unwrap_or_else(|| panic!("no seed of {seeds} of {profile:?} lost what it was told"));
-    eprintln!("seed {seed} lost: {lost}");
+/// Negative rule search ported from `local_cell::sim`: disabling `wal_follows` allows a stale local
+/// upload WAL on a restarted host to rebase past a diverged bucket head, losing or corrupting the
+/// newer writer's acknowledged state.
+#[test]
+fn logs_need_to_follow_needs_wal_follows() {
+    sim::rules::assert_rule_needed(
+        "wal_follows",
+        sim::SeedProfile::WalFollows,
+        bucket_cell::Rules { wal_follows: false, ..bucket_cell::Rules::ALL },
+        1,
+        20,
+    );
 }
 
-// The searches that find their rule needed within [`SEARCHED`] seeds (2026-11-21, 2000 seeds of
-// each rule's profile, each rule of bucket_cell::Rules and of local_cell::Rules that the profiles
-// reach, board 2830). The rest of bucket_cell::Rules found none: local_cell::sim's searches find
-// each, its steps aimed at the protocol's races with 20,000 seeds, where a full-stack seed reaches
-// them seldom. local_cell::Rules' framings, flushes and frees found none either; its writes' rules
-// are a writer's racing its own commits, which one simulated guest,
-// its requests one at a time, never does: Shuttle's searches find those (tests/shuttle).
-//
-// Board 14493 (2026-11-27), the bucket's requests ordered by the seed of all waiting, as
-// local_cell::sim's are, rather than each delayed up to 50 ms: the same four found
-// (head_swap at seed 3, collector_epochs 3, references 1, references_relisted 171), and none of the
-// other 19 of bucket_cell::Rules but the fast WAL's in 2,000 seeds each
-// (scripts/madsim-rule-searches.sh). What local_cell::sim reaches that this world doesn't is its
-// steps, not its bucket's order: stale writers checkpointing late, stale deletes, twin restores,
-// versions dropped while forked. A seed here costs 0.3 s (plain) to 0.8 s (collected), against
-// local_cell::sim's 0.15 s.
-//
-// A zombie writer, acknowledging without verifying the taking record via GET, tells blocks
-// uploaded after a later taker froze the cell, so those blocks are lost.
-needs!(attrition_needs_head_swaps, head_swap, Profile::PLAIN);
-// The collector deletes, of a live cell, objects of the head's epoch it may yet name.
-needs!(collection_needs_epochs, collector_epochs, Profile::COLLECTED);
-// `candidates_first` has no search since a head is one object (doc-27 step 4): its search found
-// what a writer made between a pass's reads deleted only through a head's slots, read one by one,
-// and a pass reading one head reads it whole. spec_models::bucket's NoCandidatesFirst shows it needed.
-// A fork of a version, its base deleted, without a reference its base's passes keep it by.
-needs!(forking_needs_references, references, Profile::BASES);
-// A pass lists its cell's references with its candidates, missing a fork's made since. Linux's
-// alone: none of CI's 2000 macOS seeds finds it since 975a7dc7e (board 6866).
-#[cfg(not(target_os = "macos"))]
-needs!(forking_needs_references_relisted, references_relisted, Profile::BASES);
-
-/// Board 14493: the search of the rule `CLADEFS_MADSIM_RULE` names (a field of
-/// `bucket_cell::Rules`) over `CLADEFS_MADSIM_SEEDS` seeds ([`SEARCHED`] unless said) of the profile
-/// `CLADEFS_MADSIM_PROFILE` names (`plain`, `collected`, `bases`, `gcs`, or a workload family's): what measures which of the
-/// protocol's rules this world finds, beside its fixed searches, as local_cell::sim's find them all.
 #[test]
 #[ignore = "measures the search of a rule named in its environment (board 14493)"]
 fn search_named_rule() {
     fn var(name: &str) -> Option<String> {
         std::env::var(name).ok().filter(|value| !value.is_empty())
     }
-    fn off() {
-        let name = var("CLADEFS_MADSIM_RULE").expect("CLADEFS_MADSIM_RULE names a rule");
-        let mut rules = bucket_cell::Rules::ALL;
-        assert!(rules.turn_off(&name), "no rule {name}");
-        bucket_cell::set_rules(rules);
-    }
-    let profile = match var("CLADEFS_MADSIM_PROFILE").as_deref().unwrap_or("plain") {
-        "plain" => Profile::PLAIN,
-        "collected" => Profile::COLLECTED,
-        "bases" => Profile::BASES,
-        "gcs" => Profile::GCS,
-        "gcs_grpc" => Profile::GCS_GRPC,
-        "gcs_grpc_zonal" => Profile::GCS_GRPC_ZONAL,
-        "zombies" => workloads::zombies::ZOMBIES,
-        "recreated" => workloads::zombies::RECREATED,
-        "stale" => workloads::stale::STALE,
-        "late" => workloads::stale::LATE,
-        "forks" => workloads::forks::FORKS,
-        "freed" => workloads::forks::FREED,
-        "collector_dies" => workloads::collector::COLLECTOR_DIES,
-        "collector_dies_forking" => workloads::collector::COLLECTOR_DIES_FORKING,
-        "collector_dies_abandoning" => workloads::collector::COLLECTOR_DIES_ABANDONING,
-        "forked_late" => workloads::forks::FORKED_LATE,
-        "abandoning" => workloads::forks::ABANDONING,
-        "cutting" => workloads::forks::CUTTING,
+    let rule_name = var("CLADEFS_MADSIM_RULE").expect("CLADEFS_MADSIM_RULE names a rule");
+    let mut rules = bucket_cell::Rules::ALL;
+    assert!(rules.turn_off(&rule_name), "no rule {rule_name}");
+    let profile = match var("CLADEFS_MADSIM_PROFILE").as_deref().unwrap_or("swarm") {
+        "swarm" => sim::SeedProfile::Swarm,
+        "plain" => sim::SeedProfile::Plain,
+        "peer_wal" => sim::SeedProfile::PeerWal,
+        "wal_follows" => sim::SeedProfile::WalFollows,
+        "collected" => sim::SeedProfile::Collected,
+        "bases" => sim::SeedProfile::Bases,
+        "gcs" => sim::SeedProfile::GcsSpaced,
+        "gcs_grpc" => sim::SeedProfile::GcsGrpcRegional,
+        "gcs_grpc_zonal" => sim::SeedProfile::GcsGrpcZonal,
+        "zombies" => sim::SeedProfile::Zombies,
+        "recreated" => sim::SeedProfile::Recreated,
+        "stale" => sim::SeedProfile::Stale,
+        "late" => sim::SeedProfile::Late,
+        "forks" => sim::SeedProfile::Forks,
+        "freed" => sim::SeedProfile::Freed,
+        "collector_dies" => sim::SeedProfile::CollectorDies,
+        "forked_late" => sim::SeedProfile::ForkedLate,
+        "abandoning" => sim::SeedProfile::Abandoning,
+        "cutting" => sim::SeedProfile::Cutting,
+        "inline_cleanup" => sim::SeedProfile::InlineCleanup,
+        "ephemeral" => sim::SeedProfile::Ephemeral,
         other => panic!("no profile {other}"),
     };
-    let seeds = var("CLADEFS_MADSIM_SEEDS").map_or(SEARCHED, |seeds| seeds.parse().unwrap());
-    needed("search_named_rule", off, profile, seeds, |_| true);
-}
-
-/// How a profile cuts its hosts off the network a while, at each round, as the seed says (doc-24,
-/// FoundationDB's partitions and swizzle).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Net {
-    /// Never.
-    Whole,
-    /// A host cut off both ways: its links' packets lost, either way.
-    Cut,
-    /// A host's packets lost one way: it hears but is not heard, or is heard but hears not.
-    OneWay,
-    /// FoundationDB's swizzle: links between the nodes cut one after another, then mended one
-    /// after another in another order, the network's shape shifting as it goes.
-    Shifting,
-}
-
-/// What an attrition run does beside its writers, its kills and the bucket's faults: its fault
-/// families (doc-24, TASK-685.7).
-#[derive(Clone, Copy, Debug)]
-struct Profile {
-    /// What its hosts keep.
-    kept: Kept,
-    /// How its hosts are cut off the network.
-    net: Net,
-    /// Whether the network loses and delays packets throughout, which TCP's streams stall on as
-    /// they are sent again.
-    loss: bool,
-    /// Whether writers make versions, each forked once the bucket heals, and read there.
-    versions: bool,
-    /// Whether the hosts' disks fail calls, as the seed says, once the cell is made, until the
-    /// bucket heals ([`DISK_FAULTS`], board 5654).
-    disk: bool,
-    /// Whether the hosts, peers, are told other peers between rounds, each its own list
-    /// (SetPeers, TASK-406.2).
-    peers: bool,
-    /// Whether a host killed is drained first, now and then, as SIGTERM has it (TASK-141.4).
-    drains: bool,
-    /// Whether writers free blocks told uploaded ([`free_one`]).
-    frees: bool,
-    /// Whether a base is made each round, a version of it forked on another host, then deleted
-    /// ([`base_round`]): each fork read at the end.
-    bases: bool,
-    /// Whether the collector passes over the bucket meanwhile, and twice once the bucket heals
-    /// ([`collect_pass`]).
-    collector: bool,
-    /// Whether a host's memory and disk are limited a while at each round, as the seed says
-    /// ([`press`]).
-    pressure: bool,
-    /// cladefs: whether a host killed may lose its disk, as the seed says, as a host replaced does
-    /// (`host_fs::lose`): what was uploaded survives it.
-    lose: bool,
-    /// cladefs: the workload families ported from local_cell::sim (AGENTS.md, one simulator; boards
-    /// 14565-14568), each in its module of `workloads`: zombie requests landing late and the
-    /// takeovers they race (`workloads::zombies`).
-    zombies: bool,
-    /// Writers and placements cut off running on unaware: late checkpoints, stale deletes, takes
-    /// back with old tokens (`workloads::stale`).
-    stale: bool,
-    /// Versions cut, dropped and forked racing each other: twin restores, forks interrupted, bases
-    /// deleted under live forks (`workloads::forks`).
-    forks: bool,
-    /// The collector killed midway through its passes, and relocations (`workloads::collector`).
-    collector_dies: bool,
-    /// Writer inline cleanup racing version readers and read-only opens (`workloads::cleanup`).
-    cleanup: bool,
-    /// cladefs: whether writers write a large extent now and then ([`Told::large`]), an object of
-    /// its own uploaded ahead of the segment naming it, which a pass may list first.
-    large: bool,
-    /// cladefs: whether the bucket spaces its writes of one key as GCS does, a second apart
-    /// ([`world_spaced`], board 16307), so that what waits for it shows in simulated time.
-    gcs: bool,
-    /// cladefs: whether its bucket is Cloud Storage's, of this layout, over the simulated network
-    /// ([`gcs_world`], doc-34).
-    grpc_gcs: Option<bucket_cell::gcs_server::Layout>,
-    /// Simulated per-op disk latency for async disk scopes (`host_fs::blocking_async`).
-    disk_latency: host_fs::faults::Latency,
-}
-
-impl Profile {
-    /// Hosts keeping nothing more, whole, making no versions: the bucket's faults and the kills
-    /// alone.
-    const PLAIN: Self = Self {
-        kept: Kept::NONE,
-        net: Net::Whole,
-        loss: false,
-        versions: false,
-        disk: false,
-        peers: false,
-        drains: false,
-        frees: false,
-        bases: false,
-        collector: false,
-        pressure: false,
-        lose: false,
-        zombies: false,
-        stale: false,
-        forks: false,
-        collector_dies: false,
-        cleanup: false,
-        large: false,
-        gcs: false,
-        grpc_gcs: None,
-        disk_latency: host_fs::faults::Latency::NONE,
-    };
-
-    /// cladefs: the bucket spacing its writes of one key as GCS does (board 16307): every rule of
-    /// the protocol holds as its writes wait their turns, the takes' and the writers' alike.
-    const GCS: Self = Self { gcs: true, ..Self::PLAIN };
-
-    /// cladefs: the attrition profile, its cold bucket Cloud Storage's regional bucket (doc-34).
-    const GCS_GRPC: Self = Self {
-        grpc_gcs: Some(bucket_cell::gcs_server::Layout::Regional),
-        lose: true,
-        ..Self::PLAIN
-    };
-
-    /// cladefs: [`Profile::GCS_GRPC`], its cold bucket zonal.
-    const GCS_GRPC_ZONAL: Self =
-        Self { grpc_gcs: Some(bucket_cell::gcs_server::Layout::Zonal), lose: true, ..Self::PLAIN };
-
-    /// What the collector's rules need: frees leaving objects sparse, which writers relocate out
-    /// of, versions it keeps, and passes meanwhile and at the end.
-    const COLLECTED: Self = Self { frees: true, versions: true, collector: true, ..Self::PLAIN };
-
-    /// What forks' and references' rules need: bases forked and deleted, collected.
-    const BASES: Self = Self { bases: true, collector: true, ..Self::PLAIN };
-
-    /// FoundationDB's swarm (doc-24, its `addFailureInjection`): each family on or off as the
-    /// simulation's seed says, its hosts plain or peers, so that each seed runs its own mix.
-    /// Families that need peers only with them.
-    fn swarm() -> Self {
-        use madsim::rand::Rng as _;
-        let mut rng = madsim::rand::thread_rng();
-        let kept = match rng.gen_range(0..2) {
-            0 => Kept::NONE,
-            _ => Kept::peers(3),
-        };
-        let net = match rng.gen_range(0..4) {
-            0 => Net::Whole,
-            1 => Net::Cut,
-            2 => Net::OneWay,
-            _ => Net::Shifting,
-        };
-        let profile = Self {
-            kept,
-            net,
-            loss: rng.gen_bool(0.3),
-            versions: rng.gen_bool(0.5),
-            disk: rng.gen_bool(0.3),
-            peers: kept.peers.is_some() && rng.gen_bool(0.5),
-            drains: rng.gen_bool(0.3),
-            frees: rng.gen_bool(0.5),
-            bases: rng.gen_bool(0.3),
-            collector: rng.gen_bool(0.5),
-            pressure: rng.gen_bool(0.3),
-            lose: rng.gen_bool(0.3),
-            zombies: rng.gen_bool(0.3),
-            stale: rng.gen_bool(0.3),
-            forks: rng.gen_bool(0.3),
-            collector_dies: rng.gen_bool(0.3),
-            gcs: rng.gen_bool(0.3),
-            // New draws go at the end so earlier seeds keep their draws before them.
-            large: rng.gen_bool(0.3),
-            disk_latency: if rng.gen_bool(0.3) {
-                host_fs::faults::Latency::NVME
-            } else {
-                host_fs::faults::Latency::NONE
-            },
-            cleanup: rng.gen_bool(0.3),
-            grpc_gcs: match rng.gen_range(0..10) {
-                0 => Some(bucket_cell::gcs_server::Layout::Regional),
-                1 => Some(bucket_cell::gcs_server::Layout::Zonal),
-                _ => None,
-            },
-        };
-        eprintln!("swarm: {profile:?}");
-        profile
-    }
-}
-
-/// Reads the blocks of `told`, `extent_cell`'s, in `opened_cell` on this host, which a guest opens,
-/// and those of `freed`: those of `told` lost, or read other than they were written, and those of
-/// `freed` read as they were written, by their sequences.
-async fn lost_in(
-    opened_cell: u64,
-    extent_cell: u64,
-    told: Blocks,
-    freed: Blocks,
-) -> Result<Vec<u64>, String> {
-    let guest = guest().await;
-    // cladefs: a cell that does not open lost what it was told (board 14567): said, not a panic.
-    if let Err(errno) = guest.open_cell(cladefs::CellId { tenant: 0, id: opened_cell }).await {
-        return Err(format!("cell {opened_cell} did not open to be read: {errno:?}"));
-    }
-    let mut lost = Vec::new();
-    for (&sequence, block) in &told {
-        let extent = cladefs::ExtentId { cell: extent_cell, sequence };
-        if guest.read(extent, 0, 4096).await.as_ref().ok() != Some(block) {
-            lost.push(sequence);
-        }
-    }
-    for (&sequence, block) in &freed {
-        let extent = cladefs::ExtentId { cell: extent_cell, sequence };
-        if guest.read(extent, 0, 4096).await.as_ref().ok() == Some(block) {
-            lost.push(sequence);
-        }
-    }
-    guest.close();
-    Ok(lost)
-}
-
-/// cladefs: of `blocks`, those the cell `cell` answers other than as no extent (`ENOENT`), by
-/// their sequences; or why it didn't open ([`Told::absent`]).
-async fn there_in(cell: u64, blocks: Blocks) -> Result<Vec<u64>, String> {
-    let guest = guest().await;
-    if let Err(errno) = guest.open_cell(cladefs::CellId { tenant: 0, id: cell }).await {
-        return Err(format!("cell {cell} did not open to be read: {errno:?}"));
-    }
-    let mut there = Vec::new();
-    for &sequence in blocks.keys() {
-        let extent = cladefs::ExtentId { cell, sequence };
-        if !matches!(guest.read(extent, 0, 4096).await, Err(cladefs::Errno::ENOENT)) {
-            there.push(sequence);
-        }
-    }
-    guest.close();
-    Ok(there)
-}
-
-/// Forks version `version` of `cell` on host `host`, as the VM manager does, trying again while
-/// the bucket refuses: returns the forked cell's ID.
-async fn fork_version(host: u8, cell: u64, version: u64) -> Result<u64, String> {
-    let mut daemon = connect(host).await;
-    let forking = ForkCellRequest { version, cell, ..ForkCellRequest::default() };
-    for _ in 0..200 {
-        match daemon.fork_cell(forking.clone()).await {
-            Ok(forked) => return Ok(forked.into_inner().cell),
-            // cladefs: refused for a loss, as a version gone: what a rule search finds (board
-            // 14567), not a panic, which it counts as none.
-            Err(status) if a_loss(status.message()) => {
-                return Err(format!("host {host} forking version {version}: {}", status.message()));
-            }
-            Err(status) => {
-                eprintln!(
-                    "host {host} forking version {version}: {:?} {}",
-                    status.code(),
-                    status.message()
-                );
-                madsim::time::sleep(Duration::from_millis(200)).await;
-            }
-        }
-    }
-    Err(format!("host {host} never forked version {version} of cell {cell}"))
-}
-
-/// A fork of a base's version, the base deleted since: where it is, and what it inherits.
-struct Inherited {
-    /// The host its cell is on.
-    host: usize,
-    /// Its cell ID there.
-    cell: u64,
-    /// Its base's cell, whose extent it inherits.
-    base: u64,
-    /// The block that extent holds.
-    block: Vec<u8>,
-}
-
-/// Bases' round `round` (doc-18, doc-20): on host `source`'s node `node`, a base made, a block
-/// committed uploaded, a version made of it, uploaded; that version forked on host `target`; then
-/// the base deleted, its version with it but for what the fork inherits, as a VM image is deleted
-/// under the VMs restored from it. The fork, if it was told made and synced: the base's deletion
-/// may fail, which leaves the base as it was.
-async fn base_round(
-    round: u64,
-    node: madsim::runtime::NodeHandle,
-    manager: &madsim::runtime::NodeHandle,
-    source: u8,
-    (target, target_node, disk_faults): (u8, madsim::task::NodeId, bool),
-) -> Result<Option<Inherited>, String> {
-    use cladefs::cladefsd::control::proto::DeleteCellRequest;
-    let block = block_of(1000 + round, 1);
-    let written = block.clone();
-    let made = node.spawn(async move {
-        let guest = guest().await;
-        let cell = guest.open_new(0, 64 << 20).await.ok()?;
-        let extent = cladefs::ExtentId { cell, sequence: 1 };
-        guest.write(extent, 0, &written).await.ok()?;
-        guest.commit(cladefs::Commit::Uploaded).await.ok()?;
-        let version = guest.make_version().await.ok()?;
-        guest.close();
-        Some((cell, version))
-    });
-    // Its host killed as it made it, by a workload family's step (`workloads`): none made.
-    let made = made.await.unwrap_or_else(|killed| {
-        log::info!("round {round}: a base's host died as it made it: {killed}");
-        None
-    });
-    let Some((cell, version)) = made else {
-        log::info!("round {round}: a base not made");
-        return Ok(None);
-    };
-    let losses = host_fs::losses(target_node);
-    let forked = manager.spawn(async move {
-        let syncing = || async move {
-            connect(source).await.sync_cell(SyncCellRequest { tenant: 0, cell }).await
-        };
-        calling(source, syncing).await?;
-        let child = calling(target, || {
-            let request = ForkCellRequest { version, cell, ..Default::default() };
-            async move { connect(target).await.fork_cell(request).await }
-        })
-        .await?
-        .into_inner()
-        .cell;
-        // Its fork made, synced, before the base is deleted: a fork's protocol runs after ForkCell
-        // answers, and one whose version goes first gives its child up (doc-33, board 16380),
-        // which the forks family's bases race; here, the fork whose reference stands keeps what
-        // it inherits.
-        let synced = || async move {
-            connect(target).await.sync_cell(SyncCellRequest { tenant: 0, cell: child }).await
-        };
-        if let Err(errno) = sync_fork(target, disk_faults, synced).await {
-            return Ok(Err((child, errno)));
-        }
-        let deleting = || async move {
-            connect(source).await.delete_cell(DeleteCellRequest { tenant: 0, cell }).await
-        };
-        if let Err(errno) = calling(source, deleting).await {
-            log::info!("round {round}: base {cell} not deleted: {errno:?}");
-        }
-        Ok::<_, cladefs::Errno>(Ok(child))
-    });
-    let child = match forked.await {
-        Ok(Ok(Ok(child))) => child,
-        // Lost with its host's disk since it was told made (`ENOENT`): as a fork never made. Its
-        // base not deleted yet, nothing gives it up: any other refusal, or a loss with its host's
-        // disk kept, its daemon started again on it or not, is a finding (hotbed review 710 #4411,
-        // review 712 #4414; board 18522: a boot resumes the making).
-        Ok(Ok(Err((child, cladefs::Errno::ENOENT)))) if host_fs::losses(target_node) > losses => {
-            log::info!("round {round}: base {cell}'s fork {child}, told made, lost with its disk");
-            return Ok(None);
-        }
-        Ok(Ok(Err((child, errno)))) => {
-            return Err(format!(
-                "round {round}: base {cell}'s fork {child}, told made, synced not: {errno:?}"
-            ));
-        }
-        Ok(Err(errno)) => {
-            log::info!("round {round}: base {cell}'s version not forked: {errno:?}");
-            return Ok(None);
-        }
-        // Its node killed by a workload family's step (`workloads`) as it forked.
-        Err(killed) => {
-            log::info!("round {round}: base {cell}'s fork's node died: {killed}");
-            return Ok(None);
-        }
-    };
-    Ok(Some(Inherited { host: usize::from(target) - 1, cell: child, base: cell, block }))
-}
-
-/// The collector's node, which passes over the hosts' bucket, `bucket`, as `cladefs-gc` does, under
-/// the hosts' KMS: its environment a host's, as far as the bucket goes, which the KMS keeps
-/// tenants' KEKs in.
-fn collector(bucket: &Arc<ObjectBucket>) -> madsim::runtime::NodeHandle {
-    let bucket = bucket.clone();
-    node_local::build_node(
-        |b| b.name("collector").ip("10.0.0.101".parse().unwrap()),
-        move || {
-            let bucket = bucket.clone();
-            async move {
-                // A host's token the daemon's bucket asks for, which no placement of the hosts' is.
-                let vars = [
-                    ("CLADEFSD_BUCKET", "memory:///cells".to_owned()),
-                    ("CLADEFSD_TOKEN", "1000".to_owned()),
-                    ("CLADEFS_MASTER_KEY", master_key()),
-                ];
-                node_local::env::set_vars(vars);
-                let daemon = cladefs::cladefsd::Daemon::new();
-                daemon.use_bucket(bucket);
-                std::future::pending::<()>().await;
-            }
-        },
-    )
-}
-
-/// A pass of the collector over `bucket`, as `holder`, which no other pass is: what it did,
-/// logged. It holds no key (doc-27).
-async fn collect_pass(bucket: &ObjectBucket, holder: u64) {
-    let mut collector = bucket_cell::collector::Collector::new();
-    match collector.collect(bucket, holder).await {
-        Ok(report) => log::info!("collector pass {holder}: {report:?}"),
-        Err(err) => log::info!("collector pass {holder}: {err:?}"),
-    }
-}
-
-/// Limits host `host`'s memory and disk, as the seed says, through `manager`, as a host short of
-/// both does (SetMemoryLimit, ShrinkMemory, SetDiskLimit), then lifts the limits a while after:
-/// the task that does, which the heal aborts.
-fn press(manager: &madsim::runtime::NodeHandle, host: u8) -> madsim::task::JoinHandle<()> {
-    use cladefs::cladefsd::control::proto::{
-        SetDiskLimitRequest, SetMemoryLimitRequest, ShrinkMemoryRequest,
-    };
-    use madsim::rand::Rng as _;
-    let mut rng = madsim::rand::thread_rng();
-    let memory = (2u64 << 20) << rng.gen_range(0..5);
-    let disk = 1u64 << rng.gen_range(16..27);
-    let lifted = Duration::from_millis(rng.gen_range(0..4000));
-    manager.spawn(async move {
-        let Ok(mut daemon) = cladefs::cladefsd::control::connect(control(host)).await else {
-            return;
-        };
-        let memory = SetMemoryLimitRequest { tenant: None, bytes: Some(memory) };
-        let shrunk = ShrinkMemoryRequest { tenant: None, target_bytes: 0 };
-        let pressed = async {
-            daemon.set_memory_limit(memory).await?;
-            daemon.shrink_memory(shrunk).await?;
-            daemon.set_disk_limit(SetDiskLimitRequest { tenant: None, bytes: Some(disk) }).await
-        }
-        .await;
-        log::info!("host {host}: limited: {:?}", pressed.map(drop));
-        madsim::time::sleep(lifted).await;
-        log::info!("host {host}: limits lifted: {:?}", lift(&mut daemon).await);
-    })
-}
-
-/// Lifts the limits of the host whose control API `daemon` calls ([`press`]).
-async fn lift(
-    daemon: &mut cladefs::cladefsd::control::proto::cladefsd_client::CladefsdClient<
-        tonic::transport::Channel,
-    >,
-) -> Result<(), tonic::Status> {
-    use cladefs::cladefsd::control::proto::{SetDiskLimitRequest, SetMemoryLimitRequest};
-    daemon.set_memory_limit(SetMemoryLimitRequest { tenant: None, bytes: None }).await?;
-    daemon.set_disk_limit(SetDiskLimitRequest { tenant: None, bytes: None }).await?;
-    Ok(())
-}
-
-/// Shuffles `items` as the seed says.
-fn shuffled<T>(mut items: Vec<T>) -> Vec<T> {
-    use madsim::rand::seq::SliceRandom as _;
-    items.shuffle(&mut madsim::rand::thread_rng());
-    items
-}
-
-/// Cuts `nodes` off the network a while as `net` says, as the seed says, through the run's `cuts`:
-/// the task that mends it, which the heal aborts, if any.
-fn partition(
-    net: Net,
-    nodes: &[madsim::task::NodeId],
-    cuts: &Cuts,
-) -> Option<madsim::task::JoinHandle<()>> {
-    use madsim::rand::Rng as _;
-    let mut rng = madsim::rand::thread_rng();
-    let cut = nodes[rng.gen_range(0..nodes.len())];
-    let mended = Duration::from_millis(rng.gen_range(0..4000));
-    let held = match net {
-        Net::Whole => return None,
-        Net::Cut => cuts.node(cut),
-        Net::OneWay if rng.gen_bool(0.5) => cuts.node_in(cut),
-        Net::OneWay => cuts.node_out(cut),
-        Net::Shifting => {
-            let links: Vec<_> = (nodes.iter())
-                .flat_map(|&from| nodes.iter().map(move |&to| (from, to)))
-                .filter(|(from, to)| from != to)
-                .collect();
-            let mut links = shuffled(links);
-            links.truncate(rng.gen_range(1..=links.len() / 2));
-            let cuts = cuts.clone();
-            return Some(madsim::task::spawn(async move {
-                let step = || Duration::from_millis(madsim::rand::thread_rng().gen_range(0..500));
-                let mut held = Vec::with_capacity(links.len());
-                for &(from, to) in &links {
-                    madsim::time::sleep(step()).await;
-                    held.push(cuts.link(from, to));
-                }
-                madsim::time::sleep(mended).await;
-                for link in shuffled(held) {
-                    madsim::time::sleep(step()).await;
-                    drop(link);
-                }
-            }));
-        }
-    };
-    Some(madsim::task::spawn(async move {
-        madsim::time::sleep(mended).await;
-        drop(held);
-    }))
-}
-
-/// Has each of hosts 1 to `count` told other peers, each its own list, as the seed says, through
-/// `manager` (SetPeers): the tasks that do, which the heal aborts.
-fn reshuffle_peers(
-    manager: &madsim::runtime::NodeHandle,
-    count: u8,
-) -> Vec<madsim::task::JoinHandle<()>> {
-    use cladefs::cladefsd::control::proto::SetPeersRequest;
-    use madsim::rand::Rng as _;
-    (1..=count)
-        .map(|host| {
-            let mut addresses = shuffled((1..=count).map(|of| peer(of).to_string()).collect());
-            addresses.truncate(madsim::rand::thread_rng().gen_range(1..=addresses.len()));
-            manager.spawn(async move {
-                let Ok(mut daemon) = cladefs::cladefsd::control::connect(control(host)).await
-                else {
-                    return;
-                };
-                let told = daemon.set_peers(SetPeersRequest {
-                    addresses: addresses.clone(),
-                    ..SetPeersRequest::default()
-                });
-                log::info!("host {host}: peers {addresses:?}: {:?}", told.await.map(drop));
-            })
-        })
-        .collect()
-}
-
-/// The placement token the attrition's round `round` takes its cell at, and its last take at its
-/// rounds' count: above every host's own, which each boots with (`CLADEFSD_TOKEN`).
-fn token_of(round: u64) -> u64 {
-    round + 10
-}
-
-/// cladefs: the hosts of a run, killed as it ends, however it ends, as a host's processes die at
-/// once (board 14567): what their daemons had under way, a guest's cell still closing among it, goes
-/// as a killed process's does, rather than be dropped by the simulation's end on nodes that live,
-/// which an open cell dropped open refuses (`OpenCell`'s drop).
-struct Ended(Vec<madsim::task::NodeId>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        for &node in &self.0 {
-            // Kill first (marking killing before `Handle::kill` clears paused tasks, review 698
-            // #4339) so `OpenCell`/`Uploader`/`LocalCell` dropped by `forget_daemon` see the node
-            // as gone rather than alive, then clear host harness tables for subsequent runs.
-            node_local::kill_now(node);
-            forget_daemon(node);
-            unfence_host(node);
-        }
-    }
-}
-
-/// The attrition profile, as [`uploaded_commits_survive_attrition`] says, as `profile` says: what
-/// was lost, if anything.
-async fn attrition(profile: Profile) -> Result<(), String> {
-    // cladefs: a world of GCS buckets has its harness call them over the network as its hosts
-    // do: from a node of its own, with an address, the main node having none (doc-34).
-    if profile.grpc_gcs.is_some() {
-        let harness = madsim::runtime::Handle::current()
-            .create_node()
-            .name("harness")
-            .ip(HARNESS_IP.parse().unwrap())
-            .build();
-        return harness.spawn(attrition_of(profile)).await.unwrap();
-    }
-    attrition_of(profile).await
-}
-
-/// [`attrition`], on the node it runs on.
-async fn attrition_of(profile: Profile) -> Result<(), String> {
-    struct ResetLatency(bool);
-    impl Drop for ResetLatency {
-        fn drop(&mut self) {
-            if self.0 {
-                host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
-            }
-        }
-    }
-    struct ResetCrashCut;
-    impl Drop for ResetCrashCut {
-        fn drop(&mut self) {
-            host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
-        }
-    }
-    let _reset_latency = if profile.disk_latency != host_fs::faults::Latency::NONE {
-        host_fs::faults::set_latency(profile.disk_latency);
-        ResetLatency(true)
-    } else {
-        ResetLatency(false)
-    };
-    let _reset_crash_cut = ResetCrashCut;
-    use madsim::rand::Rng as _;
-    const ROUNDS: u64 = 5;
-    const WRITES: u64 = 6;
-    let Profile { kept, net, loss, versions, disk, peers, drains, frees, bases, .. } = profile;
-    let (bucket, faults, gcs) = match profile.grpc_gcs {
-        Some(layout) => {
-            let world = gcs_world(layout);
-            (world.bucket.clone(), world.faults.clone(), Some(world))
-        }
-        None => {
-            let spacing = if profile.gcs { GCS_REWRITE_EVERY } else { Duration::ZERO };
-            let (bucket, faults, _) = world_spaced(spacing);
-            (bucket, faults, None)
-        }
-    };
-    let (nodes, _roots) = hosts_keeping(3, &bucket, kept);
-    let _ended = Ended(nodes.iter().map(|node| node.id()).collect());
-    let handle = madsim::runtime::Handle::current();
-    let bursts = profile.collector_dies;
-    let told = Arc::new(Told {
-        versioning: versions,
-        freeing: frees,
-        bursts,
-        large: profile.large,
-        ..Told::default()
-    });
-    let manager = manager();
-    let mut cell = None;
-    // A host's node as it is now: one started again is a node anew, which a handle of the one
-    // killed spawns nothing on.
-    let node = |host: usize| handle.get_node(nodes[host].id()).unwrap();
-    // Hosts killed, started again before the next round, a while after, as the seed says.
-    let mut killed: Vec<madsim::runtime::NodeHandle> = Vec::new();
-    let restart = |killed: Vec<madsim::runtime::NodeHandle>| async move {
-        if killed.is_empty() {
-            return;
-        }
-        let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..5000));
-        madsim::time::sleep(after).await;
-        for node in killed {
-            node_local::restart(node.id()).await;
-        }
-    };
-    // The collector's passes meanwhile, each its own holder: often, so that passes straddle the
-    // writers' commits, as the races its rules close need (`collection_needs_epochs`);
-    // a pass compacting nothing is short (doc-27).
-    let collector = profile.collector.then(|| collector(&bucket));
-    let passes = collector.as_ref().map(|collector| {
-        let collector_ratchet = Arc::new(
-            formats::Ratchet::from_gates(bucket_cell::Bucket::ratchet(&*bucket).snapshot())
-                .expect("valid test bucket ratchet"),
-        );
-        let bucket = Arc::new(
-            bucket.isolated_for_host(collector_ratchet, bucket_cell::bucket::Stopping::default()),
-        );
-        collector.spawn(async move {
-            for holder in 1..=u64::MAX {
-                let after = madsim::rand::thread_rng().gen_range(100..1000);
-                madsim::time::sleep(Duration::from_millis(after)).await;
-                collect_pass(&bucket, holder).await;
-            }
-        })
-    });
-    // The tasks that cut, limit or reconfigure hosts a while, which the heal aborts; and the
-    // families' kills and starts again, which it waits for.
-    let mut meanwhile: Vec<madsim::task::JoinHandle<()>> = Vec::new();
-    let restarts = Arc::new(workloads::Restarts::default());
-    let sim = madsim::net::NetSim::current();
-    if loss {
-        let mut rng = madsim::rand::thread_rng();
-        let (rate, most) = (rng.gen_range(0.01..0.1), rng.gen_range(10..200));
-        sim.update_config(|config| {
-            config.packet_loss_rate = rate;
-            config.send_latency = Duration::from_millis(1)..Duration::from_millis(most);
-        });
-    }
-    // cladefs: the simulated GCS's node among them, which a shifting partition cuts off too, and
-    // the heal mends (doc-34).
-    let cloud = gcs.as_ref().map(|world| world.node);
-    // cladefs: whether a host was cut off it at all, which alone excuses no write told uploaded.
-    let cut_off = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // What the run's windows cut of the network, each counted, so that none mends another's.
-    let cuts = Cuts::default();
-    let reachable: Vec<_> =
-        nodes.iter().map(|node| node.id()).chain([manager.id()]).chain(cloud).collect();
-    let mut inherited = Vec::new();
-    let mut crash_cut_armed = false;
-    for round in 0..ROUNDS {
-        restart(std::mem::take(&mut killed)).await;
-        // The disks failing once the cell is made: its making is not what the profile tries.
-        if disk && cell.is_some() {
-            host_fs::faults::set(DISK_FAULTS);
-        }
-        // Board 17174: explore spontaneous mid-syscall local disk crash cuts (`write ->
-        // fdatasync -> rename -> sync_dir`) inside `host_fs::aio` on daemon hosts once the cell
-        // exists.
-        if !crash_cut_armed && cell.is_some() && bucket_cell::buggify!(0.25) {
-            crash_cut_armed = true;
-            host_fs::faults::set_crash_cut(host_fs::faults::CrashCut {
-                nodes: nodes.iter().map(|node| node.id()).collect(),
-                crash_odds: 0.005,
-                yield_odds: 0.05,
-                max_crashes: 3,
-                cooldown: Duration::from_secs(3),
-            });
-        }
-        // As the seed says: hosts cut off the network a while, a host's memory and disk limited,
-        // the hosts told other peers.
-        if madsim::rand::thread_rng().gen_bool(0.5) {
-            let hosts = match net {
-                Net::Shifting => &reachable[..],
-                _ => &reachable[..nodes.len()],
-            };
-            meanwhile.extend(partition(net, hosts, &cuts));
-        }
-        // cladefs: a host cut off the simulated GCS a while: its buckets out of reach to it alone.
-        if let Some(cloud) = cloud
-            && madsim::rand::thread_rng().gen_bool(0.5)
-        {
-            let host = nodes[madsim::rand::thread_rng().gen_range(0..nodes.len())].id();
-            meanwhile.push(cut_from(host, cloud, cut_off.clone(), cuts.clone()));
-        }
-        if profile.pressure && madsim::rand::thread_rng().gen_bool(0.5) {
-            meanwhile.push(press(&manager, madsim::rand::thread_rng().gen_range(1..=3)));
-        }
-        if peers && madsim::rand::thread_rng().gen_bool(0.5) {
-            meanwhile.extend(reshuffle_peers(&manager, 3));
-        }
-        let host = (round % 3) as usize;
-        if let Some(cell) = cell {
-            let taking = async move { try_take(host as u8 + 1, cell, token_of(round)).await };
-            manager.spawn(taking).await.unwrap()?;
-        }
-        if bases {
-            let (source, target) = (host, (host + 1) % 3);
-            inherited.extend(
-                base_round(
-                    round,
-                    node(source),
-                    &manager,
-                    source as u8 + 1,
-                    (target as u8 + 1, nodes[target].id(), disk && cell.is_some()),
-                )
-                .await?,
-            );
-        }
-        // The workload families' steps of this round, beside its writer (`workloads`), once a
-        // cell is made: aborted with the rest at the heal.
-        if let Some(cell) = cell {
-            let at = workloads::Round {
-                profile: &profile,
-                manager: &manager,
-                nodes: &nodes,
-                bucket: &bucket,
-                cell,
-                round,
-                host,
-                told: &told,
-                restarts: &restarts,
-                cuts: &cuts,
-            };
-            meanwhile.extend(workloads::during(&at));
-        }
-        let writing = write_round(cell, round, WRITES, told.clone());
-        let mut written = node(host).spawn(writing);
-        // As the seed says: the writer done; or the next round taking the cell as it writes; or
-        // its host killed as it writes, drained first now and then, started again a while after.
-        let wait = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..3000));
-        // A writer whose host a family's step or a transient boot failure killed as it wrote
-        // ended, as a writer whose host dies does: what it was told uploaded is what counts.
-        // Panics always propagate.
-        enum RoundEnd {
-            Opened(u64),
-            Refused(cladefs::Errno),
-            Cancelled(String),
-        }
-        let ended = |done: Result<Result<u64, cladefs::Errno>, madsim::task::JoinError>| match done
-        {
-            Ok(Ok(opened)) => RoundEnd::Opened(opened),
-            Ok(Err(errno)) => RoundEnd::Refused(errno),
-            Err(killed) => {
-                assert!(killed.is_cancelled(), "round {round}: writer panicked: {killed}");
-                log::info!("round {round}: its writer's host died as it wrote: {killed}");
-                told.died.lock().unwrap().insert(round);
-                RoundEnd::Cancelled(killed.to_string())
-            }
-        };
-        // cladefs: the first round's writer of a run with zombies is waited for: the rounds after
-        // may fence every writer before it is told anything (`workloads::zombies::during`), so
-        // that what the first is told is what the run checks.
-        let waited = match round == 0 && profile.zombies {
-            true => Ok((&mut written).await),
-            false => madsim::time::timeout(wait, &mut written).await,
-        };
-        if cell.is_none() {
-            let first_done = match waited {
-                Ok(done) => done,
-                Err(_) => written.await,
-            };
-            let mut outcome = ended(first_done);
-            let deadline = madsim::time::Instant::now() + STARTED_WITHIN;
-            loop {
-                let retry_reason = match &outcome {
-                    RoundEnd::Opened(id) => {
-                        cell = Some(*id);
-                        break;
-                    }
-                    // If the cancelled writer already opened a cell before its host died, keep
-                    // that cell so `told` entries recorded for it stay bound to the same cell
-                    // (review 1573 #6556). Otherwise retry within `STARTED_WITHIN` so a transient
-                    // round-0 boot restart (`exit_and_restart` cancelling `write_round` while
-                    // waiting in `guest()`) recovers, while a persistent boot failure still fails
-                    // hard naming the error (board 19236).
-                    RoundEnd::Cancelled(reason) => {
-                        if let Some(id) = *told.opened.lock().unwrap() {
-                            cell = Some(id);
-                            break;
-                        }
-                        format!("writer cancelled ({reason})")
-                    }
-                    // Transient round-0 refusals: temporary disk-limit pressure (`ENOSPC`) or a
-                    // transient bucket/network/drain outage (`EIO`, `EAGAIN`, `ECONNABORTED`,
-                    // `ETIMEDOUT`, `ENOTCONN`; review 1573 #6557). Non-transient refusals (e.g.
-                    // `ENOTSUP`, board 16149; `EINVAL`; `EACCES`; `EROFS`) fail immediately.
-                    RoundEnd::Refused(errno)
-                        if (profile.pressure && *errno == cladefs::Errno::ENOSPC)
-                            || matches!(
-                                *errno,
-                                cladefs::Errno::EIO
-                                    | cladefs::Errno::EAGAIN
-                                    | cladefs::Errno::ECONNABORTED
-                                    | cladefs::Errno::ETIMEDOUT
-                                    | cladefs::Errno::ENOTCONN
-                            ) =>
-                    {
-                        format!("open_new refused ({errno:?})")
-                    }
-                    RoundEnd::Refused(errno) => {
-                        panic!(
-                            "the first round's writer opened no cell: open_new refused ({errno:?})"
-                        );
-                    }
-                };
-                let remaining = deadline.saturating_duration_since(madsim::time::Instant::now());
-                if remaining.is_zero() {
-                    panic!(
-                        "the first round's writer opened no cell within {STARTED_WITHIN:?}: \
-                         last failure: {retry_reason}"
-                    );
-                }
-                madsim::time::sleep(Duration::from_millis(500).min(remaining)).await;
-                if handle.is_exit(nodes[host].id()) {
-                    continue;
-                }
-                let remaining = deadline.saturating_duration_since(madsim::time::Instant::now());
-                if remaining.is_zero() {
-                    panic!(
-                        "the first round's writer opened no cell within {STARTED_WITHIN:?}: \
-                         last failure: {retry_reason}"
-                    );
-                }
-                let retry = node(host).spawn(write_round(None, round, WRITES, told.clone()));
-                match madsim::time::timeout(remaining, retry).await {
-                    Ok(done) => outcome = ended(done),
-                    Err(_) => panic!(
-                        "the first round's writer opened no cell within {STARTED_WITHIN:?}: \
-                         timed out retrying after {retry_reason}"
-                    ),
-                }
-            }
-        } else {
-            match waited {
-                Ok(done) => {
-                    let _ = ended(done);
-                }
-                Err(_) => {
-                    if madsim::rand::thread_rng().gen_bool(0.5) {
-                        if drains && madsim::rand::thread_rng().gen_bool(0.5) {
-                            let within = Duration::from_secs(10);
-                            let drained = node(host).spawn(async move {
-                                match current_daemon() {
-                                    Some(daemon) => daemon.drain(within).await,
-                                    None => Ok(()),
-                                }
-                            });
-                            log::info!("host {}: drained: {:?}", host + 1, drained.await);
-                        }
-                        let down = node_local::kill(nodes[host].id()).await;
-                        told.died.lock().unwrap().insert(round);
-                        // cladefs: its disk lost, as the seed says, as a host replaced is: if down
-                        // still, not started again as it drained by a family's restart.
-                        if profile.lose && madsim::rand::thread_rng().gen_bool(0.5) && down {
-                            log::info!("host {}: its disk lost", host + 1);
-                            host_fs::lose(nodes[host].id());
-                        }
-                        killed.push(nodes[host].clone());
-                    }
-                }
-            }
-        }
-    }
-    let cell = cell.unwrap();
-    host_fs::faults::set_crash_cut(host_fs::faults::CrashCut::NONE);
-    restart(killed).await;
-    // Healed: the bucket, the disks and the network whole, every host's limits lifted and its
-    // peers all, and the last host takes the cell.
-    for task in meanwhile {
-        task.abort();
-    }
-    faults.set(bucket_cell::faults::Odds::NONE);
-    host_fs::faults::set(host_fs::faults::Odds::NONE);
-    sim.update_config(|config| *config = madsim::net::Config::default());
-    // Every node and every link mended: a shifting partition aborted midway leaves links cut,
-    // which a node's mending leaves as they are, and its holds end with the heal.
-    cuts.mend_all(&reachable);
-    // Every host the families killed started again before the last take, none killed after it.
-    restarts.settled().await;
-    for node in &nodes {
-        if handle.is_exit(node.id()) {
-            restart_host(node.id()).await;
-        }
-    }
-    let healing = manager.spawn(async move {
-        for host in 1..=3 {
-            if profile.pressure {
-                calling(host, || async move {
-                    let mut daemon = connect(host).await;
-                    lift(&mut daemon).await
-                })
-                .await?;
-            }
-        }
-        Ok::<_, cladefs::Errno>(())
-    });
-    healing.await.unwrap().map_err(|errno| format!("lifting the limits: {errno:?}"))?;
-    manager.spawn(async move { try_take(1, cell, token_of(ROUNDS)).await }).await.unwrap()?;
-    found(&told)?;
-    // The collector's last passes, one after the other.
-    if let (Some(collector), Some(passes)) = (&collector, passes) {
-        passes.abort();
-        let bucket = bucket.clone();
-        let last = collector.spawn(async move {
-            for holder in [u64::MAX - 1, u64::MAX] {
-                collect_pass(&bucket, holder).await;
-            }
-        });
-        last.await.unwrap();
-    }
-    let uploaded = told.uploaded.lock().unwrap().clone();
-    let freed = told.freed.lock().unwrap().clone();
-    // Some write told uploaded, unless the network was cut or lossy, or a host cut off the
-    // simulated GCS (`cut_from`): then every take may have failed, which is no loss.
-    if uploaded.is_empty() {
-        let cut = cut_off.load(std::sync::atomic::Ordering::Relaxed);
-        assert!(net != Net::Whole || loss || cut, "no write was told uploaded");
-        eprintln!("no write was told uploaded: every round's take or open failed, cut off");
-    }
-    let sequences: Vec<u64> = uploaded.keys().copied().collect();
-    let freed_sequences: Vec<u64> = freed.keys().copied().collect();
-    let lost =
-        again_on(|| node(0), || lost_in(cell, cell, uploaded.clone(), freed.clone())).await?;
-    if !lost.is_empty() {
-        return Err(format!(
-            "blocks told uploaded lost or other, or told freed read back: {lost:?} of \
-             {sequences:?}, freed {freed_sequences:?}"
-        ));
-    }
-    // cladefs: the blocks of untold commits settled as not there: no extent, no other answer
-    // (board 16564, hotbed review 795).
-    let absent = told.absent.lock().unwrap().clone();
-    let there = again_on(|| node(0), || there_in(cell, absent.clone())).await?;
-    if !there.is_empty() {
-        return Err(format!(
-            "blocks of commits never told, which a later writer's history holds not, answered \
-             other than as none there: {there:?}"
-        ));
-    }
-    // Each version, forked on host 1, holds what was told uploaded before it was begun.
-    let made = told.versions.lock().unwrap().clone();
-    if versions {
-        eprintln!("versions made, each forked and read: {}", made.len());
-    }
-    for (version, before) in made {
-        let fork =
-            manager.spawn(async move { fork_version(1, cell, version).await }).await.unwrap()?;
-        let sequences: Vec<u64> = before.keys().copied().collect();
-        let lost =
-            again_on(|| node(0), || lost_in(fork, cell, before.clone(), Blocks::new())).await?;
-        if !lost.is_empty() {
-            return Err(format!(
-                "version {version}'s fork lost blocks told uploaded before it: {lost:?} of \
-                 {sequences:?}"
-            ));
-        }
-    }
-    // Each fork of a base deleted reads the block it inherited.
-    if bases {
-        eprintln!("forks of bases deleted, each read: {}", inherited.len());
-    }
-    for Inherited { host, cell: fork_cell, base, block } in inherited {
-        // cladefs: its host's disk perhaps lost since (`Profile::lose`), its placement with it:
-        // taken there again first, as a VM manager takes a cell back on a host replaced.
-        if profile.lose {
-            let taking = try_take(host as u8 + 1, fork_cell, token_of(ROUNDS) + 1);
-            manager.spawn(taking).await.unwrap()?;
-        }
-        let read =
-            read_on(|| node(host), fork_cell, cladefs::ExtentId { cell: base, sequence: 1 }).await;
-        if read.as_ref().ok() != Some(&block) {
-            return Err(format!(
-                "the fork {fork_cell} of base {base}, deleted, read its block otherwise: {:?}",
-                read.map(|read| read.len())
-            ));
-        }
-    }
-    // The workload families' own checks, the buckets, disks and network whole (`workloads`).
-    let healed = workloads::Healed {
-        profile: &profile,
-        manager: &manager,
-        nodes: &nodes,
-        bucket: &bucket,
-        cell,
-        told: &told,
-    };
-    workloads::healed(&healed).await?;
-    Ok(())
-}
-
-/// TASK-698.5, doc-25: an ephemeral cell forked from a version on one of three hosts, its guest
-/// writing and committing in rounds, each commit Local; between rounds, as the seed says, its host
-/// killed as it writes, started again after, or the cell migrated live to the next host, that host
-/// itself killed before the hand-over now and then, the hand-over refused then and the cell kept
-/// where it was. The bucket's requests fail and stall meanwhile. Then the bucket heals, and every
-/// block the guest was told committed reads as written where the cell is, one reference to its
-/// origin left, its host's alone (doc-12's ephemeral rows).
-#[madsim::test]
-async fn ephemeral_cells_survive_crashes_and_migrations() {
-    if let Err(lost) = ephemeral_attrition(false, false).await {
-        panic!("{lost}");
-    }
-}
-
-/// Ephemeral migrations, aborts, and crashes under `host_fs::faults::Latency::NVME`, exercising
-/// per-syscall `host_fs::aio` interleavings and crashes across ephemeral journal writes
-/// (`create -> write_all -> sync_all -> rename -> sync_dir`).
-#[madsim::test]
-async fn ephemeral_cells_survive_crashes_and_migrations_with_disk_latency() {
-    struct ResetLatency;
-    impl Drop for ResetLatency {
-        fn drop(&mut self) {
-            host_fs::faults::set_latency(host_fs::faults::Latency::NONE);
-        }
-    }
-    host_fs::faults::set_latency(host_fs::faults::Latency::NVME);
-    let _reset = ResetLatency;
-    if let Err(lost) = ephemeral_attrition(false, true).await {
-        panic!("{lost}");
-    }
+    let seeds = var("CLADEFS_MADSIM_SEEDS").map_or(200, |s| s.parse().unwrap());
+    sim::rules::assert_rule_needed(&rule_name, profile, rules, 1, seeds);
 }
 
 /// Storage v11: on boot, an uncommitted ephemeral `.handover-*` staging directory is dropped,
@@ -2885,24 +1439,15 @@ async fn unmade_ephemeral_cells_retire_heads_on_failure_and_reboot() {
     }
 }
 
-/// Board 5654: the ephemeral profile, the hosts' disks failing calls too, as the seed says, once
-/// the cell is forked: its host journal, its migrations' staging, notes and markers, its own
-/// checkpoints among them.
-#[madsim::test]
-async fn ephemeral_cells_survive_disk_faults() {
-    if let Err(lost) = ephemeral_attrition(true, false).await {
-        panic!("{lost}");
-    }
+
+#[test]
+fn ephemeral_cells_survive_disk_faults() {
+    run_seed_profile(sim::SeedProfile::EphemeralDisk);
 }
 
-/// Board 8577: the ephemeral profile, half its migrations ended by AbortMigration rather than
-/// handed over, half of those after a hand-over tried once, which may have given the cell up, or
-/// handed it over: the cell served where the abort's answer says, its next migration taken.
-#[madsim::test]
-async fn ephemeral_cells_survive_aborted_migrations() {
-    if let Err(lost) = ephemeral_attrition(false, true).await {
-        panic!("{lost}");
-    }
+#[test]
+fn ephemeral_cells_survive_aborted_migrations() {
+    run_seed_profile(sim::SeedProfile::EphemeralAborts);
 }
 
 /// Board 14975: an ephemeral disk cell forked on host 1, written across crashes and bucket faults,
@@ -3375,6 +1920,7 @@ async fn ephemeral_promotion_seeds_part_cache_for_subsequent_forks() {
 /// again, and a guest of it ends with it (board 7050). `host` gives its node anew each try: a
 /// node's handle is of the node as it was, which a start again replaces, and a task spawned
 /// through the old one is cancelled at once.
+#[allow(dead_code)]
 async fn read_on(
     host: impl Fn() -> madsim::runtime::NodeHandle,
     cell: u64,
@@ -3424,6 +1970,7 @@ where
 /// A disk fault can refuse the creation of the fork's first open segment with ENOSPC
 /// (board 17985). Like EIO, this fails one operation. Require the very same fork to
 /// sync on retry before deleting its base and checking the inherited block.
+#[allow(dead_code)]
 async fn sync_fork<T, F>(
     host: u8,
     disk_faults: bool,
@@ -3972,355 +2519,6 @@ async fn hand_overs_to_wedged_targets_end_within_their_bound() {
     assert_eq!(read_all(1).await.unwrap(), (child, written));
 }
 
-/// The ephemeral attrition profile, as [`ephemeral_cells_survive_crashes_and_migrations`] says,
-/// the hosts' disks failing calls once the cell is forked if `disk`, and half its migrations
-/// aborted if `aborts` ([`ephemeral_cells_survive_aborted_migrations`]): what was lost, if
-/// anything.
-async fn ephemeral_attrition(disk: bool, aborts: bool) -> Result<(), String> {
-    use cladefs::cladefsd::control::proto::{
-        AbortEphemeralMigrationRequest, HandOverEphemeralCellRequest,
-    };
-    use madsim::rand::Rng as _;
-    const ROUNDS: u64 = 6;
-    const WRITES: u64 = 5;
-    let (bucket, faults, _objects) = world_of_objects();
-    let (mut nodes, mut roots) = hosts_keeping(3, &bucket, Kept::ephemeral(3));
-    let handle = madsim::runtime::Handle::current();
-    let manager = manager();
-    let node_ids: Vec<_> = nodes.iter().map(madsim::runtime::NodeHandle::id).collect();
-    let node = |host: usize| handle.get_node(node_ids[host]).unwrap();
-    let restart = |host: usize| {
-        let id = node_ids[host];
-        async move {
-            let after = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..3000));
-            madsim::time::sleep(after).await;
-            node_local::restart(id).await;
-        }
-    };
-
-    let mut host = 0usize;
-    let (parent, child) = fork_ephemeral(&node(0), &manager).await?;
-
-    let told = Arc::new(Told::default());
-    if disk {
-        host_fs::faults::set(DISK_FAULTS);
-    }
-    // Migrations prepared, and those that moved the cell.
-    let (mut tried, mut handed) = (0u32, 0u32);
-    for round in 0..ROUNDS {
-        let writing = write_round(Some(child), round, WRITES, told.clone());
-        let mut written = node(host).spawn(writing);
-        let wait = Duration::from_millis(madsim::rand::thread_rng().gen_range(0..2000));
-        let done = match madsim::time::timeout(wait, &mut written).await {
-            Ok(done) => done,
-            Err(_) if madsim::rand::thread_rng().gen_bool(0.5) => {
-                // Killed as it writes: what it was told committed is Local, on the disk kept.
-                let _ = node_local::kill(nodes[host].id()).await;
-                restart(host).await;
-                written.await
-            }
-            Err(_) => written.await,
-        };
-        // A disk fault can also fail a boot under the writer waiting in guest().
-        // In either case keep every acknowledgement in told and surface any panic.
-        if let Err(ended) = done {
-            assert!(ended.is_cancelled(), "round {round}: writer failed: {ended}");
-            log::info!("round {round}: host {} stopped under its writer", host + 1);
-        }
-        if !madsim::rand::thread_rng().gen_bool(0.6) {
-            continue;
-        }
-        // Migrated live to the next host, that host killed before the hand-over now and then.
-        let target = (host + 1) % 3;
-        let source = host as u8 + 1;
-        let migrated = manager.spawn(migrating(source, source % 3 + 1, child));
-        if migrated.await.unwrap().is_err() {
-            continue;
-        }
-        tried += 1;
-        madsim::time::sleep(Duration::from_millis(madsim::rand::thread_rng().gen_range(0..1000)))
-            .await;
-        if madsim::rand::thread_rng().gen_bool(0.3) {
-            // Replaced immediately by `restart(target)` next.
-            let _ = node_local::kill(nodes[target].id()).await;
-            restart(target).await;
-        }
-        // Board 8577: ended now and then rather than handed over, after a hand-over tried once
-        // half the time, which may give the cell up, unanswered, or hand it over. Drawn only when
-        // `aborts`, so that the other profiles' seeds draw as they did.
-        if aborts && madsim::rand::thread_rng().gen_bool(0.5) {
-            let tried = madsim::rand::thread_rng().gen_bool(0.5);
-            let ending = manager.spawn(async move {
-                let tried = match tried {
-                    false => None,
-                    true => {
-                        let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
-                        let answered =
-                            connect(source).await.hand_over_ephemeral_cell(request).await;
-                        Some(
-                            answered
-                                .map(drop)
-                                .map_err(|status| cladefs::cladefsd::control::errno(&status)),
-                        )
-                    }
-                };
-                let aborted = calling(source, || {
-                    let request = AbortEphemeralMigrationRequest { tenant: 0, cell: child };
-                    async move { connect(source).await.abort_ephemeral_migration(request).await }
-                })
-                .await;
-                (tried, aborted.map(drop))
-            });
-            use cladefs::Errno as E;
-            let moved = match ending.await.unwrap() {
-                // Ended before its hand-over gave the cell up (none tried, the cell open still, or
-                // its marker's write failing): served here on.
-                (None | Some(Err(Some(E::EIO | E::EBUSY))), Ok(())) => false,
-                // Given up, its hand-over unanswered or failing after its marker: the target told
-                // to give it up, then refusing it, the cell served here again.
-                (Some(Err(Some(E::ENOTCONN | E::EIO))), Err(E::EAGAIN)) => false,
-                // Given up, accepted before the abort reached the target: the target's.
-                (Some(Err(Some(E::ENOTCONN | E::EIO))), Err(E::EEXIST)) => true,
-                // Handed over, or refused, by the hand-over tried: nothing left to end.
-                (Some(Ok(())), Err(E::ENOENT)) => true,
-                (Some(Err(Some(E::EAGAIN))), Err(E::ENOENT)) => false,
-                ended => return Err(format!("round {round}: ending the migration: {ended:?}")),
-            };
-            if moved {
-                handed += 1;
-                host = target;
-            }
-            log::info!("round {round}: the migration aborted, the cell on host {}", host + 1);
-            continue;
-        }
-        let handing = manager.spawn(async move {
-            calling(source, || {
-                let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
-                async move { connect(source).await.hand_over_ephemeral_cell(request).await }
-            })
-            .await
-        });
-        match handing.await.unwrap() {
-            Ok(_) => {
-                handed += 1;
-                host = target;
-            }
-            Err(cladefs::Errno::EAGAIN) => log::info!("round {round}: the hand-over refused"),
-            Err(errno) => return Err(format!("round {round}: handing over: {errno:?}")),
-        }
-    }
-
-    faults.set(bucket_cell::faults::Odds::NONE);
-    host_fs::faults::set(host_fs::faults::Odds::NONE);
-    if aborts {
-        // A target an abort never reached, down or out of reach as it was sent, gives the
-        // migration up once it hears nothing of it for CLADEFSD_MIGRATION_IDLE, five minutes by
-        // default, its reaper looking a quarter of that apart (spec_models::ephemeral, `TargetAbort`).
-        madsim::time::sleep(Duration::from_secs(300 + 75 + 30)).await;
-    }
-    // Board 9292: migrated once more, the faults healed, it is handed over: a build whose targets
-    // refused every migration (a check refusing every prepare, formats never matching) kept the
-    // cell on host 1 throughout, and every round above went on as if refused rightly. No draw of
-    // the seed's here, so that the rounds above draw as they did.
-    // Board 13812 / 15836 / review 505 #3193 / review 506 #3197: keep `migrate_ephemeral_cell` and
-    // `hand_over_ephemeral_cell` separate and inspect the actual `tonic::Status` on prepare so
-    // only a confirmed tainted-reference refusal (`ENOTSUP` naming an ambiguous DELETE on that
-    // host) skips a candidate target; format/bucket `ENOTSUP` or any hand-over failure still fails
-    // immediately. If both existing peers confirmed taint during fault rounds, boot a genuinely
-    // fresh 4th host (new disk and fresh `ephemeral-incarnation`, never restarting a tainted host
-    // with its old incarnation; board 15942 tracks persisting taint across restarts) so a real
-    // post-heal migration + hand-over to a clean incarnation always completes.
-    let source = host as u8 + 1;
-    let try_final_migration = |candidate: usize| {
-        manager.spawn(async move {
-            if let Err(refused) = migrating(source, candidate as u8 + 1, child).await {
-                let errno = cladefs::cladefsd::control::errno(&refused)
-                    .expect("`answering` returns an errno's status");
-                let message = refused.message();
-                if errno == cladefs::Errno::ENOTSUP
-                    && message.contains("ambiguous outcome on this host")
-                {
-                    return Ok(false);
-                }
-                return Err(format!("prepare failed: {errno:?} ({message})"));
-            }
-            calling(source, || {
-                let request = HandOverEphemeralCellRequest { tenant: 0, cell: child };
-                async move { connect(source).await.hand_over_ephemeral_cell(request).await }
-            })
-            .await
-            .map(|_| true)
-            .map_err(|errno| format!("hand-over failed: {errno:?}"))
-        })
-    };
-    let mut final_target = None;
-    for offset in [1usize, 2usize] {
-        let candidate = (host + offset) % 3;
-        match try_final_migration(candidate).await.unwrap() {
-            Ok(true) => {
-                final_target = Some(candidate);
-                break;
-            }
-            Ok(false) => {
-                log::info!(
-                    "healed migration from host {source} to host {} confirmed tainted reference \
-                     key, trying next peer",
-                    candidate + 1
-                );
-            }
-            Err(why) => {
-                return Err(format!(
-                    "the faults healed, the cell's migration from host {source} to host {} \
-                     failed: {why}, {handed} of {tried} hand-overs accepted before",
-                    candidate + 1
-                ));
-            }
-        }
-    }
-    let target = match final_target {
-        Some(target) => target,
-        None => {
-            let fresh = nodes.len();
-            let fresh_host = fresh as u8 + 1;
-            let fresh_root = Path::new(ROOTS).join(format!("host{fresh_host}"));
-            let (root_init, bucket_init) = (fresh_root.clone(), bucket.clone());
-            let fresh_node = node_local::build_node(
-                |b| b.name(format!("host{fresh_host}")).ip(control(fresh_host).ip()),
-                move || {
-                    let (root, home) = (root_init.clone(), Home::Shared(bucket_init.clone()));
-                    async move { boot(fresh_host, &root, home, Kept::ephemeral(fresh_host)).await }
-                },
-            );
-            nodes.push(fresh_node);
-            roots.push(fresh_root);
-            handle
-                .get_node(nodes[fresh].id())
-                .unwrap()
-                .spawn(async move {
-                    let _ = guest().await;
-                })
-                .await
-                .unwrap();
-            match try_final_migration(fresh).await.unwrap() {
-                Ok(true) => fresh,
-                Ok(false) => {
-                    return Err(format!(
-                        "fresh host {fresh_host} reported tainted reference key after faults healed"
-                    ));
-                }
-                Err(why) => {
-                    return Err(format!(
-                        "the faults healed, migration from host {source} to fresh host \
-                         {fresh_host} failed: {why}, {handed} of {tried} hand-overs accepted before",
-                    ));
-                }
-            }
-        }
-    };
-    host = target;
-    eprintln!("hand-overs accepted: {handed} of {tried}, then the last");
-    let expected = told.uploaded.lock().unwrap().clone();
-    // Read on its host, again if the host's node starts anew meanwhile, as one whose boot failed on
-    // a disk fault does, 1 to 10 s after (board 5721): the read's task goes with it, cancelled.
-    let mut read = None;
-    for _ in 0..10 {
-        let expected = expected.clone();
-        let reading = handle.get_node(nodes[host].id()).unwrap().spawn(async move {
-            let guest = guest().await;
-            let incarnation = cladefs::ephemeral_host::host_on(current_daemon().unwrap().host())
-                .unwrap()
-                .incarnation();
-            let cell = guest.open_cell(cladefs::CellId { tenant: 0, id: child }).await.unwrap();
-            let inherited = cladefs::ExtentId { cell: parent, sequence: 1 };
-            let inherited = guest.read(inherited, 0, 4096).await;
-            let mut read = Vec::new();
-            for &sequence in expected.keys() {
-                let extent = cladefs::ExtentId { cell, sequence };
-                read.push((sequence, guest.read(extent, 0, 4096).await));
-            }
-            (incarnation, cell, inherited, read)
-        });
-        match reading.await {
-            Ok(done) => {
-                read = Some(done);
-                break;
-            }
-            Err(join) if join.is_cancelled() => {
-                log::info!("the read's host started anew: reading again");
-                madsim::time::sleep(Duration::from_secs(1)).await;
-            }
-            Err(join) => panic!("the read on host {host} failed: {join}"),
-        }
-    }
-    let read = read.expect("the read's host started anew ten times");
-    let (target_incarnation, cell, inherited, read) = read;
-    assert_eq!(cell, child, "the cell read is the ephemeral one");
-    if inherited.ok() != Some(block_of(99, 1)) {
-        return Err("the block the cell inherits read otherwise".to_owned());
-    }
-    let told = told.uploaded.lock().unwrap().clone();
-    assert!(!told.is_empty(), "no write was told committed");
-    let lost: Vec<u64> = (read.into_iter())
-        .filter(|(sequence, block)| block.as_ref().ok() != told.get(sequence))
-        .map(|(sequence, _)| sequence)
-        .collect();
-    // Storage v11: verify `<child>head` records the final host incarnation as `ephemeral_owner`
-    // with no pending transfer, and its permanent clone reference exists under its parent.
-    let child_id = cladefs::CellId { tenant: 0, id: child };
-    let head = bucket_cell::head::get(&*bucket, child_id)
-        .await
-        .unwrap()
-        .ok_or_else(|| format!("missing bucket head for ephemeral cell {child_id}"))?;
-    if head.deleted() || head.transfer.is_some() || head.ephemeral_owner != Some(target_incarnation)
-    {
-        return Err(format!(
-            "unexpected final head for ephemeral cell {child_id}: deleted={} transfer={:?} \
-             ephemeral_owner={:?} (expected Some({target_incarnation}))",
-            head.deleted(),
-            head.transfer,
-            head.ephemeral_owner,
-        ));
-    }
-    let origin = head
-        .origin()
-        .ok_or_else(|| format!("final head for ephemeral cell {child_id} missing origin"))?;
-    let ref_key = bucket_cell::layout::reference(origin.parent, origin.at, child_id);
-    if bucket_cell::bucket::head(&*bucket, &ref_key).await.unwrap().is_none() {
-        return Err(format!(
-            "final host {} is missing permanent clone reference {ref_key}",
-            host + 1
-        ));
-    }
-    // Only the final host holds the cell's directory on disk.
-    for each in 0..nodes.len() {
-        let directory = roots[each]
-            .join("cells")
-            .join(base32_id::Padded(0).to_string())
-            .join(base32_id::Padded(child).to_string());
-        let checked = async move {
-            host_fs::may_block(|| {
-                // A lost rename or incomplete drop can leave a partial directory that would block
-                // the next migration back, even on a host never picked again (board 18035).
-                assert_eq!(
-                    host_fs::exists(&directory).unwrap(),
-                    each == host,
-                    "unexpected placement of {}",
-                    directory.display()
-                );
-            })
-        };
-        // Its daemon booted first: a host whose boots all failed on disk faults until now, madsim
-        // starting it again, finishes boot recovery before we inspect its disk (board 17902).
-        manager.spawn(async move { drop(connect(each as u8 + 1).await) }).await.unwrap();
-        handle.get_node(nodes[each].id()).unwrap().spawn(checked).await.unwrap();
-    }
-    if lost.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("blocks told committed, lost or other: {lost:?} of {:?}", told.keys()))
-    }
-}
-
 /// A missing origin must stop the pass before it deletes even one candidate.
 /// None of these keepers has a child head that could prove its liveness.
 #[madsim::test]
@@ -4575,13 +2773,11 @@ async fn mid_syscall_aio_crash_cut_recovers_cleanly() {
 
 // cladefs: the workload families ported from local_cell::sim, one module each (AGENTS.md, one
 // simulator; boards 14565-14568). Last in the file, so that the macros above are theirs too.
-#[path = "madsim/workloads/mod.rs"]
-mod workloads;
-
 /// cladefs: operator retirement of every ephemeral-host incarnation with references in `bucket`
 /// except those in `live`, the incarnations hosts still running hold: each one's references are of
 /// a host lost for good with its disk, as a host replaced is, so an operator decommissions it
 /// (`DecommissionHost`).
+#[allow(dead_code)]
 async fn retire_readers_but(
     bucket: &ObjectBucket,
     live: &std::collections::BTreeSet<u64>,

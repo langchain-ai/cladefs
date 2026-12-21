@@ -33,7 +33,11 @@ pub async fn preflight_peer(
     cell: CellId,
     peer: &WalPeer,
 ) -> Result<(), PeerWalError> {
-    if client.check_peer(cell, peer).await? { Ok(()) } else { Err(PeerWalError::WrongIncarnation) }
+    let ok = client.check_peer(cell, peer).await?;
+    if bucket_cell::buggify!(0.25) {
+        bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+    }
+    if ok { Ok(()) } else { Err(PeerWalError::WrongIncarnation) }
 }
 
 /// Fences `peer` at `new_epoch`, reads all stored [`ReplicaRecord`]s, authenticates every header
@@ -54,6 +58,9 @@ pub async fn fence_and_stage<D: Dir>(
     keys: &Ring,
     cold_last_commit: Option<u64>,
 ) -> Result<u64, Error> {
+    if bucket_cell::buggify!(0.25) {
+        bucket_cell::buggify::hold(std::time::Duration::from_millis(500)).await;
+    }
     let records = client
         .fence_and_read(cell, new_epoch, peer)
         .await

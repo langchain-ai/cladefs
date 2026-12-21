@@ -649,8 +649,14 @@ pub(crate) async fn take_cancellable(
         {
             return Err(Error::Fenced);
         }
+        // Recovery-only Peer WAL orphan drainer takeovers must verify on EVERY CAS attempt that
+        // `<C>head` still belongs to the exact crashed writer epoch (`head.epoch == peer.epoch`)
+        // with no handover in flight, so an orphan drainer can never fence a replacement writer or
+        // handover receiver that took `<C>head` while preserving `head.wal_peer`.
         if let Some(required_peer) = &taking.require_wal_peer
-            && head.wal_peer.as_ref() != Some(required_peer)
+            && (head.wal_peer.as_ref() != Some(required_peer)
+                || head.epoch != required_peer.epoch
+                || head.transfer.is_some())
         {
             return Err(Error::Fenced);
         }

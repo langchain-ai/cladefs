@@ -1721,7 +1721,7 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
     /// Runs the uploader of the cell `recovering` recovered, opening it first: returns once it
     /// stopped, its keeper too, if it has one, so that nothing of it holds the cell open
     /// (TASK-701).
-    #[cfg(test)]
+    #[cfg(all(test, feature = "shuttle"))]
     pub(crate) async fn run(
         self: &Arc<Self>,
         recovering: Recovering<D>,
@@ -2578,7 +2578,9 @@ impl<D: Dir, B: bucket_cell::Bucket> Shared<D, B> {
                 wal_lost,
             )?;
             if let Some(required_peer) = &self.options.require_wal_peer
-                && found.wal_peer.as_ref() != Some(required_peer)
+                && (found.wal_peer.as_ref() != Some(required_peer)
+                    || found.epoch != required_peer.epoch
+                    || found.transfer.is_some())
             {
                 return Err(Failure::from(bucket_cell::Error::Fenced));
             }
