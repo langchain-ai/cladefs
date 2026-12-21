@@ -37,12 +37,71 @@ impl PeerRef {
 }
 
 /// Process-scoped NVMe replica log held on a backup host for one writer epoch.
-/// Stores contiguous commits in `(base..=end]` (commits strictly greater than `base`, up to `end`).
+/// Stores contiguous commits in `(base..=end]` (and per-commit bitmask `held_mask` when
+/// `allow_mid_segment` is enabled so skipped mid-segment continuations and failed handoff appends
+/// are checked for gap-free recovery).
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ReplicaLog {
     pub writer_epoch: u8,
     pub base: u8,
     pub end: u8,
+    pub held_mask: u8,
+}
+
+impl ReplicaLog {
+    #[inline]
+    const fn bit(seq: u8) -> u8 {
+        1u8 << (seq - 1)
+    }
+
+    #[inline]
+    fn holds(&self, seq: u8, mid: bool) -> bool {
+        if mid { seq >= 1 && (self.held_mask & Self::bit(seq)) != 0 } else { self.end >= seq }
+    }
+
+    /// Walks contiguous commits strictly above `cold`; returns `Err(())` on any gap.
+    fn contiguous_from(&self, cold: u8, mid: bool) -> Result<u8, ()> {
+        if !mid {
+            return if self.base > cold { Err(()) } else { Ok(self.end.max(cold)) };
+        }
+        let mut cur = cold;
+        while cur < 8 && (self.held_mask & (1u8 << cur)) != 0 {
+            cur += 1;
+        }
+        if cur < 8 && (self.held_mask >> cur) != 0 { Err(()) } else { Ok(cur) }
+    }
+}
+
+/// Per-writer commit segment/routing masks (all zero unless `allow_mid_segment` is enabled).
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub struct SegMasks {
+    /// Bit `seq - 1`: commit `seq` continues the prior segment without a 4 KiB header.
+    pub cont: u8,
+    /// Bit `seq - 1`: commit `seq` routed to `old` alone during handoff (`HandoffOldOnly`).
+    pub old_only: u8,
+    /// Bit `seq - 1`: commit `seq` routed to S3 cold ack alone (`ColdOnly`, blocking later sends).
+    pub cold_only: u8,
+}
+
+impl SegMasks {
+    const EMPTY: Self = Self { cont: 0, old_only: 0, cold_only: 0 };
+
+    #[inline]
+    fn is_old_only(self, seq: u8, mid: bool) -> bool {
+        mid && (self.old_only & ReplicaLog::bit(seq)) != 0
+    }
+
+    #[inline]
+    fn is_cold_only(self, seq: u8, mid: bool) -> bool {
+        mid && (self.cold_only & ReplicaLog::bit(seq)) != 0
+    }
+
+    fn prune_through(&mut self, cold: u8) {
+        let live = !((1u8 << cold) - 1);
+        self.cont &= live;
+        self.old_only &= live;
+        self.cold_only &= live;
+    }
 }
 
 /// Control state of a serving writer's backup peer attachment.
@@ -54,9 +113,11 @@ pub enum PeerCtrl {
     Attaching { target: PeerRef, cas_sent: bool },
     /// Steady state: `<C>head.wal_peer == Some(peer)`.
     Attached { peer: PeerRef },
-    /// Zero-pause controlled handoff `old -> new_peer`: commits `>= watermark` tee to both peers;
-    /// CAS waits until `cold >= watermark - 1`; dual-acking continues until CAS succeeds.
-    Handoff { old: PeerRef, new_peer: PeerRef, watermark: u8, cas_sent: bool },
+    /// Zero-pause controlled handoff `old -> new_peer`: commits `>= watermark` tee to both peers
+    /// (except mid-segment continuations routed to `old` alone, which extend `need_cold`);
+    /// CAS waits until `cold >= need_cold` (initialized to `watermark - 1`); dual-acking continues
+    /// until CAS succeeds.
+    Handoff { old: PeerRef, new_peer: PeerRef, watermark: u8, need_cold: u8, cas_sent: bool },
     /// Uncontrolled failure of `old`: falling back to S3 until `cold >= max_peer_acked`.
     Failover { old: PeerRef },
     /// Clean writer shutdown: waiting for `cold >= committed` before clearing `head_peer = None`.
@@ -71,10 +132,11 @@ impl PeerCtrl {
                 Self::Attaching { target: target.permute(map), cas_sent }
             }
             Self::Attached { peer } => Self::Attached { peer: peer.permute(map) },
-            Self::Handoff { old, new_peer, watermark, cas_sent } => Self::Handoff {
+            Self::Handoff { old, new_peer, watermark, need_cold, cas_sent } => Self::Handoff {
                 old: old.permute(map),
                 new_peer: new_peer.permute(map),
                 watermark,
+                need_cold,
                 cas_sent,
             },
             Self::Failover { old } => Self::Failover { old: old.permute(map) },
@@ -98,10 +160,20 @@ pub enum WriterPhase {
         orphan_drain: bool,
     },
     /// Active (or zombie) writer serving commits in `epoch`.
-    Serving { epoch: u8, committed: u8, max_peer_acked: u8, ctrl: PeerCtrl },
+    Serving { epoch: u8, committed: u8, max_peer_acked: u8, ctrl: PeerCtrl, masks: SegMasks },
 }
 
 impl WriterPhase {
+    fn serving(epoch: u8, cold: u8) -> Self {
+        Self::Serving {
+            epoch,
+            committed: cold,
+            max_peer_acked: cold,
+            ctrl: PeerCtrl::Detached,
+            masks: SegMasks::EMPTY,
+        }
+    }
+
     fn permute(self, map: [u8; NUM_HOSTS]) -> Self {
         match self {
             Self::Recovering { epoch, prev_peer, fenced, recovered_end, orphan_drain } => {
@@ -113,8 +185,8 @@ impl WriterPhase {
                     orphan_drain,
                 }
             }
-            Self::Serving { epoch, committed, max_peer_acked, ctrl } => {
-                Self::Serving { epoch, committed, max_peer_acked, ctrl: ctrl.permute(map) }
+            Self::Serving { epoch, committed, max_peer_acked, ctrl, masks } => {
+                Self::Serving { epoch, committed, max_peer_acked, ctrl: ctrl.permute(map), masks }
             }
         }
     }
@@ -134,6 +206,8 @@ pub struct Rules {
     pub handoff_waits_cold_watermark: bool,
     pub dual_ack_until_cas_done: bool,
     pub abort_only_before_cas: bool,
+    pub extend_need_cold_on_old_only: bool,
+    pub handoff_old_only_before_cas: bool,
     pub drop_after_cas: bool,
     pub failover_waits_cold_ack: bool,
     pub detach_waits_cold_ack: bool,
@@ -153,6 +227,8 @@ impl Rules {
         handoff_waits_cold_watermark: true,
         dual_ack_until_cas_done: true,
         abort_only_before_cas: true,
+        extend_need_cold_on_old_only: true,
+        handoff_old_only_before_cas: true,
         drop_after_cas: true,
         failover_waits_cold_ack: true,
         detach_waits_cold_ack: true,
@@ -166,6 +242,7 @@ pub struct PeerWalModel {
     pub max_epochs: u8,
     pub max_crashes: u8,
     pub allow_handoff: bool,
+    pub allow_mid_segment: bool,
     pub allow_failover: bool,
     pub allow_orphan_drain: bool,
     pub allow_double_loss: bool,
@@ -179,6 +256,7 @@ impl PeerWalModel {
         max_epochs: 2,
         max_crashes: 2,
         allow_handoff: false,
+        allow_mid_segment: false,
         allow_failover: true,
         allow_orphan_drain: true,
         allow_double_loss: true,
@@ -191,6 +269,7 @@ impl PeerWalModel {
         max_epochs: 3,
         max_crashes: 2,
         allow_handoff: false,
+        allow_mid_segment: false,
         allow_failover: false,
         allow_orphan_drain: true,
         allow_double_loss: true,
@@ -203,6 +282,20 @@ impl PeerWalModel {
         max_epochs: 2,
         max_crashes: 1,
         allow_handoff: true,
+        allow_mid_segment: false,
+        allow_failover: false,
+        allow_orphan_drain: false,
+        allow_double_loss: false,
+        track_witnesses: false,
+        rules: Rules::ALL,
+    };
+
+    pub const HANDOFF_MID_SEGMENT: Self = Self {
+        max_commits: 2,
+        max_epochs: 2,
+        max_crashes: 1,
+        allow_handoff: true,
+        allow_mid_segment: true,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -246,6 +339,10 @@ pub struct State {
     // Reachability witnesses (set only when `track_witnesses == true`).
     pub w_steady_peer_ack: bool,
     pub w_zero_pause_handoff: bool,
+    pub w_saw_handoff_old_only: bool,
+    pub w_handoff_mid_segment: bool,
+    pub w_handoff_new_append_failed: bool,
+    pub w_handoff_cas_cutoff: bool,
     pub w_writer_crash_recovered: bool,
     pub w_backup_crash_failover: bool,
     pub w_orphan_self_drained: bool,
@@ -281,6 +378,10 @@ impl State {
             crashes: self.crashes,
             w_steady_peer_ack: self.w_steady_peer_ack,
             w_zero_pause_handoff: self.w_zero_pause_handoff,
+            w_saw_handoff_old_only: self.w_saw_handoff_old_only,
+            w_handoff_mid_segment: self.w_handoff_mid_segment,
+            w_handoff_new_append_failed: self.w_handoff_new_append_failed,
+            w_handoff_cas_cutoff: self.w_handoff_cas_cutoff,
             w_writer_crash_recovered: self.w_writer_crash_recovered,
             w_backup_crash_failover: self.w_backup_crash_failover,
             w_orphan_self_drained: self.w_orphan_self_drained,
@@ -326,10 +427,15 @@ pub enum Action {
     /// In-flight attach CAS of `h` lands in `<C>head`.
     LandAttachCas { h: u8 },
 
-    /// Serving host `h` creates the next local commit (`committed + 1`).
-    LocalCommit { h: u8 },
+    /// Serving host `h` creates the next local commit (`committed + 1`), either opening a new
+    /// segment (`mid_segment == false`) or continuing the prior segment without a 4 KiB header
+    /// (`mid_segment == true`).
+    LocalCommit { h: u8, mid_segment: bool },
     /// Serving host `h` appends commit `seq` to backup peer `b` (over TCP stream).
     PeerAppend { h: u8, b: u8, seq: u8 },
+    /// Serving host `h` observes a `new_peer` append failure during `HandoffDual`, extending
+    /// `need_cold` (before CAS is sent) and falling back to S3 cold ack for `seq`.
+    FailHandoffNewAppend { h: u8, seq: u8 },
     /// Serving host `h` acknowledges commit `seq` to guest via peer(s).
     AckViaPeer { h: u8, seq: u8 },
     /// Serving host `h` uploads `committed` to S3 (`EpochState` + `GET <C>head` verifies epoch).
@@ -386,6 +492,10 @@ impl State {
             crashes: 0,
             w_steady_peer_ack: false,
             w_zero_pause_handoff: false,
+            w_saw_handoff_old_only: false,
+            w_handoff_mid_segment: false,
+            w_handoff_new_append_failed: false,
+            w_handoff_cas_cutoff: false,
             w_writer_crash_recovered: false,
             w_backup_crash_failover: false,
             w_orphan_self_drained: false,
@@ -394,14 +504,23 @@ impl State {
         }
     }
 
-    fn peer_holds(&self, p: PeerRef, seq: u8) -> bool {
+    fn peer_holds(&self, p: PeerRef, seq: u8, mid: bool) -> bool {
         if self.inc[idx(p.host)] != p.inc {
             return false;
         }
         matches!(
             self.replica[idx(p.host)],
-            Some(log) if log.writer_epoch == p.epoch && log.end >= seq
+            Some(log) if log.writer_epoch == p.epoch && log.holds(seq, mid)
         )
+    }
+
+    /// Mirrors `TrackedStream::can_accept`: accepts any fresh-segment opening record, and accepts
+    /// a mid-segment continuation only if this peer already holds `seq - 1`.
+    fn peer_can_accept(&self, p: PeerRef, seq: u8, cont_mask: u8, mid: bool) -> bool {
+        if !mid || seq <= 1 || (cont_mask & ReplicaLog::bit(seq)) == 0 {
+            return true;
+        }
+        self.peer_holds(p, seq - 1, true)
     }
 
     fn peer_is_live(&self, p: PeerRef) -> bool {
@@ -447,7 +566,7 @@ impl State {
     /// 2. Held by the live current-epoch writer (`committed >= acked`), or
     /// 3. Recoverable contiguously from `head_peer` (or currently in `Recovering` with
     ///    `recovered_end >= acked`).
-    pub fn acked_never_lost(&self) -> bool {
+    pub fn acked_never_lost(&self, model: &PeerWalModel) -> bool {
         if self.forced || self.double_loss_occurred || self.cold >= self.acked {
             return true;
         }
@@ -484,17 +603,19 @@ impl State {
             self.replica[idx(p.host)],
             Some(log)
                 if log.writer_epoch == p.epoch
-                    && log.base <= self.cold
-                    && log.end >= self.acked
+                    && matches!(
+                        log.contiguous_from(self.cold, model.allow_mid_segment),
+                        Ok(end) if end >= self.acked
+                    )
         )
     }
 
     /// Strengthened single-fault durability: whenever a serving writer at `head_epoch` is NOT in
     /// `Failover` (where the backup already crashed once), if `acked > cold`, then `head_peer`
-    /// MUST either be `Some(p)` where `p` is live with `base <= cold && end >= acked` OR `p`
-    /// already crashed (triggering failover). In particular, `head_peer` can NEVER be `None`
-    /// while `acked > cold`!
-    pub fn single_fault_durable(&self) -> bool {
+    /// MUST either be `Some(p)` where `p` is live with a contiguous tail covering `cold..=acked`
+    /// OR `p` already crashed (triggering failover). In particular, `head_peer` can NEVER be
+    /// `None` while `acked > cold`!
+    pub fn single_fault_durable(&self, model: &PeerWalModel) -> bool {
         if self.forced || self.double_loss_occurred || self.cold >= self.acked {
             return true;
         }
@@ -513,8 +634,10 @@ impl State {
                         self.replica[idx(p.host)],
                         Some(log)
                             if log.writer_epoch == p.epoch
-                                && log.base <= self.cold
-                                && log.end >= self.acked
+                                && matches!(
+                                    log.contiguous_from(self.cold, model.allow_mid_segment),
+                                    Ok(end) if end >= self.acked
+                                )
                     );
                 }
             }
@@ -616,10 +739,18 @@ impl Model for PeerWalModel {
                         }
                     }
                 }
-                WriterPhase::Serving { epoch, committed, max_peer_acked, ctrl } => {
-                    // Local commit.
-                    if committed < self.max_commits {
-                        actions.push(Action::LocalCommit { h });
+                WriterPhase::Serving { epoch, committed, max_peer_acked, ctrl, masks } => {
+                    let mid = self.allow_mid_segment;
+                    // `peer_wal_send_lock` serializes `replicate()` calls: while a prior `ColdOnly`
+                    // commit is waiting for S3, later commits cannot route/replicate/ACK on peers.
+                    let send_blocked = mid && masks.cold_only != 0;
+
+                    // Local commit (new segment, plus mid-segment continuation when enabled).
+                    if committed < self.max_commits && !send_blocked {
+                        actions.push(Action::LocalCommit { h, mid_segment: false });
+                        if mid && committed >= 1 {
+                            actions.push(Action::LocalCommit { h, mid_segment: true });
+                        }
                     }
                     // Upload to S3 (succeeds only if `epoch == head_epoch`, modeling doc-33
                     // `EpochState` + `GET <C>head` check).
@@ -648,34 +779,48 @@ impl Model for PeerWalModel {
                             }
                             // Allow appending to `target` while attaching; if `cas_before_ack` is
                             // mutated off, also allow ACKing before CAS lands!
-                            for seq in (state.cold + 1)..=committed {
-                                if !state.peer_holds(target, seq) {
-                                    actions.push(Action::PeerAppend { h, b: target.host, seq });
-                                    break;
-                                }
-                            }
-                            if !self.rules.cas_before_ack {
-                                for seq in (state.acked + 1)..=committed {
-                                    if state.peer_holds(target, seq) {
-                                        actions.push(Action::AckViaPeer { h, seq });
+                            if !send_blocked {
+                                for seq in (state.cold + 1)..=committed {
+                                    if !masks.is_cold_only(seq, mid)
+                                        && state.peer_can_accept(target, seq, masks.cont, mid)
+                                        && !state.peer_holds(target, seq, mid)
+                                    {
+                                        actions.push(Action::PeerAppend { h, b: target.host, seq });
                                         break;
+                                    }
+                                }
+                                if !self.rules.cas_before_ack {
+                                    for seq in (state.acked + 1)..=committed {
+                                        if !masks.is_cold_only(seq, mid)
+                                            && state.peer_holds(target, seq, mid)
+                                        {
+                                            actions.push(Action::AckViaPeer { h, seq });
+                                            break;
+                                        }
                                     }
                                 }
                             }
                         }
                         PeerCtrl::Attached { peer } => {
-                            // Append next unsent commit to `peer`.
-                            for seq in (state.cold + 1)..=committed {
-                                if !state.peer_holds(peer, seq) {
-                                    actions.push(Action::PeerAppend { h, b: peer.host, seq });
-                                    break;
+                            if !send_blocked {
+                                // Append next unsent commit to `peer`.
+                                for seq in (state.cold + 1)..=committed {
+                                    if !masks.is_cold_only(seq, mid)
+                                        && state.peer_can_accept(peer, seq, masks.cont, mid)
+                                        && !state.peer_holds(peer, seq, mid)
+                                    {
+                                        actions.push(Action::PeerAppend { h, b: peer.host, seq });
+                                        break;
+                                    }
                                 }
-                            }
-                            // Ack next commit held by `peer`.
-                            for seq in (state.acked + 1)..=committed {
-                                if state.peer_holds(peer, seq) {
-                                    actions.push(Action::AckViaPeer { h, seq });
-                                    break;
+                                // Ack next commit held by `peer`.
+                                for seq in (state.acked + 1)..=committed {
+                                    if !masks.is_cold_only(seq, mid)
+                                        && state.peer_holds(peer, seq, mid)
+                                    {
+                                        actions.push(Action::AckViaPeer { h, seq });
+                                        break;
+                                    }
                                 }
                             }
                             // Start controlled handoff when `peer` is draining (or proactively).
@@ -698,39 +843,72 @@ impl Model for PeerWalModel {
                                 actions.push(Action::DropReplica { h, b: peer.host });
                             }
                         }
-                        PeerCtrl::Handoff { old, new_peer, watermark, cas_sent } => {
-                            // Append to `old` (any un-uploaded commit).
-                            for seq in (state.cold + 1)..=committed {
-                                if !state.peer_holds(old, seq) {
-                                    actions.push(Action::PeerAppend { h, b: old.host, seq });
-                                    break;
+                        PeerCtrl::Handoff { old, new_peer, watermark, need_cold, cas_sent } => {
+                            if !send_blocked {
+                                // Append to `old` (any un-uploaded commit `old` can accept).
+                                for seq in (state.cold + 1)..=committed {
+                                    if !masks.is_cold_only(seq, mid)
+                                        && state.peer_can_accept(old, seq, masks.cont, mid)
+                                        && !state.peer_holds(old, seq, mid)
+                                    {
+                                        actions.push(Action::PeerAppend { h, b: old.host, seq });
+                                        break;
+                                    }
+                                }
+                                // Tee commits `>= watermark` to `new_peer` (skipping `HandoffOldOnly`
+                                // and `ColdOnly` commits).
+                                let new_start =
+                                    if mid { watermark.max(state.cold + 1) } else { watermark };
+                                for seq in new_start..=committed {
+                                    if !masks.is_cold_only(seq, mid)
+                                        && !masks.is_old_only(seq, mid)
+                                        && state.peer_can_accept(new_peer, seq, masks.cont, mid)
+                                        && !state.peer_holds(new_peer, seq, mid)
+                                    {
+                                        actions.push(Action::PeerAppend {
+                                            h,
+                                            b: new_peer.host,
+                                            seq,
+                                        });
+                                        if mid {
+                                            actions.push(Action::FailHandoffNewAppend { h, seq });
+                                        }
+                                        break;
+                                    }
+                                }
+                                // Ack next commit during handoff (`<= need_cold` covers `< watermark`
+                                // plus mid-segment `HandoffOldOnly` continuations).
+                                for seq in (state.acked + 1)..=committed {
+                                    if masks.is_cold_only(seq, mid) {
+                                        continue;
+                                    }
+                                    let old_ok = state.peer_holds(old, seq, mid);
+                                    let new_ok =
+                                        seq <= need_cold || state.peer_holds(new_peer, seq, mid);
+                                    let via_ctrl = if self.rules.dual_ack_until_cas_done {
+                                        old_ok && new_ok
+                                    } else {
+                                        // Mutated: allow ACKing on `old` alone (or `new_peer` alone)
+                                        // while CAS is in flight!
+                                        old_ok || (seq >= watermark && new_ok)
+                                    };
+                                    let via_old_only = masks.is_old_only(seq, mid) && old_ok;
+                                    if self.rules.extend_need_cold_on_old_only
+                                        && self.rules.handoff_old_only_before_cas
+                                    {
+                                        debug_assert!(
+                                            !via_old_only || via_ctrl,
+                                            "HandoffOldOnly commit {seq} must be allowed by seq <= need_cold ({need_cold})"
+                                        );
+                                    }
+                                    if via_ctrl || via_old_only {
+                                        actions.push(Action::AckViaPeer { h, seq });
+                                        break;
+                                    }
                                 }
                             }
-                            // Tee commits `>= watermark` to `new_peer`.
-                            for seq in watermark..=committed {
-                                if !state.peer_holds(new_peer, seq) {
-                                    actions.push(Action::PeerAppend { h, b: new_peer.host, seq });
-                                    break;
-                                }
-                            }
-                            // Ack next commit during handoff.
-                            for seq in (state.acked + 1)..=committed {
-                                let old_ok = state.peer_holds(old, seq);
-                                let new_ok = seq < watermark || state.peer_holds(new_peer, seq);
-                                let ok = if self.rules.dual_ack_until_cas_done {
-                                    old_ok && new_ok
-                                } else {
-                                    // Mutated: allow ACKing on `old` alone (or `new_peer` alone)
-                                    // while CAS is in flight!
-                                    old_ok || (seq >= watermark && new_ok)
-                                };
-                                if ok {
-                                    actions.push(Action::AckViaPeer { h, seq });
-                                    break;
-                                }
-                            }
-                            // Issue handoff CAS once `cold >= watermark - 1`.
-                            let cold_ready = state.cold + 1 >= watermark;
+                            // Issue handoff CAS once `cold >= need_cold` (`>= watermark - 1`).
+                            let cold_ready = state.cold >= need_cold;
                             if !cas_sent && (cold_ready || !self.rules.handoff_waits_cold_watermark)
                             {
                                 actions.push(Action::IssueHandoffCas { h });
@@ -810,12 +988,7 @@ impl Model for PeerWalModel {
                     _ => {
                         // Either no `head_peer` existed, or `preserve_peer_on_take` was mutated off!
                         s.head_peer = None;
-                        s.writer[idx(h)] = Some(WriterPhase::Serving {
-                            epoch: new_epoch,
-                            committed: last.cold,
-                            max_peer_acked: last.cold,
-                            ctrl: PeerCtrl::Detached,
-                        });
+                        s.writer[idx(h)] = Some(WriterPhase::serving(new_epoch, last.cold));
                     }
                 }
             }
@@ -832,11 +1005,12 @@ impl Model for PeerWalModel {
                 }
                 let recovered_end = match last.replica[idx(prev_peer.host)] {
                     Some(log) if log.writer_epoch == prev_peer.epoch => {
-                        if log.base > last.cold {
-                            s.gap_corrupted = true;
-                            last.cold
-                        } else {
-                            log.end.max(last.cold)
+                        match log.contiguous_from(last.cold, self.allow_mid_segment) {
+                            Ok(end) => end,
+                            Err(()) => {
+                                s.gap_corrupted = true;
+                                last.cold
+                            }
                         }
                     }
                     _ => last.cold,
@@ -899,12 +1073,7 @@ impl Model for PeerWalModel {
                 if orphan_drain {
                     s.writer[idx(h)] = None;
                 } else {
-                    s.writer[idx(h)] = Some(WriterPhase::Serving {
-                        epoch,
-                        committed: s.cold,
-                        max_peer_acked: s.cold,
-                        ctrl: PeerCtrl::Detached,
-                    });
+                    s.writer[idx(h)] = Some(WriterPhase::serving(epoch, s.cold));
                 }
             }
             Action::ForceRecover { h } => {
@@ -922,15 +1091,10 @@ impl Model for PeerWalModel {
                     }
                 }
                 s.head_peer = None;
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed: last.cold,
-                    max_peer_acked: last.cold,
-                    ctrl: PeerCtrl::Detached,
-                });
+                s.writer[idx(h)] = Some(WriterPhase::serving(epoch, last.cold));
             }
             Action::StartAttach { h, b } => {
-                let Some(WriterPhase::Serving { epoch, committed, max_peer_acked, .. }) =
+                let Some(WriterPhase::Serving { epoch, committed, max_peer_acked, masks, .. }) =
                     last.writer[idx(h)]
                 else {
                     return None;
@@ -948,31 +1112,28 @@ impl Model for PeerWalModel {
                     }
                 }
                 let target = PeerRef { epoch, host: b, inc: last.inc[idx(b)] };
-                s.replica[idx(b)] =
-                    Some(ReplicaLog { writer_epoch: epoch, base: last.cold, end: last.cold });
+                s.replica[idx(b)] = Some(ReplicaLog {
+                    writer_epoch: epoch,
+                    base: last.cold,
+                    end: last.cold,
+                    held_mask: 0,
+                });
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Attaching { target, cas_sent: false },
+                    masks,
                 });
             }
             Action::IssueAttachCas { h } => {
                 let Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Attaching { target, .. },
-                }) = last.writer[idx(h)]
+                    ctrl: PeerCtrl::Attaching { cas_sent, .. }, ..
+                }) = &mut s.writer[idx(h)]
                 else {
                     return None;
                 };
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Attaching { target, cas_sent: true },
-                });
+                *cas_sent = true;
             }
             Action::LandAttachCas { h } => {
                 let Some(WriterPhase::Serving {
@@ -980,6 +1141,7 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Attaching { target, .. },
+                    masks,
                 }) = last.writer[idx(h)]
                 else {
                     return None;
@@ -995,20 +1157,55 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Attached { peer: target },
+                    masks,
                 });
             }
-            Action::LocalCommit { h } => {
-                let Some(WriterPhase::Serving { epoch, committed, max_peer_acked, ctrl }) =
-                    last.writer[idx(h)]
+            Action::LocalCommit { h, mid_segment } => {
+                let Some(WriterPhase::Serving { committed, ctrl, masks, .. }) =
+                    &mut s.writer[idx(h)]
                 else {
                     return None;
                 };
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed: committed + 1,
-                    max_peer_acked,
-                    ctrl,
-                });
+                *committed += 1;
+                let seq = *committed;
+                if self.allow_mid_segment {
+                    let bit = ReplicaLog::bit(seq);
+                    if mid_segment {
+                        masks.cont |= bit;
+                    }
+                    match ctrl {
+                        PeerCtrl::Attached { peer } => {
+                            if !last.peer_can_accept(*peer, seq, masks.cont, true) {
+                                masks.cold_only |= bit;
+                            }
+                        }
+                        PeerCtrl::Handoff { old, new_peer, watermark, need_cold, cas_sent } => {
+                            let old_ok = last.peer_can_accept(*old, seq, masks.cont, true);
+                            let new_ok = last.peer_can_accept(*new_peer, seq, masks.cont, true);
+                            if seq >= *watermark && new_ok {
+                                if !old_ok {
+                                    masks.cold_only |= bit;
+                                }
+                            } else if old_ok
+                                && (!*cas_sent || !self.rules.handoff_old_only_before_cas)
+                            {
+                                if self.rules.extend_need_cold_on_old_only && seq > *need_cold {
+                                    *need_cold = seq;
+                                }
+                                masks.old_only |= bit;
+                                if self.track_witnesses && seq >= *watermark {
+                                    s.w_saw_handoff_old_only = true;
+                                }
+                            } else {
+                                masks.cold_only |= bit;
+                                if self.track_witnesses && mid_segment && *cas_sent {
+                                    s.w_handoff_cas_cutoff = true;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             Action::PeerAppend { h, b, seq } => {
                 let Some(WriterPhase::Serving { epoch, ctrl, .. }) = last.writer[idx(h)] else {
@@ -1031,15 +1228,38 @@ impl Model for PeerWalModel {
                     return Some(s);
                 }
                 if let Some(mut log) = last.replica[idx(b)] {
-                    if log.writer_epoch == epoch && seq == log.end + 1 {
+                    if self.allow_mid_segment {
+                        let bit = ReplicaLog::bit(seq);
+                        if log.writer_epoch == epoch && (log.held_mask & bit) == 0 {
+                            log.held_mask |= bit;
+                            log.end = log.end.max(seq);
+                            s.replica[idx(b)] = Some(log);
+                        }
+                    } else if log.writer_epoch == epoch && seq == log.end + 1 {
                         log.end = seq;
                         s.replica[idx(b)] = Some(log);
                     }
                 }
             }
+            Action::FailHandoffNewAppend { h, seq } => {
+                let Some(WriterPhase::Serving {
+                    ctrl: PeerCtrl::Handoff { need_cold, cas_sent, .. },
+                    masks,
+                    ..
+                }) = &mut s.writer[idx(h)]
+                else {
+                    return None;
+                };
+                if !*cas_sent && self.rules.extend_need_cold_on_old_only && seq > *need_cold {
+                    *need_cold = seq;
+                }
+                masks.cold_only |= ReplicaLog::bit(seq);
+                if self.track_witnesses {
+                    s.w_handoff_new_append_failed = true;
+                }
+            }
             Action::AckViaPeer { h, seq } => {
-                let Some(WriterPhase::Serving { epoch, committed, max_peer_acked, ctrl }) =
-                    last.writer[idx(h)]
+                let Some(WriterPhase::Serving { max_peer_acked, .. }) = &mut s.writer[idx(h)]
                 else {
                     return None;
                 };
@@ -1049,23 +1269,22 @@ impl Model for PeerWalModel {
                 if self.track_witnesses && seq > last.cold {
                     s.w_steady_peer_ack = true;
                 }
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked: max_peer_acked.max(seq),
-                    ctrl,
-                });
+                *max_peer_acked = (*max_peer_acked).max(seq);
             }
             Action::UploadToS3 { h } => {
-                let Some(WriterPhase::Serving { epoch, committed, .. }) = last.writer[idx(h)]
+                let Some(WriterPhase::Serving { epoch, committed, masks, .. }) =
+                    &mut s.writer[idx(h)]
                 else {
                     return None;
                 };
-                if epoch != last.head_epoch {
+                if *epoch != last.head_epoch {
                     return Some(s);
                 }
-                if committed > s.cold {
-                    s.cold = committed;
+                if *committed > s.cold {
+                    s.cold = if self.allow_mid_segment { s.cold + 1 } else { *committed };
+                    if self.allow_mid_segment {
+                        masks.prune_through(s.cold);
+                    }
                 }
             }
             Action::AckViaS3 { h } => {
@@ -1085,6 +1304,7 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Attached { peer: old },
+                    masks,
                 }) = last.writer[idx(h)]
                 else {
                     return None;
@@ -1101,37 +1321,42 @@ impl Model for PeerWalModel {
                 }
                 let watermark = committed + 1;
                 let new_peer = PeerRef { epoch, host: b2, inc: last.inc[idx(b2)] };
-                s.replica[idx(b2)] =
-                    Some(ReplicaLog { writer_epoch: epoch, base: committed, end: committed });
+                s.replica[idx(b2)] = Some(ReplicaLog {
+                    writer_epoch: epoch,
+                    base: committed,
+                    end: committed,
+                    held_mask: 0,
+                });
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
                     max_peer_acked,
-                    ctrl: PeerCtrl::Handoff { old, new_peer, watermark, cas_sent: false },
+                    ctrl: PeerCtrl::Handoff {
+                        old,
+                        new_peer,
+                        watermark,
+                        need_cold: committed,
+                        cas_sent: false,
+                    },
+                    masks,
                 });
             }
             Action::IssueHandoffCas { h } => {
                 let Some(WriterPhase::Serving {
                     epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Handoff { old, new_peer, watermark, .. },
-                }) = last.writer[idx(h)]
+                    ctrl: PeerCtrl::Handoff { old, new_peer, cas_sent, .. },
+                    ..
+                }) = &mut s.writer[idx(h)]
                 else {
                     return None;
                 };
                 // Model the CAS landing in `<C>head` while `h` hasn't learned the reply yet:
                 // `IssueHandoffCas` can either land immediately (leaving `h` in `cas_sent = true`!)
                 // so a crash or abort while CAS is in flight is exhaustively explored!
-                if epoch == last.head_epoch && last.head_peer == Some(old) {
-                    s.head_peer = Some(new_peer);
+                if *epoch == last.head_epoch && last.head_peer == Some(*old) {
+                    s.head_peer = Some(*new_peer);
                 }
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Handoff { old, new_peer, watermark, cas_sent: true },
-                });
+                *cas_sent = true;
             }
             Action::LandHandoffCas { h } => {
                 let Some(WriterPhase::Serving {
@@ -1139,6 +1364,7 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Handoff { old, new_peer, watermark, .. },
+                    mut masks,
                 }) = last.writer[idx(h)]
                 else {
                     return None;
@@ -1154,12 +1380,17 @@ impl Model for PeerWalModel {
                 }
                 if self.track_witnesses && last.acked >= watermark {
                     s.w_zero_pause_handoff = true;
+                    if last.w_saw_handoff_old_only {
+                        s.w_handoff_mid_segment = true;
+                    }
                 }
+                masks.old_only = 0;
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Attached { peer: new_peer },
+                    masks,
                 });
             }
             Action::AbortHandoff { h } => {
@@ -1168,6 +1399,7 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Handoff { old, new_peer, .. },
+                    mut masks,
                 }) = last.writer[idx(h)]
                 else {
                     return None;
@@ -1175,29 +1407,23 @@ impl Model for PeerWalModel {
                 if last.inc[idx(new_peer.host)] == new_peer.inc {
                     s.replica[idx(new_peer.host)] = None;
                 }
+                masks.old_only = 0;
                 s.writer[idx(h)] = Some(WriterPhase::Serving {
                     epoch,
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Attached { peer: old },
+                    masks,
                 });
             }
             Action::DetectBackupFailed { h } => {
-                let Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Attached { peer: old },
-                }) = last.writer[idx(h)]
-                else {
+                let Some(WriterPhase::Serving { ctrl, .. }) = &mut s.writer[idx(h)] else {
                     return None;
                 };
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Failover { old },
-                });
+                let PeerCtrl::Attached { peer: old } = *ctrl else {
+                    return None;
+                };
+                *ctrl = PeerCtrl::Failover { old };
             }
             Action::FinishFailover { h } => {
                 let Some(WriterPhase::Serving {
@@ -1205,6 +1431,7 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Failover { .. },
+                    masks,
                 }) = last.writer[idx(h)]
                 else {
                     return None;
@@ -1222,24 +1449,17 @@ impl Model for PeerWalModel {
                     committed,
                     max_peer_acked,
                     ctrl: PeerCtrl::Detached,
+                    masks,
                 });
             }
             Action::StartDetach { h } => {
-                let Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Attached { peer: old },
-                }) = last.writer[idx(h)]
-                else {
+                let Some(WriterPhase::Serving { ctrl, .. }) = &mut s.writer[idx(h)] else {
                     return None;
                 };
-                s.writer[idx(h)] = Some(WriterPhase::Serving {
-                    epoch,
-                    committed,
-                    max_peer_acked,
-                    ctrl: PeerCtrl::Detaching { old, cas_sent: false },
-                });
+                let PeerCtrl::Attached { peer: old } = *ctrl else {
+                    return None;
+                };
+                *ctrl = PeerCtrl::Detaching { old, cas_sent: false };
             }
             Action::FinishDetach { h } => {
                 let Some(WriterPhase::Serving {
@@ -1295,8 +1515,8 @@ impl Model for PeerWalModel {
     fn properties(&self) -> Vec<Property<Self>> {
         vec![
             Property::always("TypeOK", |m: &Self, s: &State| s.type_ok(m)),
-            Property::always("AckedNeverLost", |_, s: &State| s.acked_never_lost()),
-            Property::always("SingleFaultDurable", |_, s: &State| s.single_fault_durable()),
+            Property::always("AckedNeverLost", |m: &Self, s: &State| s.acked_never_lost(m)),
+            Property::always("SingleFaultDurable", |m: &Self, s: &State| s.single_fault_durable(m)),
             Property::always("NoGapCorruption", |_, s: &State| s.no_gap_corruption()),
             Property::always("NoSilentDoubleLoss", |_, s: &State| s.no_silent_double_loss()),
         ]
@@ -1308,18 +1528,27 @@ pub fn run_all(threads: usize) {
     //    - CORE: 2 commits, 2 epochs, 2 crashes, failover + orphan self-drain + double loss.
     //    - DEEP_TAKEOVER: 3 epochs, 2 crashes (cascading takeovers & zombie fences).
     //    - HANDOFF: zero-pause controlled backup drain B1 -> B2 with in-flight CAS races.
+    //    - HANDOFF_MID_SEGMENT: mid-segment continuations, `HandoffOldOnly` `need_cold` extension,
+    //      `cas_sent` cutoff, and `FailHandoffNewAppend`.
     let (core_unique, _) = crate::check::check_intact_sym(PeerWalModel::CORE, threads);
     assert!(core_unique > 1_000, "unexpectedly small Core state space: {core_unique}");
     let (deep_unique, _) = crate::check::check_intact_sym(PeerWalModel::DEEP_TAKEOVER, threads);
     assert!(deep_unique > 500, "unexpectedly small DeepTakeover state space: {deep_unique}");
     let (handoff_unique, _) = crate::check::check_intact_sym(PeerWalModel::HANDOFF, threads);
     assert!(handoff_unique > 500, "unexpectedly small Handoff state space: {handoff_unique}");
+    let (mid_seg_unique, _) =
+        crate::check::check_intact_sym(PeerWalModel::HANDOFF_MID_SEGMENT, threads);
+    assert!(
+        mid_seg_unique > 1_000,
+        "unexpectedly small HandoffMidSegment state space: {mid_seg_unique}"
+    );
 
     let base_mut = PeerWalModel {
         max_commits: 1,
         max_epochs: 2,
         max_crashes: 1,
         allow_handoff: false,
+        allow_mid_segment: false,
         allow_failover: false,
         allow_orphan_drain: false,
         allow_double_loss: false,
@@ -1337,7 +1566,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoPreservePeerOnTake",
@@ -1346,7 +1575,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoCheckPeerBeforeTake",
@@ -1355,7 +1584,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoCheckIncarnation",
@@ -1371,7 +1600,7 @@ pub fn run_all(threads: usize) {
             "NoOpenChecksEpoch",
             PeerWalModel { rules: Rules { open_checks_epoch: false, ..Rules::ALL }, ..base_mut },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoFenceBeforeRead",
@@ -1381,7 +1610,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoEnforcePromise",
@@ -1391,13 +1620,13 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoUploadBeforeClear",
             PeerWalModel { rules: Rules { upload_before_clear: false, ..Rules::ALL }, ..base_mut },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoHandoffWaitsColdWatermark",
@@ -1415,7 +1644,7 @@ pub fn run_all(threads: usize) {
                 ..PeerWalModel::HANDOFF
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoAbortOnlyBeforeCas",
@@ -1424,7 +1653,25 @@ pub fn run_all(threads: usize) {
                 ..PeerWalModel::HANDOFF
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
+        ),
+        (
+            "NoExtendNeedColdOnOldOnly",
+            PeerWalModel {
+                rules: Rules { extend_need_cold_on_old_only: false, ..Rules::ALL },
+                ..PeerWalModel::HANDOFF_MID_SEGMENT
+            },
+            "AckedNeverLost",
+            |m, s| s.acked_never_lost(m),
+        ),
+        (
+            "NoHandoffOldOnlyBeforeCas",
+            PeerWalModel {
+                rules: Rules { handoff_old_only_before_cas: false, ..Rules::ALL },
+                ..PeerWalModel::HANDOFF_MID_SEGMENT
+            },
+            "AckedNeverLost",
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoDropAfterCas",
@@ -1434,7 +1681,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoFailoverWaitsColdAck",
@@ -1446,7 +1693,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoDetachWaitsColdAck",
@@ -1457,7 +1704,7 @@ pub fn run_all(threads: usize) {
                 ..base_mut
             },
             "AckedNeverLost",
-            |_, s| s.acked_never_lost(),
+            |m, s| s.acked_never_lost(m),
         ),
         (
             "NoRefuseLostPeerWithoutDeclare",
@@ -1479,6 +1726,13 @@ pub fn run_all(threads: usize) {
     // 3. Reachability witnesses.
     let w_core = PeerWalModel { track_witnesses: true, ..PeerWalModel::CORE };
     let w_handoff = PeerWalModel { track_witnesses: true, ..PeerWalModel::HANDOFF };
+    let w_mid_seg = PeerWalModel {
+        max_commits: 2,
+        max_epochs: 1,
+        max_crashes: 0,
+        track_witnesses: true,
+        ..PeerWalModel::HANDOFF_MID_SEGMENT
+    };
     let reaches: &[(&str, PeerWalModel, &'static str, fn(&PeerWalModel, &State) -> bool)] = &[
         (
             "ReachesSteadyPeerAck",
@@ -1487,6 +1741,13 @@ pub fn run_all(threads: usize) {
             |_, s| s.w_steady_peer_ack,
         ),
         ("ReachesZeroPauseHandoff", w_handoff, "ZeroPauseHandoff", |_, s| s.w_zero_pause_handoff),
+        ("ReachesHandoffMidSegment", w_mid_seg, "HandoffMidSegment", |_, s| {
+            s.w_handoff_mid_segment
+        }),
+        ("ReachesHandoffNewAppendFailed", w_mid_seg, "HandoffNewAppendFailed", |_, s| {
+            s.w_handoff_new_append_failed
+        }),
+        ("ReachesHandoffCasCutoff", w_mid_seg, "HandoffCasCutoff", |_, s| s.w_handoff_cas_cutoff),
         (
             "ReachesWriterCrashRecovery",
             PeerWalModel { max_commits: 1, max_epochs: 2, max_crashes: 1, ..w_core },
