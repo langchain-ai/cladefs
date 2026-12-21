@@ -125,8 +125,10 @@ impl CommitStagedError {
     }
 }
 
-/// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` calls
-/// so retries cannot race on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk` across disks.
+/// RAII guard reserving a caller-named [`CellId`] across concurrent `CreateCell(cell != 0)` or
+/// handover calls so retries receive `EBUSY` instead of racing on `find_cell`,
+/// `removed_if_unmade_marked_on`, or `pick_disk` (or falsely reporting `EEXIST` for a cell not yet
+/// published on disk where `DropCell` returns `ENOENT`).
 pub(crate) struct CellReservation {
     pool: Arc<DiskPool>,
     cell: CellId,
@@ -563,14 +565,23 @@ impl DiskPool {
         Ok(final_path)
     }
 
-    /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` calls so retries
-    /// receive `EEXIST` instead of racing on `find_cell`, `removed_if_unmade_marked_on`, or `pick_disk`.
+    /// Reserves a caller-named `cell` against concurrent `CreateCell(cell != 0)` or handover calls
+    /// so retries receive `EBUSY` instead of racing on `find_cell`, `removed_if_unmade_marked_on`,
+    /// or `pick_disk`. Returns `EBUSY` (not `EEXIST`) so `EEXIST` / `AlreadyExists` strictly means
+    /// an on-disk cell directory exists in `DiskPool` — matching `DropCell` (`find_managed_cell`)
+    /// rather than answering `AlreadyExists` while `DropCell` answers `ENOENT`.
     pub(crate) fn reserve_cell(self: &Arc<Self>, cell: CellId) -> Result<CellReservation, Errno> {
         let mut inflight = self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if !inflight.insert(cell) {
-            return Err(Errno::EEXIST);
+            return Err(Errno::EBUSY);
         }
         Ok(CellReservation { pool: Arc::clone(self), cell })
+    }
+
+    /// Whether `cell` currently holds an active in-flight reservation in this pool.
+    #[cfg(test)]
+    pub(crate) fn is_cell_reserved(&self, cell: CellId) -> bool {
+        self.inflight.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(&cell)
     }
 
     /// Finds the host directory of `cell` across the disk pool, checking the in-memory index first

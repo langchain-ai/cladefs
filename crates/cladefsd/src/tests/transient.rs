@@ -1286,6 +1286,114 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     bucket.proxy.set_mode(Mode::Serve);
 }
 
+/// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
+/// a concurrent `CreateCell` for the same cell must receive `FailedPrecondition` (`Errno::EBUSY`),
+/// never `AlreadyExists` (`Errno::EEXIST`), because `DropCell` only sees published on-disk cells
+/// (`NotFound` / `Errno::ENOENT`). Once the first take publishes the cell, a duplicate `CreateCell`
+/// returns `AlreadyExists` and `DropCell` finds and removes it.
+#[test]
+fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let control_sock = dir.path().join("control.sock");
+    let grants_dir = dir.path().join("grants");
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[disk_root]).unwrap();
+    let listener = UnixListener::bind(&control_sock).unwrap();
+    let daemon_serve = Arc::clone(daemon);
+    let grants_serve = grants_dir.clone();
+    std::thread::spawn(move || {
+        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut client = runtime.block_on(connect_control(&control_sock));
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    runtime
+        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .unwrap();
+
+    let cell_id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    bucket.proxy.set_mode(Mode::Stall);
+    let take_req = CreateCellRequest {
+        capacity: 4 << 20,
+        token: Some(2),
+        tenant: created.tenant,
+        cell: created.cell,
+        kind: CellKind::Disk as i32,
+        ..Default::default()
+    };
+    let mut first_client = client.clone();
+    let first_req = take_req.clone();
+    let first_take = runtime.spawn(async move { first_client.create_cell(first_req).await });
+    eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+        daemon.disk_pool().is_some_and(|pool| pool.is_cell_reserved(cell_id))
+    });
+    assert!(
+        daemon.disk_pool().is_some_and(|pool| pool.is_cell_reserved(cell_id)),
+        "first TakeCell must hold pool.reserve_cell before the concurrent TakeCell runs"
+    );
+
+    // A concurrent TakeCell while the first holds `pool.reserve_cell` must report `EBUSY`
+    // (`FailedPrecondition`), never `AlreadyExists`, matching `DropCell`'s `NotFound` (`ENOENT`).
+    let second_err = runtime
+        .block_on(tokio::time::timeout(
+            Duration::from_secs(5),
+            client.create_cell(take_req.clone()),
+        ))
+        .expect("concurrent TakeCell must fail fast with EBUSY rather than stall")
+        .unwrap_err();
+    assert_eq!(
+        second_err.code(),
+        tonic::Code::FailedPrecondition,
+        "in-flight TakeCell must return FailedPrecondition (EBUSY), got {second_err:?}"
+    );
+    assert_eq!(
+        crate::control::errno(&second_err),
+        Some(cladefs_core::Errno::EBUSY),
+        "in-flight TakeCell errno must be EBUSY, got {second_err:?}"
+    );
+    let drop_err = runtime
+        .block_on(tokio::time::timeout(
+            Duration::from_secs(5),
+            client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }),
+        ))
+        .expect("DropCell of unpublished in-flight cell must answer promptly")
+        .unwrap_err();
+    assert_eq!(
+        drop_err.code(),
+        tonic::Code::NotFound,
+        "DropCell of unpublished in-flight cell must return NotFound, got {drop_err:?}"
+    );
+
+    // Unstall the bucket so the first take finishes publishing on disk.
+    bucket.proxy.set_mode(Mode::Serve);
+    runtime.block_on(first_take).unwrap().expect("first TakeCell must succeed once unstalled");
+
+    // Once published on disk, duplicate TakeCell returns AlreadyExists and DropCell removes it.
+    let dup_err = runtime.block_on(client.create_cell(take_req)).unwrap_err();
+    assert_eq!(
+        dup_err.code(),
+        tonic::Code::AlreadyExists,
+        "published cell duplicate TakeCell must return AlreadyExists, got {dup_err:?}"
+    );
+    runtime
+        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .expect("DropCell must succeed after TakeCell published the cell");
+}
+
 /// Board 14867 (hotbed review 266 #1451, review 264 #1447): when a closed-cell `SyncCell` client
 /// disconnects while waiting on a path hold, `calls_work` drops to 0 immediately while the
 /// drain-tracked background sync (`cleanup_work`) stays alive, acquires the hold once released,

@@ -84,7 +84,11 @@ option go_package = "github.com/semistrict/cladefs/go/cladefsd/v1;cladefsdv1";
 service Cladefsd {
   // Makes an empty cell: a new one; or one kept in the daemon's bucket, which the daemon
   // takes once it opens it (a VM on another host than the cell's). RESOURCE_EXHAUSTED (ENOMEM)
-  // while the host's memory is full: the VMs here need what is left (board 5662).
+  // while the host's memory is full: the VMs here need what is left (board 5662). For a take
+  // (`cell != 0`), ALREADY_EXISTS (EEXIST) means a published local copy exists on this host (call
+  // DropCell first); FAILED_PRECONDITION with EBUSY means another take or handover of this cell is
+  // currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
+  // by a later placement.
   rpc CreateCell(CreateCellRequest) returns (CreateCellResponse);
   // Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
   rpc ImportImage(ImportImageRequest) returns (ImportImageResponse);

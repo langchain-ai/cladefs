@@ -172,7 +172,11 @@ const (
 type CladefsdClient interface {
 	// Makes an empty cell: a new one; or one kept in the daemon's bucket, which the daemon
 	// takes once it opens it (a VM on another host than the cell's). RESOURCE_EXHAUSTED (ENOMEM)
-	// while the host's memory is full: the VMs here need what is left (board 5662).
+	// while the host's memory is full: the VMs here need what is left (board 5662). For a take
+	// (`cell != 0`), ALREADY_EXISTS (EEXIST) means a published local copy exists on this host (call
+	// DropCell first); FAILED_PRECONDITION with EBUSY means another take or handover of this cell is
+	// currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
+	// by a later placement.
 	CreateCell(ctx context.Context, in *CreateCellRequest, opts ...grpc.CallOption) (*CreateCellResponse, error)
 	// Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
 	ImportImage(ctx context.Context, in *ImportImageRequest, opts ...grpc.CallOption) (*ImportImageResponse, error)
@@ -1225,7 +1229,11 @@ func (c *cladefsdClient) VerifyDiskDax(ctx context.Context, in *VerifyDiskDaxReq
 type CladefsdServer interface {
 	// Makes an empty cell: a new one; or one kept in the daemon's bucket, which the daemon
 	// takes once it opens it (a VM on another host than the cell's). RESOURCE_EXHAUSTED (ENOMEM)
-	// while the host's memory is full: the VMs here need what is left (board 5662).
+	// while the host's memory is full: the VMs here need what is left (board 5662). For a take
+	// (`cell != 0`), ALREADY_EXISTS (EEXIST) means a published local copy exists on this host (call
+	// DropCell first); FAILED_PRECONDITION with EBUSY means another take or handover of this cell is
+	// currently in flight (retry), whereas FAILED_PRECONDITION with ESTALE means the token is fenced
+	// by a later placement.
 	CreateCell(context.Context, *CreateCellRequest) (*CreateCellResponse, error)
 	// Makes a cell holding an Fxfs filesystem of a container image: a base for VMs to fork.
 	ImportImage(context.Context, *ImportImageRequest) (*ImportImageResponse, error)

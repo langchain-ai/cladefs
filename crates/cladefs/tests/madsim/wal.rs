@@ -140,7 +140,11 @@ async fn take_wal_cell(
                 let _ = client.drop_cell(DropCellRequest { tenant: 0, cell }).await;
                 madsim::time::sleep(Duration::from_millis(100)).await;
             }
-            Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+            Err(status)
+                if status.code() == tonic::Code::FailedPrecondition
+                    && cladefs::cladefsd::control::errno(&status)
+                        != Some(cladefs::Errno::EBUSY) =>
+            {
                 return Err(status);
             }
             Err(status) => {
