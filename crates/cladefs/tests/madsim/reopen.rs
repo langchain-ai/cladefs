@@ -270,6 +270,129 @@ async fn stalled_cache_disk_does_not_stall_healthy_host_or_shard() {
     );
 }
 
+/// Board 19242: a JBOD shard that booted offline and ran `Shard::initialize()` before its
+/// superseding reconciliation failed with `EIO` is still `Offline` and not ready; `held().part_cache`
+/// must report that shard as `None` (not expose its raw pre-reconciliation walk), so `shadowed()`
+/// does not compare an unreconciled live shard against a fault-free shadow's reconciled opening.
+#[madsim::test]
+async fn part_cache_reopen_check_waits_for_shard_cold_recovery() {
+    let (bucket, faults, objects) = crate::world_of_objects();
+    faults.set(bucket_cell::faults::Odds::NONE);
+    let (nodes, roots) = crate::hosts_keeping(1, &bucket, KEPT);
+    let _ended = crate::Ended(nodes.iter().map(|node| node.id()).collect());
+    let host = nodes[0].id();
+    let world = World { host, root: roots[0].clone(), objects, faults };
+    let daemon = served(host, crate::STARTED_WITHIN).await.unwrap();
+
+    // Upload segments until shard 1 (`cache1`) caches at least one object.
+    let guest = world.guest().await.unwrap();
+    let cell_id = guest.open_new(1, CAPACITY).await.unwrap();
+    let cell = CellId { tenant: 1, id: cell_id };
+    let mut seq = 0u64;
+    let key_on_shard1 = loop {
+        let extent = ExtentId { cell: cell.id, sequence: seq };
+        seq += 1;
+        guest.write(extent, 0, &block_for(cell, seq)).await.unwrap();
+        guest.commit(Commit::Uploaded).await.unwrap();
+        let cache = daemon.held().part_cache.expect("part cache");
+        if let Some(key) = cache.shards[1].as_ref().and_then(|m| m.keys().next()).cloned() {
+            break key;
+        }
+        assert!(seq < 32, "expected at least one uploaded segment to land on shard 1");
+    };
+    guest.close();
+
+    // Sync `key_on_shard1` and its ancestor dirs on `cache1` so it survives the simulated power
+    // loss in `restart_host` and is actually walked by `Shard::initialize()` during recovery.
+    let cache1_parts = roots[0].join("cache1/part-cache/cladefs-parts");
+    let key_file = cache1_parts.join(&key_on_shard1);
+    let handle = madsim::runtime::Handle::current();
+    let node = handle.get_node(host).unwrap();
+    node.spawn(async move {
+        host_fs::blocking_async(move || {
+            host_fs::File::open(&key_file).unwrap().sync_all().unwrap();
+            let mut dir = key_file.parent();
+            while let Some(parent) = dir {
+                host_fs::sync_dir(parent).unwrap();
+                if parent == cache1_parts {
+                    break;
+                }
+                dir = parent.parent();
+            }
+        })
+        .await;
+    })
+    .await
+    .unwrap();
+
+    // Kill shard 1 and restart the host so shard 1 boots offline (`Uninitialized`).
+    let cache1 = roots[0].join("cache1");
+    host_fs::faults::kill_disk(host, &cache1);
+    crate::restart_host(host).await;
+    let daemon = served(host, crate::STARTED_WITHIN).await.unwrap();
+    let booted = daemon.held().part_cache.expect("part cache");
+    assert!(!booted.initialized[1], "dead shard 1 must start Uninitialized");
+    assert!(booted.shards[1].is_none());
+
+    // Place a superseding marker for `key_on_shard1` on shard 0 (as an adoption on shard 0 would
+    // while shard 1 was offline), then fault shard 0's `cladefs-superseding/` directory so shard 1's
+    // recovery probe initializes shard 1 from disk and fails reconciliation with EIO.
+    let sup0 = roots[0].join("part-cache/cladefs-superseding");
+    let marker_hex: String = key_on_shard1.bytes().map(|b| format!("{b:02x}")).collect();
+    let marker_path = sup0.join(&marker_hex);
+    let node = handle.get_node(host).unwrap();
+    node.spawn(async move {
+        host_fs::blocking_async(move || {
+            host_fs::create_dir_all(marker_path.parent().unwrap()).unwrap();
+            host_fs::write(&marker_path, b"").unwrap();
+        })
+        .await;
+    })
+    .await
+    .unwrap();
+    host_fs::faults::kill_disk(host, &sup0);
+    host_fs::faults::revive_disk(host, &cache1);
+
+    // Wait past one probe interval (5s) so shard 1 initializes from disk and fails reconciliation.
+    madsim::time::sleep(Duration::from_secs(6)).await;
+
+    // Heal shard 0's `cladefs-superseding/` so the shadow boots fault-free, then immediately run
+    // `shadowed()` before the next 5s probe interval completes shard 1's recovery.
+    host_fs::faults::revive_disk(host, &sup0);
+    let mid = daemon.held().part_cache.expect("part cache");
+    assert!(
+        mid.initialized[1],
+        "shard 1 must have completed Shard::initialize() and entered Reconciling: {mid:?}"
+    );
+    assert!(
+        mid.shards[1].is_none(),
+        "unreconciled shard 1 must stay None in held().part_cache: {mid:?}"
+    );
+    assert!(mid.bytes.is_none(), "part cache bytes must be None while shard 1 is recovering");
+    let found = shadowed(&world, 0, &BTreeMap::new()).await.unwrap();
+    assert!(found.is_empty(), "reopen check failed during shard 1 cold recovery: {found:#?}");
+
+    // Wait for the next probe to finish reconciliation and budget enforcement.
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let cache = daemon.held().part_cache.expect("part cache");
+        if cache.shards.iter().all(Option::is_some) && cache.bytes.is_some() {
+            assert!(
+                !cache.shards[1].as_ref().unwrap().contains_key(&key_on_shard1),
+                "reconciled shard 1 must have dropped superseded key {key_on_shard1}"
+            );
+            break;
+        }
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "shard 1 did not finish recovery within 30s: {cache:?}"
+        );
+        madsim::time::sleep(Duration::from_millis(250)).await;
+    }
+    let found = shadowed(&world, 1, &BTreeMap::new()).await.unwrap();
+    assert!(found.is_empty(), "reopen check failed after shard 1 recovered: {found:#?}");
+}
+
 /// Board 15049: a failed part-cache eviction (`Evicted::Punch` / `Evicted::Remove` EIO) restores
 /// parts or objects to memory (or queues pending removal) so nothing is left unaccounted on disk.
 #[test]
@@ -1384,10 +1507,23 @@ fn compare_caches(live: &Held, fresh: &Held) -> Vec<String> {
             ));
         }
     }
-    if let (Some(here), Some(there)) = (here.bytes, there.bytes)
-        && here + shared_block_bytes != there
-    {
-        found.push(format!("the part cache holds {here} bytes here, {there} on a fresh daemon"));
+    if let (Some(here_bytes), Some(there_bytes)) = (here.bytes, there.bytes) {
+        for (disk, (shard, &budget)) in here.shards.iter().zip(&here.budgets).enumerate() {
+            let Some(on_disk) = shard else { continue };
+            let shard_bytes: u64 =
+                on_disk.values().flat_map(|parts| parts.values()).map(|r| r.end - r.start).sum();
+            if shard_bytes > budget {
+                found.push(format!(
+                    "part cache disk {disk} holds {shard_bytes} bytes here, past its budget \
+                     {budget}"
+                ));
+            }
+        }
+        if here_bytes + shared_block_bytes != there_bytes {
+            found.push(format!(
+                "the part cache holds {here_bytes} bytes here, {there_bytes} on a fresh daemon"
+            ));
+        }
     }
     found
 }

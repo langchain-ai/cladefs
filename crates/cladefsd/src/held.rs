@@ -37,8 +37,9 @@ pub struct Held {
     pub open: BTreeSet<PathBuf>,
     /// What its part cache keeps, if it has one.
     pub part_cache: Option<bucket_cell::cache::Holdings>,
-    /// What its part cache kept as it opened, if it has one: what it found on the disk, before the
-    /// daemon's boot or work kept anything in it ([`bucket_cell::cache::Cache::opened_holdings`]).
+    /// What its part cache kept as it opened, if it has one: what it found on the disk after
+    /// dropping corrupt/superseded entries and before initial budget eviction or daemon boot work
+    /// ([`bucket_cell::cache::Cache::opened_holdings`]).
     pub part_cache_opened: Option<bucket_cell::cache::Holdings>,
     /// The cells' KEKs its KMS keeps, by cell and generation, in order: each its cell's head's.
     pub keks: Vec<(CellId, u32, Arc<Secret>)>,

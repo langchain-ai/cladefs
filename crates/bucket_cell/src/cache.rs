@@ -328,15 +328,22 @@ impl Cache {
                 shard.invalidate_all().await;
             }
         }
+        for (shard, &shard_budget) in cache.shards.iter().zip(&budgets) {
+            shard.budget.store(shard_budget, Ordering::Relaxed);
+        }
+        // Snapshot what the cache found on disk after dropping corrupt/superseded entries and
+        // before `set_budget` runs: `Files::found` (`SEEK_DATA`) counts unwritten/punched parts
+        // that share a 4 KiB block with a kept tail, which can push the walked total past a tight
+        // budget and make `set_budget` evict unrelated older parts (boards 19242, 19248).
+        #[cfg(madsim)]
+        let opened = cache.holdings();
         for (shard, shard_budget) in cache.shards.iter().zip(budgets) {
             if shard.is_initialized() {
                 shard.set_budget(shard_budget).await?;
-            } else {
-                shard.budget.store(shard_budget, Ordering::Relaxed);
             }
         }
         #[cfg(madsim)]
-        let cache = Self { opened: cache.holdings(), ..cache };
+        let cache = Self { opened, ..cache };
         Ok(cache)
     }
 
@@ -528,10 +535,10 @@ impl Cache {
 
     /// Post-probe recovery hook: if `at` just completed cold initialization from an offline boot,
     /// reconciles superseding markers across shards, invalidates unverified cold-walked entries if
-    /// any peer shard's markers could not be read (review 352 #2071), publishes `reconciled`
-    /// before enforcing its budget/governed limit (review 354 #2084), drains deferred forgets,
-    /// transitions shard `at` out of `Offline`, and settles processed markers (board 15150,
-    /// review 352 #2073).
+    /// any peer shard's markers could not be read (review 352 #2071), publishes
+    /// `ColdState::Budgeting` before enforcing its budget/governed limit (review 354 #2084),
+    /// drains deferred forgets, publishes `ColdState::Ready`, transitions shard `at` out of
+    /// `Offline`, and settles processed markers (board 15150, review 352 #2073, board 19242).
     async fn on_shard_recovered(&self, at: usize, initialized_now: bool) {
         self.on_shard_recovered_with_hook(at, initialized_now, || {}).await;
     }
@@ -552,25 +559,32 @@ impl Cache {
                     return;
                 }
             };
-            let any_peer_unscanned = self
-                .shards
-                .iter()
-                .enumerate()
-                .any(|(i, s)| i != at && (!s.is_initialized() || s.health.is_offline()));
-            if any_peer_unscanned {
-                self.shards[at].invalidate_all().await;
+            if self.shards[at].cold_state(Ordering::Acquire) < ColdState::Budgeting {
+                let any_peer_unscanned = self
+                    .shards
+                    .iter()
+                    .enumerate()
+                    .any(|(i, s)| i != at && (!s.is_initialized() || s.health.is_offline()));
+                if any_peer_unscanned {
+                    self.shards[at].invalidate_all().await;
+                }
+                // Publish `Budgeting` (`SeqCst`, making `is_reconciled() == true`) BEFORE
+                // `set_budget` while shard `at` is still `Offline`: paired with `SeqCst`
+                // `governed.store` -> `is_reconciled()` in `set_limit` / `set_limit_on`, no
+                // concurrent limit update can slip past recovery's budget pass (review 354 #2084).
+                self.shards[at].set_cold_state(ColdState::Budgeting, Ordering::SeqCst);
             }
-            // Publish `reconciled = true` (`SeqCst`) BEFORE `set_budget` while shard `at` is still
-            // `Offline`: paired with `SeqCst` `governed.store` -> `is_reconciled()` in
-            // `set_limit` / `set_limit_on`, no concurrent limit update can slip past recovery's
-            // budget pass (review 354 #2084).
-            self.shards[at].reconciled.store(true, Ordering::SeqCst);
             let budget = self.shards[at].budget.load(Ordering::Relaxed);
             if let Err(err) = self.shards[at].set_budget(budget).await {
+                // Keep the shard `Offline` in `ColdState::Budgeting` so the next probe retries
+                // budget eviction rather than exposing an over-budget shard as `Returning`
+                // (board 19242).
                 log::warn!("cladefs: applying budget after shard {at} recovery: {err}");
+                return;
             }
             after_budget();
             self.drain(at).await;
+            self.shards[at].set_cold_state(ColdState::Ready, Ordering::Release);
             self.shards[at].health.on_io_success();
             for key in processed {
                 self.settle_superseding(&key).await;
@@ -616,18 +630,21 @@ impl Cache {
         let limits = apportion(bytes, &weights);
         let mut total = 0u64;
         for (shard, limit) in self.shards.iter().zip(limits) {
-            // Store `governed` (`SeqCst`) BEFORE checking `is_reconciled()` (`SeqCst`), paired
-            // with `on_shard_recovered` storing `reconciled = true` BEFORE `set_budget`, so
-            // neither side can miss the handoff (review 353 #2077, review 354 #2084). For an
-            // initialized shard still awaiting reconciliation (eviction deferred), return its
-            // actual resident bytes retained now (review 355 #2091, review 356 #2102).
+            // Store `governed` (`SeqCst`) BEFORE reading `cold_state` (`SeqCst`), paired with
+            // `on_shard_recovered` storing `ColdState::Budgeting` (`SeqCst`) BEFORE `set_budget`,
+            // so neither side can miss the handoff (review 353 #2077, review 354 #2084, review
+            // 1581 #6571). For an initialized shard still awaiting reconciliation (eviction
+            // deferred), return its actual resident bytes retained now (review 355 #2091, review
+            // 356 #2102).
             shard.governed.store(limit, Ordering::SeqCst);
-            if shard.is_initialized() {
-                if shard.is_reconciled() {
+            match shard.cold_state(Ordering::SeqCst) {
+                ColdState::Budgeting | ColdState::Ready => {
                     total += shard.set_limit(limit).await?;
-                } else {
+                }
+                ColdState::Reconciling => {
                     total += shard.bytes();
                 }
+                ColdState::Uninitialized => {}
             }
         }
         Ok(total)
@@ -643,11 +660,8 @@ impl Cache {
         bytes: u64,
         disk_size: u64,
     ) -> io::Result<Option<u64>> {
-        let matching: Vec<&Shard> = self
-            .shards
-            .iter()
-            .filter(|s| s.is_initialized() && Arc::ptr_eq(&s.files.disk(), disk))
-            .collect();
+        let matching: Vec<&Shard> =
+            self.shards.iter().filter(|s| Arc::ptr_eq(&s.files.disk(), disk)).collect();
         if matching.is_empty() {
             return Ok(None);
         }
@@ -1255,18 +1269,22 @@ impl Cache {
     }
 
     /// cladefs: what each shard keeps that an opening of its directory finds again (board 15001):
-    /// `None` for a shard that booted offline and has not initialized yet, else its objects' keys
+    /// `None` for a shard that booted offline and has not finished cold recovery yet
+    /// (`Uninitialized`, `Reconciling`, or `Budgeting`; board 19242), else its objects' keys
     /// with the parts of each it keeps (`TAIL` among them) and each part's byte range in its file;
     /// but no part being written or punched, nor an object forgotten or being removed, which no
-    /// opening finds as kept. With the bytes they hold, none while any shard is uninitialized, has
+    /// opening finds as kept. With the bytes they hold, none while any shard is not ready, has
     /// pending forgets, or has a part/object busy. Not where in their order of use each is, which
     /// an opening has from their files' times.
     #[cfg(madsim)]
     pub fn holdings(&self) -> Holdings {
         let mut busy = false;
+        let initialized: Vec<bool> = self.shards.iter().map(Shard::is_initialized).collect();
+        let budgets: Vec<u64> =
+            self.shards.iter().map(|shard| shard.budget.load(Ordering::Relaxed)).collect();
         let shards = (self.shards.iter())
             .map(|shard| {
-                if !shard.is_initialized() {
+                if !shard.is_ready() {
                     busy = true;
                     return None;
                 }
@@ -1295,14 +1313,14 @@ impl Cache {
             })
             .collect();
         let bytes = (!busy).then(|| self.bytes());
-        Holdings { shards, bytes }
+        Holdings { shards, initialized, budgets, bytes }
     }
 
     /// cladefs: what it kept as it opened ([`Cache::holdings`]): what it found on its disks, those
-    /// failing their checks or superseded removed, then evicted as far as its budget needs, before
-    /// it read, fetched or adopted anything. What a fresh daemon's cache finds of what an earlier
-    /// one left, whatever the daemon's boot then keeps in it (an upload it goes on with adopting
-    /// segments the bucket already holds, evicting others).
+    /// failing their checks or superseded removed, before initial `set_budget` eviction and before
+    /// it read, fetched or adopted anything (boards 19027, 19242). What a fresh daemon's cache
+    /// finds of what an earlier one left, whatever `set_budget` (on `SEEK_DATA` shared-block
+    /// inflation) or the daemon's boot then evicts or adopts.
     #[cfg(madsim)]
     pub fn opened_holdings(&self) -> &Holdings {
         &self.opened
@@ -1310,11 +1328,14 @@ impl Cache {
 }
 
 /// cladefs: what a cache keeps ([`Cache::holdings`]): of each shard, in order, `None` while booted
-/// offline and uninitialized, else the parts of each object kept with their byte ranges, by its
-/// key; and the bytes they hold, if no shard is uninitialized or busy.
+/// offline and not yet finished cold recovery, else the parts of each object kept with their byte
+/// ranges, by its key; whether each shard has walked its disk (`is_initialized`); each shard's
+/// configured budget; and the bytes they hold, if no shard is recovering or busy.
 #[cfg(madsim)]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Holdings {
     pub shards: Vec<Option<BTreeMap<String, BTreeMap<u64, Range<u64>>>>>,
+    pub initialized: Vec<bool>,
+    pub budgets: Vec<u64>,
     pub bytes: Option<u64>,
 }

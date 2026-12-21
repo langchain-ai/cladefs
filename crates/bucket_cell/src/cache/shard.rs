@@ -6,6 +6,41 @@
 
 use super::*;
 
+/// Cold-startup recovery stage of a [`Shard`]: monotonic progression for a shard that booted
+/// offline (board 15027, board 15150, review 354 #2084, board 19242). A shard opened healthy at
+/// startup enters [`ColdState::Ready`] directly; a shard that boots offline advances through
+/// `Uninitialized -> Reconciling -> Budgeting -> Ready` while staying `Offline` until both
+/// superseding reconciliation and initial budget enforcement succeed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(super) enum ColdState {
+    /// Booted offline: disk has not been locked, walked, or registered yet.
+    Uninitialized = 0,
+    /// `Shard::initialize` walked the disk into `kept`, but superseding reconciliation and
+    /// initial budget enforcement have not completed yet (`set_limit` defers eviction).
+    Reconciling = 1,
+    /// Superseding reconciliation (and any unscanned-peer invalidation) succeeded; initial
+    /// `set_budget` is in progress or awaiting retry after I/O error. Published with `SeqCst`
+    /// before `set_budget` as the Dekker barrier paired with `set_limit` / `set_limit_on`'s
+    /// `SeqCst` `governed.store` (review 354 #2084).
+    Budgeting = 2,
+    /// Cold initialization, superseding reconciliation, initial `set_budget`, and initial drain
+    /// are all complete. Normal runtime health transitions apply and `holdings()` exposes the
+    /// shard's index.
+    Ready = 3,
+}
+
+impl ColdState {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            0 => Self::Uninitialized,
+            1 => Self::Reconciling,
+            2 => Self::Budgeting,
+            _ => Self::Ready,
+        }
+    }
+}
+
 /// One disk shard of a [`Cache`]: its own directory, [`HostDisk`], sparse files, in-memory LRU
 /// index, persistent disk ID, and runtime health state.
 #[derive(Debug)]
@@ -19,13 +54,9 @@ pub(super) struct Shard {
     /// Persistent random non-zero ID stored in `<root>/.disk-id`, keeping rendezvous hashing
     /// stable even if configured paths are reordered (`0` until an offline-at-boot shard initializes).
     pub(super) disk_id: AtomicU64,
-    /// Whether this shard has completed one-time on-disk initialization (locking, `.disk-id`,
-    /// wiping `cladefs-versions/`, walking `cladefs-parts/`). False only for a JBOD shard whose
-    /// disk was dead at daemon boot (board 15027), until a health probe initializes it.
-    pub(super) initialized: AtomicBool,
-    /// Whether a shard that booted offline has completed post-initialization superseding
-    /// reconciliation before being exposed to reads (board 15150).
-    pub(super) reconciled: AtomicBool,
+    /// Monotonic [`ColdState`] governing offline-at-boot initialization, superseding
+    /// reconciliation, and initial budget enforcement before the shard leaves `Offline`.
+    pub(super) cold_state: AtomicU8,
     /// Last sampled filesystem size in bytes, used as placement weight for heterogeneous JBOD.
     pub(super) disk_size: AtomicU64,
     /// The most it keeps, its budget, if it has one.
@@ -91,8 +122,7 @@ impl Shard {
             root: dir.to_owned(),
             files,
             disk_id: AtomicU64::new(disk_id),
-            initialized: AtomicBool::new(true),
-            reconciled: AtomicBool::new(true),
+            cold_state: AtomicU8::new(ColdState::Ready as u8),
             disk_size: AtomicU64::new(sample_size),
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
@@ -123,8 +153,7 @@ impl Shard {
             root: dir.to_owned(),
             files,
             disk_id: AtomicU64::new(0),
-            initialized: AtomicBool::new(false),
-            reconciled: AtomicBool::new(false),
+            cold_state: AtomicU8::new(ColdState::Uninitialized as u8),
             disk_size: AtomicU64::new(1),
             budget: AtomicU64::new(budget),
             governed: AtomicU64::new(u64::MAX),
@@ -139,12 +168,24 @@ impl Shard {
         }
     }
 
+    pub(super) fn cold_state(&self, order: Ordering) -> ColdState {
+        ColdState::from_u8(self.cold_state.load(order))
+    }
+
+    pub(super) fn set_cold_state(&self, state: ColdState, order: Ordering) {
+        self.cold_state.store(state as u8, order);
+    }
+
     pub(super) fn is_initialized(&self) -> bool {
-        self.initialized.load(Ordering::Acquire)
+        self.cold_state(Ordering::Acquire) >= ColdState::Reconciling
     }
 
     pub(super) fn is_reconciled(&self) -> bool {
-        self.reconciled.load(Ordering::SeqCst)
+        self.cold_state(Ordering::SeqCst) >= ColdState::Budgeting
+    }
+
+    pub(super) fn is_ready(&self) -> bool {
+        self.cold_state(Ordering::Acquire) == ColdState::Ready
     }
 
     pub(super) fn disk_id(&self) -> u64 {
@@ -201,7 +242,7 @@ impl Shard {
                 kept.drop_for_supersede(key);
                 kept.removing.insert(key.clone());
             }
-            self.initialized.store(true, Ordering::Release);
+            self.set_cold_state(ColdState::Reconciling, Ordering::Release);
         }
         log::info!(
             "cladefs: initialized previously offline part cache shard {}",
@@ -283,7 +324,7 @@ impl Shard {
             if !self.is_initialized() {
                 return self.initialize().await;
             }
-            Ok(!self.reconciled.load(Ordering::Acquire))
+            Ok(!self.is_ready())
         }
         .await;
         match res {

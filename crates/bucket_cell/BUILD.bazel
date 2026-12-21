@@ -183,6 +183,7 @@ cladefs_rust_test(
     name = "madsim_test",
     srcs = ["tests/madsim.rs"],
     aliases = _ALIASES,
+    args = ["--test-threads=1"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     tags = ["madsim"],
     target_compatible_with = select({
