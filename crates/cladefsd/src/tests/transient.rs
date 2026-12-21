@@ -1349,10 +1349,9 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
     // A concurrent TakeCell while the first holds `pool.reserve_cell` must report `EBUSY`
     // (`FailedPrecondition`), never `AlreadyExists`, matching `DropCell`'s `NotFound` (`ENOENT`).
     let second_err = runtime
-        .block_on(tokio::time::timeout(
-            Duration::from_secs(5),
-            client.create_cell(take_req.clone()),
-        ))
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), client.create_cell(take_req.clone())).await
+        })
         .expect("concurrent TakeCell must fail fast with EBUSY rather than stall")
         .unwrap_err();
     assert_eq!(
@@ -1366,10 +1365,13 @@ fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
         "in-flight TakeCell errno must be EBUSY, got {second_err:?}"
     );
     let drop_err = runtime
-        .block_on(tokio::time::timeout(
-            Duration::from_secs(5),
-            client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }),
-        ))
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }),
+            )
+            .await
+        })
         .expect("DropCell of unpublished in-flight cell must answer promptly")
         .unwrap_err();
     assert_eq!(
