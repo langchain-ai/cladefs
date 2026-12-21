@@ -493,7 +493,10 @@ impl Client {
                 || self.pmem_window_bytes.load(Ordering::Relaxed),
                 |stage| stage.size(),
             );
-            let blocks = size / cladefs_core::dax::map_unit();
+            let blocks = cladefs_core::protocol::max_window_mappings_for(
+                size,
+                cladefs_core::dax::map_unit(),
+            );
             let per_block = MAPPING_BYTES.max(2 * size_of::<crate::wire::StageAnewEntry>() as u64);
             blocks * per_block
         };

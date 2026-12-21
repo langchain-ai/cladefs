@@ -99,21 +99,21 @@ impl WindowSlot {
         offset: u64,
         len: u64,
         kind: WindowChangeKind,
-        apply: impl FnOnce(&mut Dax, u64, u64),
+        apply: impl FnOnce(&mut Dax, u64, u64) -> Result<()>,
     ) -> Result<()> {
         match self.owner {
             Owner::Open => {
                 let mut dax = self.dax.lock(halt)?;
                 let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
                 dax.check_range(offset, len)?;
+                apply(dax, offset, len)?;
                 self.changes.lock(halt)?.record(offset, len, kind);
-                apply(dax, offset, len);
             }
             Owner::ReadOnly => {
                 self.check_range(halt, offset, len)?;
                 let mut dax = self.dax.lock(halt)?;
                 let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
-                apply(dax, offset, len);
+                apply(dax, offset, len)?;
                 self.changes.lock(halt)?.record(offset, len, kind);
             }
         }

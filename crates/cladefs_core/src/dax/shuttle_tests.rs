@@ -28,7 +28,7 @@ fn faults_wait_for_the_pager() {
     let ps = page_size();
     let pager = TestSource::paged(2);
     let (dax, window) = Dax::new(2 * ps, None).unwrap();
-    dax.window.map(0, &pager.source(), 0, 2 * ps);
+    dax.window.map(0, &pager.source(), 0, 2 * ps).unwrap();
     let faults: Vec<_> = (0..2)
         .map(|page| {
             let window = window.clone();
@@ -237,7 +237,7 @@ fn access<G: Guest>(guest: &G, offset: u64, kind: Access) -> Option<u8> {
 pub(super) fn writes_race_frees<G: Guest>(mut dax: Dax, guest: Arc<G>) {
     let ps = page_size();
     let sealed = TestSource::filled(2, SEALED);
-    dax.map(0, &sealed.source(), 0, 2 * ps);
+    dax.map(0, &sealed.source(), 0, 2 * ps).unwrap();
     let mut extent = Vec::new();
     sealed.each_present(0..2, &mut |present| extent.push(guest.place(present.at)));
 

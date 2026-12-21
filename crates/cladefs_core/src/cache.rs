@@ -3049,10 +3049,15 @@ impl Source for CachedExtent {
 struct Zeros(PartSlab);
 
 impl Source for Zeros {
-    fn each_present(&self, pages: Range<u64>, found: &mut dyn FnMut(Present<'_>)) {
-        for page in pages {
-            found(Present { page, count: 1, at: self.0.location(), slab: None });
-        }
+    fn each_present(&self, _pages: Range<u64>, _found: &mut dyn FnMut(Present<'_>)) {
+        // Zeros is backed by a single physical zero page repeated virtually across an arbitrary
+        // window span (up to MAX_WINDOW). Enumerating per-page callbacks here would amplify a
+        // single 48-byte MAP of zeros into up to 134M StagedRuns and STAGE_MAPs (board 19254).
+        // Zero pages are resolved on demand in `Window::resolve` via `repeated_page()`.
+    }
+
+    fn repeated_page(&self) -> Option<PhysLocation> {
+        Some(self.0.location())
     }
 
     fn bring_in(self: Arc<Self>, _page: u64) -> BoxFuture<'static, Result<bool>> {
@@ -3158,7 +3163,7 @@ mod shuttle_tests {
             Arc::new(CachedExtent::new(ArenaId::DEFAULT, extent, Box::new(Numbered), 3 * part));
         let source: Arc<dyn Source> = cached.clone();
         let (mut dax, window) = Dax::new(3 * part, Some(stage.clone())).unwrap();
-        dax.map(0, &source, 0, 3 * part);
+        dax.map(0, &source, 0, 3 * part).unwrap();
         for at in [0, part] {
             future::block_on(window.fault(at, Access::Read)).unwrap();
         }
@@ -3176,7 +3181,7 @@ mod shuttle_tests {
         });
         let remapped = source.clone();
         let map = thread::spawn(move || {
-            dax.map(part, &remapped, part, part);
+            dax.map(part, &remapped, part, part).unwrap();
             dax
         });
         for evictor in evictors {
@@ -3185,7 +3190,7 @@ mod shuttle_tests {
         fault.join().unwrap();
         let mut dax = map.join().unwrap();
         assert_eq!(cached.windows_held(), 1);
-        dax.unmap(0, 3 * part);
+        dax.unmap(0, 3 * part).unwrap();
         cached.evict();
         drop((dax, window));
         STAGE.lock().unwrap().take();
@@ -3274,7 +3279,7 @@ mod shuttle_tests {
         let from_source: Arc<dyn Source> = from.clone();
         let to_source: Arc<dyn Source> = to.clone();
         let (mut dax, window) = Dax::new(part, Some(stage.clone())).unwrap();
-        dax.map(0, &from_source, 0, part);
+        dax.map(0, &from_source, 0, part).unwrap();
         future::block_on(window.fault(0, Access::Read)).unwrap();
         // As `ExtentCache::cache_now` rebinds them: each window the old source knows of.
         let rebinding = from.windows();
@@ -3294,7 +3299,7 @@ mod shuttle_tests {
         fault.join().unwrap();
         evict.join().unwrap();
         assert_eq!((from.windows_held(), to.windows_held()), (0, 1));
-        dax.unmap(0, part);
+        dax.unmap(0, part).unwrap();
         to.evict();
         from.evict();
         drop((dax, window));
@@ -3327,7 +3332,7 @@ mod shuttle_tests {
         let (mut dax, window) = Dax::new(6 * part, Some(stage.clone())).unwrap();
         for (i, ext) in extents.iter().enumerate() {
             let source: Arc<dyn Source> = ext.clone();
-            dax.map(i as u64 * 2 * part, &source, 0, 2 * part);
+            dax.map(i as u64 * 2 * part, &source, 0, 2 * part).unwrap();
         }
         // Fault part 0 of extents 0 and 1 so EvictionIndex is populated before racing.
         future::block_on(window.fault(0, Access::Read)).unwrap();
@@ -3358,8 +3363,8 @@ mod shuttle_tests {
         });
         let ext2: Arc<dyn Source> = extents[2].clone();
         let mapper = thread::spawn(move || {
-            dax.unmap(0, 2 * part);
-            dax.map(4 * part, &ext2, 0, 2 * part);
+            dax.unmap(0, 2 * part).unwrap();
+            dax.map(4 * part, &ext2, 0, 2 * part).unwrap();
             dax
         });
 
@@ -3373,7 +3378,7 @@ mod shuttle_tests {
         for (i, ext) in extents.iter().enumerate() {
             assert_eq!(ext.held(), 0, "extent {i} still held pages after full evict_least_used");
         }
-        dax.unmap(0, 6 * part);
+        dax.unmap(0, 6 * part).unwrap();
         drop((dax, window, extents));
         STAGE.lock().unwrap().take();
     }

@@ -32,9 +32,28 @@ pub const MAX_MANY_DATA: usize = 64 << 10;
 /// The most bytes a VM process's DAX window has (TASK-150.3).
 pub const MAX_WINDOW: u64 = 512 << 30;
 
+/// The most logical mappings a single DAX window holds at once (board 19254): bounds
+/// `WindowState::mappings`, `MAPPINGS` replies (48 MiB at most), and per-connection credit even on
+/// a [`MAX_WINDOW`] (512 GiB) window.
+pub const MAX_WINDOW_MAPPINGS: usize = 1 << 20;
+
+/// The most staged host-page runs a single DAX window tracks at once in `WindowState::ptes`
+/// (board 19254): bounds per-window PTE tracking memory while staying well above OS VMA limits.
+pub const MAX_WINDOW_STAGED_RUNS: usize = 1 << 20;
+
 /// What every range of a window is whole multiples of: a block, the least any window maps
 /// (`dax::map_unit`).
 pub const WINDOW_UNIT: u64 = OpenCell::BLOCK_SIZE as u64;
+
+/// Maximum number of logical mappings a window of `size` bytes with `unit`-byte mapping
+/// granularity can hold: at most one per unit, capped at [`MAX_WINDOW_MAPPINGS`].
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+pub fn max_window_mappings_for(size: u64, unit: u64) -> u64 {
+    let Some(blocks) = size.checked_div(unit) else {
+        return 0;
+    };
+    blocks.min(MAX_WINDOW_MAPPINGS as u64)
+}
 
 // Shared doc-4 wire flags: the daemon's wire uses virtio's exact bit positions for every flag
 // both protocols share (TASK-474).

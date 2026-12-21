@@ -141,9 +141,12 @@ const WAIT: Duration = Duration::from_secs(60);
 
 /// What the daemon holds at most of what a VM process with a window of `window` bytes keeps in
 /// flight, as the protocol bounds it: its requests' stream data, what it queued for it besides,
-/// and as many mappings as a reply to `MAPPINGS` holds of its window (TASK-79.16, TASK-79.43).
+/// and as many mappings as a reply to `MAPPINGS` holds of its window (TASK-79.16, TASK-79.43,
+/// board 19254).
 fn credit(window: u64) -> u64 {
-    MAX_STREAM_BYTES + QUEUED_CREDIT + window / cladefs_core::dax::map_unit() * MAPPING_BYTES
+    let blocks =
+        cladefs_core::protocol::max_window_mappings_for(window, cladefs_core::dax::map_unit());
+    MAX_STREAM_BYTES + QUEUED_CREDIT + blocks * MAPPING_BYTES
 }
 
 /// A word of a message mallory says: as it is, or naming a cell, as the case has it.
@@ -3234,6 +3237,134 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
         assert_eq!(mappings.header.status, 0, "{whose} mappings");
         let mappings = crate::codec::mappings(&mappings.payload).unwrap();
         assert_eq!(mappings, mapped, "{whose} window's mappings");
+    }
+}
+
+/// Board 19254: mapping up to `MAX_WINDOW` (512 GiB) of zeros — directly or as the zero tail of
+/// a short sealed extent — on either a read-only cell or a writable cell must stay O(1) in heap
+/// and time instead of expanding into 134M `StagedRun`s and `STAGE_MAP`s, and a 512 GiB window's
+/// credit stays bounded by `MAX_WINDOW_MAPPINGS`.
+#[test]
+fn huge_window_zero_maps_stay_bounded_on_read_only_and_writable_cells() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cells, socket, _mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let ps = page_size();
+    assert!(
+        credit(MAX_WINDOW) <= 512 << 20,
+        "512 GiB window credit must be bounded by MAX_WINDOW_MAPPINGS, got {} MiB",
+        credit(MAX_WINDOW) >> 20
+    );
+
+    let (sqlite, sqlite_version) = {
+        let stream = UnixStream::connect(&socket).unwrap();
+        let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
+        let client = CellClient::over(stream, &cells.join("sqlite"), opening).unwrap();
+        let extent = ExtentId { cell: client.cell(), sequence: 1 };
+        write(&client, extent, 0, &vec![0x6d; 2 * ps as usize]).unwrap();
+        client.commit(None).unwrap();
+        let cell = client.cell();
+        drop(client);
+        let version = control(crate::cells::make_version(
+            crate::Daemon::process(),
+            cells.join("sqlite"),
+            None,
+        ))
+        .unwrap();
+        (cell, version)
+    };
+    let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
+    let opened = [
+        (
+            "a read-only cell's",
+            super::raw_opening_version(
+                &socket,
+                &read_only,
+                OPEN_SQLITE | OPEN_READ_ONLY,
+                0,
+                sqlite_version,
+            ),
+            false,
+        ),
+        ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
+    ];
+
+    for (whose, (sender, mut receiver, _stream, cell), copying) in opened {
+        let mut id = 1;
+        let mut call = |header: Header, payload: &[u8]| {
+            id += 1;
+            super::call(&sender, &mut receiver, Header { id, ..header }, payload)
+        };
+        if copying {
+            let written = Header::new(WRITE, 0).with_body(&WriteBody {
+                cell,
+                sequence: 1,
+                data_len: 2 * ps,
+                ..Default::default()
+            });
+            assert_eq!(call(written, &vec![0x5a; 2 * ps as usize]).header.status, 0);
+            assert_eq!(
+                call(Header::new(COMMIT, 0).with_flags(COMMIT_UPLOADED), &[]).header.status,
+                0
+            );
+        }
+        let flags = if copying { WINDOW_COPYING } else { 0 };
+        let window = Header::new(WINDOW, 0)
+            .with_body(&WindowBody { size: MAX_WINDOW, budget: 0 })
+            .with_flags(flags);
+        assert_eq!(call(window, &[]).header.status, 0, "{whose} 512 GiB window");
+
+        let extent = cladefs_core::MappingContents::Extent {
+            extent: ExtentId { cell, sequence: 1 },
+            offset: 0,
+        };
+        let mapping = |window_offset, len, contents| cladefs_core::WindowMapping {
+            window_offset,
+            len,
+            contents,
+        };
+        let peak = peak_while(|| {
+            // 1. Direct 512 GiB Zeros MAP.
+            let zeros = [mapping(0, MAX_WINDOW, cladefs_core::MappingContents::Zeros)];
+            assert_eq!(
+                call(Header::new(MAP, 0), &crate::codec::mappings_payload(&zeros)).header.status,
+                0,
+                "{whose} 512 GiB Zeros MAP"
+            );
+            // 2. Single 512 GiB Extent MAP whose tail past the 2-page extent is ~512 GiB of zeros.
+            let ext_tail = [mapping(0, MAX_WINDOW, extent)];
+            assert_eq!(
+                call(Header::new(MAP, 0), &crate::codec::mappings_payload(&ext_tail)).header.status,
+                0,
+                "{whose} 512 GiB extent+zeros MAP"
+            );
+            // 3. Multi-entry MAP matching Hunt case 693 / writable repro.
+            let batch = [
+                mapping(160 << 10, 44 << 10, cladefs_core::MappingContents::Zeros),
+                mapping(0, MAX_WINDOW, extent),
+                mapping(512 << 10, 32 << 10, cladefs_core::MappingContents::Zeros),
+            ];
+            assert_eq!(
+                call(Header::new(MAP, 0), &crate::codec::mappings_payload(&batch)).header.status,
+                0,
+                "{whose} multi-entry 512 GiB MAP"
+            );
+            // Demand-fault both the extent prefix and zero tail (start and end of the 512 GiB window).
+            for at in [0, 2 * ps, 3 * ps, MAX_WINDOW - ps] {
+                let fault = Header::new(FAULT, 0).with_body(&FaultBody { offset: at });
+                assert_eq!(call(fault, &[]).header.status, 0, "{whose} FAULT at {at:#x}");
+            }
+            let reply = call(Header::new(MAPPINGS, 0), &[]);
+            assert_eq!(reply.header.status, 0, "{whose} MAPPINGS");
+            let listed = crate::codec::mappings(&reply.payload).unwrap();
+            assert_eq!(listed.len(), 4, "{whose} expected 4 logical mappings: {listed:?}");
+        });
+        assert!(
+            peak <= SLACK,
+            "{whose} 512 GiB zero MAP held {} MiB (bound {} MiB)",
+            peak >> 20,
+            SLACK >> 20
+        );
     }
 }
 

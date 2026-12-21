@@ -409,11 +409,14 @@ impl Peer {
         MAX_STREAM_BYTES + QUEUED_CREDIT + self.mappings.load(Ordering::Acquire)
     }
 
-    /// Its window is of `size` bytes, whose mappings, a logical block each at most, a reply to
-    /// `MAPPINGS` holds (TASK-79.43).
+    /// Its window is of `size` bytes, whose mappings — a logical block each, capped at
+    /// [`cladefs_core::protocol::MAX_WINDOW_MAPPINGS`] — a reply to `MAPPINGS` holds (TASK-79.43,
+    /// board 19254).
     pub(super) fn set_window(&self, size: u64) {
         assert!(size <= MAX_WINDOW, "a window past the most the daemon gives credit for");
-        let mappings = size / cladefs_core::dax::map_unit() * MAPPING_BYTES;
+        let blocks =
+            cladefs_core::protocol::max_window_mappings_for(size, cladefs_core::dax::map_unit());
+        let mappings = blocks * MAPPING_BYTES;
         self.mappings.store(mappings, Ordering::Release);
     }
 
