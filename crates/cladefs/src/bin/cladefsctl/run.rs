@@ -8,8 +8,8 @@ use super::exports::{mount_9p, mount_nfs};
 use super::parse::{Command, HeadroomArg, Protocol};
 use super::render::{
     Stat, buckets_lines, counters_json, disk_json, ephemeral_hosts_lines, forgotten_lines,
-    formats_lines, migrate_lines, print_exports, print_value, print_versions, reloaded_lines,
-    stat_json, stats_json,
+    formats_lines, print_exports, print_value, print_versions, reloaded_lines, stat_json,
+    stats_json, sweep_storage_lines,
 };
 use anyhow::{Context as _, bail};
 use std::path::Path;
@@ -151,17 +151,6 @@ impl Command {
                 } else {
                     println!("{cell}");
                 }
-            }
-            Self::Fork { src, target_tenant, .. } => {
-                let cell = src;
-                let request = ForkCellRequest {
-                    tenant: cell.tenant,
-                    cell: cell.id,
-                    target_tenant,
-                    ..Default::default()
-                };
-                let made = call!(format!("forking cell {cell}"), fork_cell, request);
-                println!("{}", cladefs::CellId { tenant: made.tenant, id: made.cell });
             }
             Self::Version { target } => {
                 let cell = target;
@@ -547,43 +536,6 @@ impl Command {
                 );
                 print!("{}", ephemeral_hosts_lines(&listed.hosts));
             }
-            Self::MountDisk { target: cell, version } => {
-                let request = MountDiskRequest { tenant: cell.tenant, cell: cell.id, version };
-                let mounted = call!(
-                    format!("mounting version {version:x} of cell {cell}"),
-                    mount_disk,
-                    request
-                );
-                println!("{} {}", mounted.device, mounted.size);
-            }
-            Self::UnmountDisk { target: cell, version, force } => {
-                let request =
-                    UnmountDiskRequest { tenant: cell.tenant, cell: cell.id, version, force };
-                call!(
-                    format!("unmounting version {version:x} of cell {cell}"),
-                    unmount_disk,
-                    request
-                );
-            }
-            Self::MountedDisks => {
-                let listed = call!(
-                    "listing the mounted disks",
-                    list_mounted_disks,
-                    ListMountedDisksRequest {}
-                );
-                for disk in listed.disks {
-                    let cell = cladefs::CellId { tenant: disk.tenant, id: disk.cell };
-                    println!(
-                        "{cell} {:x} {} {} reads={} bytes_read={} errors={}",
-                        disk.version,
-                        disk.device,
-                        disk.size,
-                        disk.reads,
-                        disk.bytes_read,
-                        disk.errors
-                    );
-                }
-            }
             Self::Serve { protocol, target: cell, version, read_only, listen_addr } => {
                 macro_rules! serve {
                     ($label:literal, $method:ident, $request:ident) => {{
@@ -649,12 +601,11 @@ impl Command {
             },
             Self::Mount { .. } => unreachable!("handled above"),
             Self::FormatBucket { .. }
-            | Self::AddBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
             | Self::Ratchet { .. }
-            | Self::MigrateToStates { .. } => unreachable!("served above"),
+            | Self::SweepStorage { .. } => unreachable!("served above"),
         }
         Ok(())
     }
@@ -664,12 +615,11 @@ impl Command {
         matches!(
             self,
             Self::FormatBucket { .. }
-                | Self::AddBucket { .. }
                 | Self::Buckets { .. }
                 | Self::DeclareWalLost { .. }
                 | Self::Formats { .. }
                 | Self::Ratchet { .. }
-                | Self::MigrateToStates { .. }
+                | Self::SweepStorage { .. }
                 | Self::ShredTenant { bucket: Some(_), .. }
                 | Self::ShredCell { bucket: Some(_), .. }
                 | Self::SetPeers { bucket: Some(_), .. }
@@ -690,19 +640,6 @@ impl Command {
                 )
                 .map_err(printable);
                 println!("{}", identity.with_context(|| format!("formatting {url}"))?.number);
-            }
-            Self::AddBucket { root, url, details } => {
-                let identity = cladefs::bucket::add_bucket_on(
-                    cladefs::Host::process(),
-                    &root,
-                    &url,
-                    details,
-                    true,
-                )
-                .map_err(printable);
-                let added =
-                    identity.with_context(|| format!("adding {url} to {root}'s buckets"))?;
-                println!("{}", added.number);
             }
             Self::Buckets { url } => {
                 let registry = cladefs::bucket::bucket_registry(&url).map_err(printable);
@@ -741,11 +678,29 @@ impl Command {
                 print!("{}", formats_lines(gates));
                 println!("changed {}", u8::from(changed));
             }
-            Self::MigrateToStates { url, options } => {
-                let report = cladefs::bucket::migrate_bucket_to_states(&url, options)
-                    .map_err(printable)
-                    .with_context(|| format!("migrating {url} to layout 39+"))?;
-                print!("{}", migrate_lines(&report));
+            Self::SweepStorage { url, dry_run, concurrency, settle_secs, shrink, json } => {
+                let options = bucket_cell::upgrade::Options {
+                    dry_run,
+                    concurrency,
+                    settle_wait: std::time::Duration::from_secs(settle_secs),
+                    shrink,
+                };
+                let report =
+                    cladefs::bucket::sweep_storage_on(cladefs::Host::process(), &url, options)
+                        .map_err(printable)
+                        .with_context(|| format!("sweeping storage versions in {url}"))?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                } else {
+                    print!("{}", sweep_storage_lines(&report));
+                }
+                if !dry_run && (!report.failed.is_empty() || !report.unknown_keys.is_empty()) {
+                    bail!(
+                        "sweep-storage completed with {} failed object(s) and {} unknown key(s)",
+                        report.failed.len(),
+                        report.unknown_keys.len()
+                    );
+                }
             }
             Self::ShredTenant { bucket: Some(url), tenant } => {
                 let destroyed =
@@ -813,9 +768,6 @@ impl Command {
             Self::DecommissionHost { .. } | Self::EphemeralHosts => {
                 "decommissioning hosts, and listing them, are"
             }
-            Self::MountDisk { .. } | Self::UnmountDisk { .. } | Self::MountedDisks => {
-                "mounted disks are"
-            }
             Self::Serve { protocol, .. }
             | Self::Stop { protocol, .. }
             | Self::List { protocol, .. } => match protocol {
@@ -846,7 +798,6 @@ impl Command {
             | Self::Take { .. }
             | Self::Place { .. }
             | Self::Sync { .. }
-            | Self::Fork { .. }
             | Self::Version { .. }
             | Self::Versions { .. }
             | Self::DropVersions { .. }
@@ -859,12 +810,11 @@ impl Command {
             Self::Import { .. } | Self::ImportMemory { .. } => "its imports are",
             Self::Stat { .. } => "its cells' stats are",
             Self::FormatBucket { .. }
-            | Self::AddBucket { .. }
             | Self::Buckets { .. }
             | Self::DeclareWalLost { .. }
             | Self::Formats { .. }
             | Self::Ratchet { .. }
-            | Self::MigrateToStates { .. } => unreachable!("handled above"),
+            | Self::SweepStorage { .. } => unreachable!("handled above"),
         };
         bail!("{what} the extent daemon's: pass --socket PATH or --config PATH");
     }

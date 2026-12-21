@@ -122,36 +122,10 @@ fn for_good(err: &std::io::Error) -> bool {
     )
 }
 
-/// Runs `turn` now and every `period` after, until it says to stop (false), named `name`: on a
-/// thread of its own ([`thread`]), which `wait` has wait `period` between turns (a sleep, or a wait something
-/// may end early); under madsim, a task that sleeps `period` on the simulation's clock.
-pub(super) fn every(
-    name: &'static str,
-    period: Duration,
-    wait: impl Fn(Duration) + Send + 'static,
-    mut turn: impl FnMut() -> bool + Send + 'static,
-) -> std::io::Result<()> {
-    #[cfg(not(madsim))]
-    thread(name, move || {
-        while turn() {
-            wait(period);
-        }
-    })?;
-    #[cfg(madsim)]
-    {
-        let _ = (name, wait);
-        drop(tokio::spawn(async move {
-            while turn() {
-                tokio::time::sleep(period).await;
-            }
-        }));
-    }
-    Ok(())
-}
-
-/// Like [`every`], running an asynchronous turn function: on a dedicated supervised thread driven
-/// with `futures::executor::block_on` outside madsim, or directly awaited in a task on the
-/// simulation clock under madsim.
+/// Runs an asynchronous `turn` now and every `period` after, until it says to stop (false), named
+/// `name`: on a dedicated supervised thread ([`thread`]) driven with `futures::executor::block_on`
+/// (with `wait` pausing `period` between turns) outside madsim, or directly awaited in a task on
+/// the simulation clock under madsim.
 pub(super) fn every_async<F>(
     name: &'static str,
     period: Duration,
@@ -228,6 +202,7 @@ pub(super) async fn off_the_runtime<T: Send + 'static>(
     #[cfg(not(madsim))]
     {
         let parent = bucket_cell::trace::Parent::current();
+        // sync host_fs: non-madsim blocking-pool adapter; madsim uses `blocking_async` below.
         let done =
             tokio::task::spawn_blocking(move || parent.run(|| host_fs::may_block(work))).await;
         return done.map_err(|err| err.to_string());

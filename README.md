@@ -46,7 +46,7 @@ Short animated films, no voice:
 
 ## Core model
 
-Four abstractions carry the whole design ([CONTEXT.md](CONTEXT.md) defines every term):
+Four abstractions carry the whole design ([docs/glossary.md](docs/glossary.md) defines every term):
 
 - **Extent:** an immutable piece of data, written while open and never modified once a barrier or
   `COMMIT` seals it. Sealed extents are packed into compressed, encrypted segments for the bucket
@@ -128,8 +128,8 @@ See [architecture](docs/architecture.md) for the data path and
 Storage protocols fail on rare interleavings, crashes and degraded networks, so cladefs is tested
 at several layers ([docs/testing.md](docs/testing.md)):
 
-- **Formal specifications:** `bazel test //specs:all_tla` checks protocol models and their
-  mutations with `tlx`.
+- **Formal specifications:** `bazel test //crates/spec_models:all_specs` checks Stateright protocol
+  models, their rule-removal mutations, reachability witnesses, and liveness properties.
 - **Deterministic simulation:** [madsim](<docs/design/doc-24 - Full-stack-deterministic-simulation-N-daemons-one-seed.md>)
   runs real daemons under one seed with crashes, partitions and bucket faults.
 - **Concurrency and memory ordering:** `shuttle` explores thread schedules and `loom` verifies
@@ -148,8 +148,11 @@ at several layers ([docs/testing.md](docs/testing.md)):
 - **VMM:** Firecracker 1.18.0 with cladefs's series of changes (`vendor/firecracker`, a
   submodule). `crates/virtio_extent` is the device without its transport, for another VMM to host.
 - **macOS hosts:** libmachine runs arm64 Linux guests on Apple Silicon with Hypervisor.framework.
-- **Compatibility:** readers retain support for frozen storage formats. Bucket ratchets gate new
-  writes. Upgrade the VM process and daemon together for their exact-version wire protocol
+- **Compatibility:** readers retain support for all frozen storage formats (`oldest..=current`)
+  and refuse buckets whose `storage_versions` names an unreadable version. Writers support
+  `CURRENT_STORAGE - 1` and `CURRENT_STORAGE` (gated by the bucket ratchet) and refuse buckets
+  ratcheted lower until raised with `cladefsctl ratchet`. Upgrade the VM process and daemon
+  together for their exact-version wire protocol
   ([upgrade guide](docs/operating.md#upgrading-and-rolling-back-a-host)).
 - **Development:** the standalone daemon requires a bucket and a nonzero fencing token.
   A local directory (`file:///DIR`) can serve as the bucket.
@@ -190,7 +193,7 @@ integrate a VM manager.
 
 | Path | What |
 |---|---|
-| `crates/cladefs` | Public library, daemon and CLI entry points, control protocol. |
+| `crates/cladefs`, `crates/cladefs_proto` | Public library, daemon and CLI entry points, and the control/peer protobuf definitions. |
 | `crates/cladefsd`, `crates/cladefs_core` | Daemon, open cells, extent cache and shared memory. |
 | `crates/cladefs_fs`, `crates/cladefs_wire` | Image import, storage API, VM client and daemon wire protocol. |
 | `crates/local_cell`, `crates/bucket_cell` | An extent store on local disk, and cells in the bucket (including `cladefs-gc`). |
@@ -200,13 +203,13 @@ integrate a VM manager.
 | `guest/` | The guest kernel's `virtio_extent` driver, kernel patches, and the KVM guest tests. |
 | `vendor/firecracker` | cladefs's Firecracker, a submodule. |
 | `go/` | Go clients of the daemon's APIs. |
-| `specs/` | TLA+ specs of the protocols whose bugs are rare interleavings. |
+| `crates/spec_models` | Stateright models of the protocols whose bugs are rare interleavings. |
 | `docs/design/`, `docs/decisions/` | Design docs and decisions. Tasks, what remains to do included, are on the team board. |
 | `dead-ends/` | Approaches tried and given up on, each with why. |
 
 ## Documentation
 
-- [CONTEXT.md](CONTEXT.md): the glossary. One word per concept.
+- [docs/glossary.md](docs/glossary.md): the glossary. One word per concept.
 - [docs/architecture.md](docs/architecture.md): requests, the DAX window, the extent daemon, ephemeral cells and whom it trusts.
 - [docs/operating.md](docs/operating.md): operator and integrator manual — host setup, memory and disk governance, buckets, encryption and shredding, VM manager integration, storage interfaces, observability, and upgrades.
 - [docs/code.md](docs/code.md) traces a disk flush through the driver, VMM and host crates.

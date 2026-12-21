@@ -62,7 +62,19 @@ _FUZZ_CFG_FLAGS = select({
 })
 
 _FUZZ_SANCOV_FLAGS = select({
-    "//tools/bazel:fuzz_enabled": [
+    # Structured MadSim schedules (`--config=madsim`) use 8-bit SanCov edge counters + protocol
+    # `StateTrace` / `MaxFrontier` rather than raw byte-level CmpLog; omitting `trace-compares`
+    # removes ~20% external comparison-hook overhead across Tokio/Tonic/MadSim/cladefs while
+    # preserving 100% of edge coverage.
+    "//tools/bazel:fuzz_with_madsim": [
+        "--cfg=fuzz",
+        "-Cpasses=sancov-module",
+        "-Cllvm-args=-sanitizer-coverage-level=3",
+        "-Cllvm-args=-sanitizer-coverage-inline-8bit-counters",
+        "-Cllvm-args=-sanitizer-coverage-pc-table",
+    ],
+    # Non-madsim parser/wire fuzz targets (`--config=fuzz`) keep full CmpLog (`trace-compares`).
+    "//tools/bazel:fuzz_without_madsim": [
         "--cfg=fuzz",
         "-Cpasses=sancov-module",
         "-Cllvm-args=-sanitizer-coverage-level=3",
@@ -81,7 +93,7 @@ _FUZZ_SANCOV_FLAGS = select({
 #   - mold does not support SECTIONS linker scripts, which --config=rewind-sancov requires
 #     (tools/bazel/rewind-cov.ld: `SECTIONS { ... } INSERT AFTER .data;`).
 #   - lld is fast, supports both glibc and static musl cross-links (x86_64 and aarch64), supports
-#     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build/release_link.rs),
+#     rewind-cov.ld and SHF_COMPRESSED zlib debug info (crates/cladefs/build.rs),
 #     and ships hermetically inside @rules_rust (works on Linux x86_64/aarch64, REAPI workers,
 #     and macOS -> Linux musl cross-builds without host lld).
 # macOS targets stay on Apple ld.
@@ -104,9 +116,15 @@ _REWIND_COV_BIN_DATA = select({
     "//conditions:default": [],
 })
 
+_FUZZ_SANCOV_RT_DEP = select({
+    "//tools/bazel:fuzz_enabled": ["//crates/fuzz_engine:sancov_rt"],
+    "//conditions:default": [],
+})
+
 def cladefs_rust_library(
         name,
         edition = "2024",
+        link_deps = None,
         rustc_env = None,
         rustc_flags = None,
         sancov = True,
@@ -117,6 +135,14 @@ def cladefs_rust_library(
     fuzz_flags = _FUZZ_SANCOV_FLAGS if sancov else _FUZZ_CFG_FLAGS
     cov_flags = _REWIND_COV_LIB_FLAGS + fuzz_flags
     merged_rustc_flags = (rustc_flags + cov_flags) if rustc_flags != None else cov_flags
+    if sancov:
+        if link_deps == None:
+            merged_link_deps = _FUZZ_SANCOV_RT_DEP
+        else:
+            merged_link_deps = link_deps + _FUZZ_SANCOV_RT_DEP
+        kwargs = dict(kwargs, link_deps = merged_link_deps)
+    elif link_deps != None:
+        kwargs = dict(kwargs, link_deps = link_deps)
     rust_library(
         name = name,
         edition = edition,
@@ -258,6 +284,7 @@ def cladefs_rust_test(
     }
     if rustc_env:
         merged_rustc_env.update(rustc_env)
+    merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     merged_link_deps = (link_deps + LINUX_LLD_LINK_DEPS) if link_deps != None else LINUX_LLD_LINK_DEPS
 
     if isolated or hvf_entitlement:
@@ -275,7 +302,7 @@ def cladefs_rust_test(
             env = merged_env,
             data = merged_data,
             rustc_env = merged_rustc_env,
-            rustc_flags = rustc_flags,
+            rustc_flags = merged_rustc_flags,
             link_deps = merged_link_deps,
             tags = bin_tags,
             target_compatible_with = target_compatible_with,
@@ -345,7 +372,7 @@ def cladefs_rust_test(
         env = merged_env,
         data = merged_data,
         rustc_env = merged_rustc_env,
-        rustc_flags = rustc_flags,
+        rustc_flags = merged_rustc_flags,
         link_deps = merged_link_deps,
         **dict(kwargs, **extra)
     )
@@ -382,12 +409,11 @@ def cladefs_rust_fuzz_test(
     # the diagnostic in test.log even when the test never returns.
     if "--nocapture" not in merged_args:
         merged_args.append("--nocapture")
-    merged_rustc_flags = (rustc_flags + _FUZZ_CFG_FLAGS) if rustc_flags != None else _FUZZ_CFG_FLAGS
     cladefs_rust_test(
         name = name,
         deps = merged_deps,
         tags = merged_tags,
         args = merged_args,
-        rustc_flags = merged_rustc_flags,
+        rustc_flags = rustc_flags,
         **kwargs
     )

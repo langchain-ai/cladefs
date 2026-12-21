@@ -10,11 +10,11 @@
 //! CI).
 
 use crate::OpenCell;
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use std::time::{Duration, Instant};
 
 /// The newest checkpoint of `cell` that `bucket` lists, by its sequence number.
-pub async fn newest(bucket: &RoutedBucket, cell: crate::CellId) -> Option<u64> {
+pub async fn newest(bucket: &ObjectBucket, cell: crate::CellId) -> Option<u64> {
     // Both layouts' checkpoints (doc-33, Keys): the cell's prefix listed, its kinds told apart.
     let listed = bucket_cell::Bucket::list(bucket, &cell.prefix()).await;
     (listed.unwrap().iter())
@@ -27,7 +27,7 @@ pub async fn newest(bucket: &RoutedBucket, cell: crate::CellId) -> Option<u64> {
 
 /// Runs `commits`, which commit `cell` into a checkpoint, and waits for its writer's checkpoint
 /// past the newest before them to be in `bucket`, 60 s at most.
-pub async fn after(cell: &OpenCell, bucket: &RoutedBucket, commits: impl AsyncFnOnce()) {
+pub async fn after(cell: &OpenCell, bucket: &ObjectBucket, commits: impl AsyncFnOnce()) {
     let before = newest(bucket, cell.cell()).await;
     commits().await;
     let deadline = Instant::now() + Duration::from_secs(60);
@@ -43,7 +43,7 @@ pub async fn after(cell: &OpenCell, bucket: &RoutedBucket, commits: impl AsyncFn
 
 /// Commits `cell` [`local_cell::upload::CHECKPOINT_EVERY`] times, a segment each, and waits for
 /// the checkpoint they make to be in `bucket` ([`after`]).
-pub async fn checkpointed(cell: &OpenCell, bucket: &RoutedBucket) {
+pub async fn checkpointed(cell: &OpenCell, bucket: &ObjectBucket) {
     after(cell, bucket, async || {
         for _ in 0..local_cell::upload::CHECKPOINT_EVERY {
             cell.commit(None).await.unwrap();

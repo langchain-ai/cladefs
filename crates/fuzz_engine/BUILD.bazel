@@ -2,6 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
+load("@rules_cc//cc:defs.bzl", "cc_library")
 load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -13,12 +14,24 @@ filegroup(
     srcs = glob(["Cargo.toml", "src/**/*", "tests/**/*"], allow_empty = True),
 )
 
+# Minimal SanCov C ABI runtime linked unconditionally into any binary/test that links
+# an instrumented `cladefs_rust_library` (`--config=madsim` or `--config=fuzz`).
+cc_library(
+    name = "sancov_rt",
+    srcs = ["src/sancov_rt.c"],
+    alwayslink = True,
+)
+
 # `sancov = False` keeps the fuzz engine uninstrumented under `--config=fuzz` so the
 # mutator and coverage scanner run at full `-O3` speed without polluting edge counters
 # or recursing into `__sanitizer_cov_trace_cmp*`.
 cladefs_rust_library(
     name = "fuzz_engine",
     srcs = glob(["src/**/*.rs"]),
+    link_deps = select({
+        "//tools/bazel:fuzz_enabled": [":sancov_rt"],
+        "//conditions:default": [],
+    }),
     sancov = False,
 )
 

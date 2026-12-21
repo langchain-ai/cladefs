@@ -29,6 +29,7 @@
 //! reading its faults and serving them, and its persists; one reading its socket. The VM process
 //! going ends them, and its placements.
 
+mod error;
 #[cfg(target_os = "linux")]
 mod guest_memory;
 mod handler;
@@ -40,11 +41,12 @@ use cladefs_wire::memory_backend as protocol;
 mod uffd;
 mod window;
 
+pub use error::Error;
 pub use handler::{
     Budget, DiffOverlay, Limits, Listening, open_diff_files, serve, serve_with_diffs,
     serve_with_diffs_cancellable,
 };
-pub(crate) use handler::{LiveBackendHandle, LiveBackends};
+pub(crate) use handler::{DiskCommitMemory, LiveBackendHandle, LiveBackends, serve_from};
 pub use window::{DaxMismatchSample, DaxVerifyReport, Window, Windows};
 
 #[doc(hidden)]

@@ -7,6 +7,8 @@
 # runs (TASK-444.4): use after free, out-of-bounds and misaligned accesses, data races, aliasing
 # broken (Stacked Borrows), a value invalid for its type. On Linux, with the nightly the guest's Rust
 # pins and its Miri (the test host's setup installs them on a host of one's own).
+# Note: intentionally uses Cargo because `cargo +nightly miri` is a Cargo-only interpreter driver
+# with no Bazel rules_rust equivalent.
 #
 #   miri.sh [CRATE...]            the tests of scripts/miri-tests, those Miri runs, of the crates
 #   miri.sh --probe [CRATE...]    every test of the crates (the own crates with unsafe code by
@@ -46,7 +48,7 @@ fi
 
 if (( ${#crates[@]} == 0 )); then
     crates=(virtio_extent block_device extent_frame local_cell bucket_cell extent_keys
-            sqlite_cladefs cladefs-examples cladefs)
+            sqlite_cladefs cladefs_examples cladefs)
 fi
 logs=${CLADEFS_MIRI_LOGS:-$(mktemp -d)}
 mkdir -p "$logs"

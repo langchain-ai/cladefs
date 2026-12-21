@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak, mpsc};
 
+mod block_image;
 mod connection;
 mod flush;
 mod listen;
@@ -101,6 +102,8 @@ impl Tenant {
         let (dirs, disk) = local_cell::upload::blocking(|| -> std::io::Result<_> {
             let mut canon = Vec::with_capacity(dirs.len());
             for dir in dirs {
+                // sync host_fs: synchronous `Tenant::new_many_on` directory canonicalization called
+                // under `cells::blocking` / `upload::blocking`.
                 canon.push(host_fs::canonicalize(dir)?);
             }
             canon.sort();
@@ -272,8 +275,8 @@ pub(super) struct Connection {
     /// Its cell, once open: set once, as its `OPEN` is, before its phase says how it has it;
     /// read by its every request, without a lock.
     open_cell: OnceLock<Arc<OpenCell>>,
-    /// Pure in-memory read-only bucket snapshot, once open via `Opening::ReadOnlySqlite`
-    /// (board 16957): holds no local directory, no write hold, and no head taking.
+    /// Pure in-memory read-only immutable version snapshot (`Opening::DiskVersion` /
+    /// `Opening::SqliteVersion`): holds no local directory, no write hold, and no head taking.
     read_only_cell: OnceLock<Arc<cladefs_core::ReadOnlyCell>>,
     disk_version: OnceLock<Arc<Tenant>>,
     /// Where it is in its life: whether it has its cell, and how (TASK-160.8). Its locks are
@@ -305,6 +308,8 @@ pub(super) struct Connection {
     read_only: AtomicBool,
     /// Its transfer area, once its VM process gives it one ([`TRANSFER`]).
     transfer: OnceLock<TransferArea>,
+    /// Daemon-managed [`BlockDevice`] attached via [`BLOCK_ATTACH`], if any.
+    block_image: Mutex<Option<Arc<block_image::BlockImage>>>,
     /// cladefs: its guest's stream, once its VM process gives its listener ([`GUEST_STREAM`],
     /// board 14663), until stopped as the connection ends.
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -358,6 +363,9 @@ pub(super) struct Connection {
     versions_made: SharedLock<Mutex<std::collections::BTreeSet<u64>>>,
     /// Whether its VM process is gone, and its cell goes once durable.
     closing: AtomicBool,
+    /// Set once `peer.gone()` has confirmed the VM process exited so queued/deferred read-only
+    /// requests are dropped instead of fetching from storage for a dead VM (board 18707).
+    peer_gone: AtomicBool,
     /// cladefs: whether its receiving ended, and what says so ([`Connection::end_receiving`]).
     ended: AtomicBool,
     /// cladefs: its turn at `MAPPINGS`, one at a time ([`Connection::mappings_turn`]).
@@ -408,6 +416,90 @@ impl Connection {
     /// Its cell, once it has opened one.
     pub(super) fn cell(&self) -> Option<&Arc<OpenCell>> {
         self.open_cell.get()
+    }
+
+    pub(super) fn has_block_image(&self) -> bool {
+        self.block_image.lock().unwrap_or_else(PoisonError::into_inner).is_some()
+    }
+
+    fn block_image(&self) -> Option<Arc<block_image::BlockImage>> {
+        self.block_image.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    pub(super) async fn close_block_image(&self) {
+        let image = self.block_image.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(image) = image {
+            image.close().await;
+        }
+    }
+
+    /// Inline non-blocking fast path for `BLOCK_COMMIT` (`!sync && !uploaded && !more`) on the
+    /// connection's receiver task: avoids spawning a blocking-pool task and `async_task` when no
+    /// other request is in flight and the async commit queue accepts the commit immediately.
+    /// Returns `true` if the request was served and replied to inline, `false` to fall through to
+    /// the general async `serve_in_turn` path.
+    pub(super) fn try_serve_block_commit_fast(&self, message: &Message) -> bool {
+        if message.header.flags
+            & (REQUEST | BLOCK_COMMIT_SYNC | BLOCK_COMMIT_UPLOADED | BLOCK_COMMIT_MORE)
+            != 0
+        {
+            return false;
+        }
+        if self.closing.load(Ordering::Acquire) || self.is_read_only() {
+            return false;
+        }
+        {
+            let requests = self.requests.with(Mutex::lock);
+            if requests.running != 0 || requests.deferred != 0 || !requests.waiting.is_empty() {
+                return false;
+            }
+        }
+        let Some(open_cell) = self.cell() else {
+            return false;
+        };
+        if open_cell.halted().is_some() {
+            return false;
+        }
+        let Some(image) = self.block_image() else {
+            return false;
+        };
+        let started = std::time::Instant::now();
+        let Ok(Request::BlockCommit {
+            runs,
+            data,
+            size,
+            sync: false,
+            uploaded: false,
+            more: false,
+        }) = Request::decode(message)
+        else {
+            return false;
+        };
+        let bytes = match data {
+            Data::Inline(slice) => block_image::CommitBytes::Inline(slice),
+            Data::Transfer { at, len } => {
+                let Some(transfer) = self.transfer.get() else {
+                    return false;
+                };
+                let Ok(slice) = transfer.slice(at, len) else {
+                    return false;
+                };
+                block_image::CommitBytes::Transfer(slice)
+            }
+        };
+        let Some(result) = image.try_commit_fast(open_cell, &runs, bytes, size) else {
+            return false;
+        };
+        let mut reply = Header::new(REPLY, message.header.id);
+        if let Err(errno) = result {
+            reply.status = -errno.raw();
+        }
+        crate::metrics::served(BLOCK_COMMIT, started.elapsed(), result.is_err());
+        if let Err(err) = self.peer.sender.send(reply, Vec::new(), &[]) {
+            log::warn!("cladefsd: replying to a VM process: {err}");
+            self.peer.sender.shutdown();
+        }
+        true
     }
 
     /// Its hold of its cell, if it writes it.
@@ -489,6 +581,9 @@ impl Connection {
                 if self.is_read_only() {
                     return Err(Errno::EROFS);
                 }
+                if self.has_block_image() {
+                    return Err(Errno::EBUSY);
+                }
                 let data = match *data {
                     Data::Inline(data) => VolatileSlice::from(data),
                     Data::Transfer { at, len } => {
@@ -502,6 +597,9 @@ impl Connection {
             Request::Free { first, rest } => {
                 if self.is_read_only() {
                     return Err(Errno::EROFS);
+                }
+                if self.has_block_image() {
+                    return Err(Errno::EBUSY);
                 }
                 let mut extents = std::iter::once(first).chain(rest.iter());
                 extents.try_for_each(|extent| open_cell.free(*extent))
@@ -555,8 +653,16 @@ impl Connection {
                     reply.flags |= MAPPINGS_FROZEN;
                 }
                 let _ = release;
-                if *quiescent && !open_cell.is_quiescent()? {
-                    return Err(Errno::EBUSY);
+                if *quiescent {
+                    if let Some(image) = self.block_image() {
+                        image.drain().await?;
+                        if !open_cell.is_quiescent()? {
+                            open_cell.commit_ordered(None).await?;
+                        }
+                    }
+                    if !open_cell.is_quiescent()? {
+                        return Err(Errno::EBUSY);
+                    }
                 }
                 *payload = codec::mappings_payload(&open_cell.window_mappings()?);
                 Ok(())
@@ -566,11 +672,23 @@ impl Connection {
                 if self.is_read_only() {
                     return Err(Errno::EROFS);
                 }
+                if let Some(image) = self.block_image() {
+                    if root.is_some() {
+                        return Err(Errno::EBUSY);
+                    }
+                    image.drain().await?;
+                }
                 open_cell.commit(*root).await
             }
             Request::Commit { commit: Commit::Ordered, root } => {
                 if self.is_read_only() {
                     return Err(Errno::EROFS);
+                }
+                if let Some(image) = self.block_image() {
+                    if root.is_some() {
+                        return Err(Errno::EBUSY);
+                    }
+                    image.drain().await?;
                 }
                 open_cell.commit_ordered(*root).await
             }
@@ -594,6 +712,14 @@ impl Connection {
                 } else {
                     None
                 };
+                if let Some(image) = self.block_image()
+                    && !self.is_read_only()
+                {
+                    image.drain().await?;
+                    if !open_cell.is_quiescent()? {
+                        open_cell.commit_ordered(None).await?;
+                    }
+                }
                 // A VM snapshot's: a version of a bucket-backed cell (doc-20), or a local-only
                 // quiesced checkpoint of an ephemeral cell (doc-25), refused while the window
                 // holds private pages, whose bytes no extent holds (TASK-203). Each refusal says
@@ -816,6 +942,96 @@ impl Connection {
                 Ok(())
             }
             Request::Stats { ask, guest } => self.report.answered(*ask, *guest),
+            Request::BlockAttach => {
+                if self.has_block_image() {
+                    return Err(Errno::EEXIST);
+                }
+                let (image, attached) = block_image::BlockImage::attach_live(
+                    &self.tenant.daemon,
+                    open_cell.clone(),
+                    self.peer.clone(),
+                    self.tenant.in_flight().clone(),
+                    self.is_read_only(),
+                )
+                .await?;
+                let duplicate = {
+                    let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_some() {
+                        Some(image)
+                    } else {
+                        *slot = Some(image);
+                        None
+                    }
+                };
+                if let Some(image) = duplicate {
+                    image.close().await;
+                    return Err(Errno::EEXIST);
+                }
+                reply.set_body(&attached.to_body());
+                Ok(())
+            }
+            Request::BlockFault { offset, len, read } => {
+                let image = self.block_image().ok_or(Errno::EINVAL)?;
+                let _turn = self.page_ins.acquire().await.map_err(|_| Errno::EIO)?;
+                if *read {
+                    *payload = image.fault_read(*offset, *len).await?;
+                } else {
+                    let window_size = self
+                        .window
+                        .with(Mutex::lock)
+                        .as_ref()
+                        .map(DaxWindow::size)
+                        .ok_or(Errno::EBADF)?;
+                    if offset.checked_add(*len).is_none_or(|end| end > window_size) {
+                        return Err(Errno::EINVAL);
+                    }
+                    *payload = image
+                        .fault_map(
+                            *offset,
+                            *len,
+                            block_image::BlockTarget::Live(open_cell, &self.peer),
+                        )
+                        .await?;
+                }
+                Ok(())
+            }
+            Request::BlockCommit { runs, data, size, sync, uploaded, more } => {
+                if self.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
+                let image = self.block_image().ok_or(Errno::EINVAL)?;
+                let run_bytes = (runs.len() * cladefs_wire::wire::BLOCK_RUN_BYTES) as u64;
+                let (data, already_charged, own_charge) = match *data {
+                    Data::Inline(bytes) => {
+                        (VolatileSlice::from(bytes), true, run_bytes + bytes.len() as u64)
+                    }
+                    Data::Transfer { at, len } => (
+                        self.transfer.get().ok_or(Errno::EINVAL)?.slice(at, len)?,
+                        false,
+                        run_bytes,
+                    ),
+                };
+                image
+                    .commit(
+                        open_cell,
+                        runs,
+                        data,
+                        *size,
+                        *sync,
+                        *uploaded,
+                        *more,
+                        already_charged,
+                        own_charge,
+                    )
+                    .await
+            }
+            Request::BlockDiscard { offset, len } => {
+                if self.is_read_only() {
+                    return Err(Errno::EROFS);
+                }
+                let image = self.block_image().ok_or(Errno::EINVAL)?;
+                image.discard(*offset, *len)
+            }
             // Served apart, as futures ([`Connection::serve_message`]).
             Request::Open { .. } | Request::Fault(_) | Request::GuestStream { .. } => {
                 Err(Errno::EINVAL)
@@ -824,7 +1040,8 @@ impl Connection {
     }
 
     /// Serves `request` against a pure in-memory [`cladefs_core::ReadOnlyCell`] snapshot
-    /// (`Opening::ReadOnlySqlite`, board 16957). Every mutating operation returns `EROFS`.
+    /// (`Opening::DiskVersion` / `Opening::SqliteVersion`). Every mutating operation returns
+    /// `EROFS`.
     async fn handle_read_only(
         &self,
         ro: &Arc<cladefs_core::ReadOnlyCell>,
@@ -889,13 +1106,43 @@ impl Connection {
                 })
             }
             Request::Window { size, copying, .. } => {
-                // Version disks can only map the VM's registered pmem window.
-                if self.disk_version.get().is_some() {
-                    return Err(Errno::ENOTSUP);
-                }
                 if *copying {
-                    return Err(Errno::EROFS);
+                    return Err(if self.disk_version.get().is_some() {
+                        Errno::ENOTSUP
+                    } else {
+                        Errno::EROFS
+                    });
                 }
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                struct ReadOnlyWindowGuard<'a>(&'a Connection);
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                impl Drop for ReadOnlyWindowGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0
+                            .guest_stream
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .window_attaching = false;
+                    }
+                }
+                #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+                let _attaching = {
+                    let mut state =
+                        self.guest_stream.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !matches!(state.stream, stream::GuestStream::Unstarted) {
+                        return Err(if self.disk_version.get().is_some() {
+                            Errno::ENOTSUP
+                        } else {
+                            Errno::EEXIST
+                        });
+                    }
+                    if state.window_attaching || self.window.with(Mutex::lock).is_some() {
+                        return Err(Errno::EEXIST);
+                    }
+                    state.window_attaching = true;
+                    ReadOnlyWindowGuard(self)
+                };
+                #[cfg(not(all(any(target_os = "linux", target_os = "macos"), not(madsim))))]
                 if self.window.with(Mutex::lock).is_some() {
                     return Err(Errno::EEXIST);
                 }
@@ -943,7 +1190,52 @@ impl Connection {
             | Request::Free { .. }
             | Request::Commit { .. }
             | Request::Version { .. }
-            | Request::DropVersion { .. } => Err(Errno::EROFS),
+            | Request::DropVersion { .. }
+            | Request::BlockCommit { .. }
+            | Request::BlockDiscard { .. } => Err(Errno::EROFS),
+            Request::BlockAttach => {
+                if self.has_block_image() {
+                    return Err(Errno::EEXIST);
+                }
+                let (image, attached) =
+                    block_image::BlockImage::attach_read_only(ro.clone()).await?;
+                let duplicate = {
+                    let mut slot = self.block_image.lock().unwrap_or_else(PoisonError::into_inner);
+                    if slot.is_some() {
+                        Some(image)
+                    } else {
+                        *slot = Some(image);
+                        None
+                    }
+                };
+                if let Some(image) = duplicate {
+                    image.close().await;
+                    return Err(Errno::EEXIST);
+                }
+                reply.set_body(&attached.to_body());
+                Ok(())
+            }
+            Request::BlockFault { offset, len, read } => {
+                let image = self.block_image().ok_or(Errno::EINVAL)?;
+                let _turn = self.page_ins.acquire().await.map_err(|_| Errno::EIO)?;
+                if *read {
+                    *payload = image.fault_read(*offset, *len).await?;
+                } else {
+                    let window_size = self
+                        .window
+                        .with(Mutex::lock)
+                        .as_ref()
+                        .map(DaxWindow::size)
+                        .ok_or(Errno::EBADF)?;
+                    if offset.checked_add(*len).is_none_or(|end| end > window_size) {
+                        return Err(Errno::EINVAL);
+                    }
+                    *payload = image
+                        .fault_map(*offset, *len, block_image::BlockTarget::ReadOnly(ro))
+                        .await?;
+                }
+                Ok(())
+            }
             Request::Resized { capacity, took } => {
                 self.shrinking.answered(*capacity, *took);
                 Ok(())
@@ -1195,8 +1487,10 @@ mod malformed_ack_tests {
             disk_resizing: tokio::sync::Mutex::new(()),
             #[cfg(target_os = "macos")]
             dax_disk: tokio::sync::Mutex::new(None),
+            block_image: Mutex::new(None),
             versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
             closing: AtomicBool::new(false),
+            peer_gone: AtomicBool::new(false),
             ended: AtomicBool::new(false),
             asking_mappings: Arc::new(tokio::sync::Semaphore::new(1)),
             ending: event_listener::Event::new(),

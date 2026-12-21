@@ -3,7 +3,7 @@
 An embeddable virtual machine monitor (a "library VMM") for cladefs's guests on an Apple Silicon
 Mac, on Hypervisor.framework (arm64, macOS 15 and later; board 13063): link it into your process
 and run Linux guests, DAX included (board 13054). Elsewhere the crate is empty: Firecracker is
-cladefs's production VMM on Linux. libmachine is here for two users: `crates/libmachine-firecracker`,
+cladefs's production VMM on Linux. libmachine is here for two users: `crates/libmachine_firecracker`,
 a Firecracker-compatible VMM on it, which runs cladefs's guest tests on a Mac, and `crates/machined`,
 the multi-VM server of hotbed's Mac worker. Its architecture is doc-30 (`docs/design/`), its
 decisions before it came into this repo doc-31; its tasks are on the board
@@ -36,7 +36,7 @@ MSI-X, `CONFIG_VIRTIO_PCI` and a console on the 16550 (`console=ttyS0`).
 ### Running commands in the guest
 
 Every board machine has a virtio-vsock device (guest CID 3) whose host end lives in this process
-(`Machine::vsock()`), and libmachine's guest agent (`crates/libmachine-agent`, a static binary in
+(`Machine::vsock()`), and libmachine's guest agent (`crates/libmachine_agent`, a static binary in
 the test initramfs, started by `libmachine_action=agent`) serves exec and file copy over it. The
 agent answers only while the machine runs, so run it on another thread:
 
@@ -124,8 +124,8 @@ themselves, saying so, when it is missing; `scripts/test.sh`'s `hvf` part fails 
 | `crates/libmachine` | Rust core: the `Machine` API and the Hypervisor.framework backend |
 | `crates/libmachine/guest` | The test guest's init |
 | `crates/libmachine/fuzz` | cargo-fuzz targets for the guest-facing parsers |
-| `crates/libmachine-agent` | The guest agent, and the wire protocol both ends build |
-| `crates/libmachine-firecracker` | A Firecracker-compatible VMM on libmachine |
+| `crates/libmachine_agent` | The guest agent, and the wire protocol both ends build |
+| `crates/libmachine_firecracker` | A Firecracker-compatible VMM on libmachine |
 | `crates/machined` | The multi-VM server |
 
 ## Requirements

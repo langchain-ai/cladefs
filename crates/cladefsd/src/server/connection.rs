@@ -198,6 +198,7 @@ pub(super) async fn run_connection(
         frozen: AtomicBool::new(false),
         read_only: AtomicBool::new(false),
         transfer: OnceLock::new(),
+        block_image: Mutex::new(None),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
         guest_stream: Mutex::default(),
         #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -224,6 +225,7 @@ pub(super) async fn run_connection(
         dax_disk: tokio::sync::Mutex::new(None),
         versions_made: SharedLock::new("connection versions", Mutex::new(Default::default())),
         closing: AtomicBool::new(false),
+        peer_gone: AtomicBool::new(false),
         ended: AtomicBool::new(false),
         asking_mappings: Arc::new(tokio::sync::Semaphore::new(1)),
         ending: event_listener::Event::new(),
@@ -377,6 +379,7 @@ pub(super) async fn run_connection(
     // TASK-79.100).
     connection.closing.store(true, Ordering::Release);
     peer.gone(connection.reaches_pages()).await;
+    connection.peer_gone.store(true, Ordering::Release);
     peer.acks.close();
     // A resize waiting for its guest's answer, which none will give, stops waiting, and holds the
     // connection no more (TASK-79.34).
@@ -384,7 +387,13 @@ pub(super) async fn run_connection(
     connection.privates.close();
     connection.resized_acks.close();
     connection.disk_dirty_acks.close();
-    // Its requests received are served still, as they were before it went.
+    // Unblock any deferred `FAULT`/`READ`/prefault tasks waiting on `page_ins` and drop queued
+    // non-mutating requests whose replies would go to a dead VM, while preserving already-received
+    // mutating requests (`WRITE`, `FREE`, `COMMIT`; board 18707). Drop outside `requests` lock
+    // because `Charge::drop` re-acquires `requests`.
+    connection.page_ins.close();
+    drop(connection.drop_dead_vm_queued_work());
+    // Its remaining mutating requests received are served still, as they were before it went.
     loop {
         let drained = connection.drained.listen();
         if connection.requests.with(Mutex::lock).is_done() {
@@ -399,6 +408,9 @@ pub(super) async fn run_connection(
     if connection.is_disk() {
         connection.detach_disk().await;
     }
+    // Drain and detach any daemon-managed `BlockImage` (`BLOCK_ATTACH`) before closing the cell so
+    // every acknowledged async commit lands and no `OpenCell` reference lingers in `BlockDevice`.
+    connection.close_block_image().await;
     // What it committed is durable before another connection may open its cell.
     let behind = connection.behind.with(Mutex::lock).take();
     if let Some((stop, behind)) = behind {
@@ -408,26 +420,14 @@ pub(super) async fn run_connection(
         let _ = behind.await;
     }
     // cladefs: and in the bucket, as the daemon drains, the open segment's commits too, which a
-    // cell closed leaves for the next to open it to upload (TASK-141.4). An `Fsync::Wal` cell in a
-    // `DrainMode::Wal` drain (board 17273) skips waiting for S3 upload: its local commits are
-    // durable in `cell_dir`, fenced by its head's `Record::wal`, and drained on restart; an
-    // `Fsync::Ordered` cell's are fenced by nothing and upload now (board 17370).
+    // cell closed leaves for the next to open it to upload (TASK-141.4).
     if crate::drain::draining(&daemon)
         && let (Some(_), Some(open_cell)) = (connection.hold(), connection.cell())
         // An ephemeral cell keeps nothing in the bucket: no uploader, nothing to upload.
         && !open_cell.is_ephemeral()
-        && !open_cell.wal_drains()
         && let Err(errno) = cells::uploaded(open_cell).await
     {
         log::error!("cladefsd: uploading a cell's last commits as the daemon drains: {errno}");
-        // Its commits left with nothing fencing them: a `DrainMode::Wal` drain fails (board
-        // 17370). (A `DrainMode::Bucket` drain's failing so is board 17395's.)
-        if daemon.host.local().wal_draining() {
-            daemon.host.local().record_wal_drain_failure(format!(
-                "uploading cell {}'s last commits as the daemon drains: {errno}",
-                open_cell.cell()
-            ));
-        }
     }
     finish_connection(connection).await;
     // Its cell goes, with its window and open extents, before another connection may open it:
@@ -440,12 +440,13 @@ pub(super) async fn run_connection(
 
 /// Requests awaiting an acknowledgement from the VM process, closed when receiving ends.
 pub(super) struct Waiters<T> {
-    replies: SharedLock<Mutex<Option<HashMap<u64, tokio::sync::oneshot::Sender<T>>>>>,
+    replies:
+        SharedLock<Mutex<Option<std::collections::BTreeMap<u64, tokio::sync::oneshot::Sender<T>>>>>,
 }
 
 impl<T> Waiters<T> {
     pub(super) fn new(name: &'static str) -> Self {
-        Self { replies: SharedLock::new(name, Mutex::new(Some(HashMap::new()))) }
+        Self { replies: SharedLock::new(name, Mutex::new(Some(std::collections::BTreeMap::new()))) }
     }
 
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
@@ -588,6 +589,12 @@ pub(super) fn receive(
                     }
                 }
                 Ok(Some((message, charge))) => {
+                    if message.header.kind == BLOCK_COMMIT
+                        && connection.try_serve_block_commit_fast(&message)
+                    {
+                        drop(charge);
+                        continue;
+                    }
                     let Some(work) = connection.admit(Work::Message(message, charge)) else {
                         continue;
                     };
@@ -689,6 +696,21 @@ pub(super) enum Work {
     Message(Message, Charge),
     #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
     Stream(stream::Received),
+}
+
+impl Work {
+    /// Whether this request mutates cell or bucket state and must still be served after
+    /// `peer.gone()` confirms the VM process exited (board 18707, review 1511 #6408).
+    fn is_mutating(
+        &self,
+        #[cfg_attr(madsim, allow(unused_variables))] connection: &Connection,
+    ) -> bool {
+        match self {
+            Work::Message(message, _) => Request::header_might_mutate(&message.header),
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), not(madsim)))]
+            Work::Stream(received) => received.is_mutating(connection.is_disk()),
+        }
+    }
 }
 
 /// cladefs: what the daemon holds for a request, as its connection's room and its tenant's bytes in
@@ -1255,6 +1277,35 @@ impl Connection {
         rx.await.unwrap_or(Err(DiskDirtyError::Fatal(Errno::EIO)))
     }
 
+    /// Removes non-mutating requests queued in `self.requests.waiting` after `peer.gone()`,
+    /// returning them so the caller drops their `Charge`/`Owed` guards outside the `requests`
+    /// mutex (board 18707).
+    fn drop_dead_vm_queued_work(&self) -> Vec<Work> {
+        let mut requests = self.requests.with(Mutex::lock);
+        let mut kept = std::collections::VecDeque::with_capacity(requests.waiting.len());
+        let mut dropped = Vec::new();
+        while let Some(work) = requests.waiting.pop_front() {
+            if work.is_mutating(self) {
+                kept.push_back(work);
+            } else {
+                dropped.push(work);
+            }
+        }
+        requests.waiting = kept;
+        dropped
+    }
+
+    #[cfg(test)]
+    pub(crate) fn waiting_len(&self) -> usize {
+        self.requests.with(Mutex::lock).waiting.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_dead_vm_pruned(&self) -> bool {
+        self.peer_gone.load(Ordering::Acquire)
+            && self.requests.with(Mutex::lock).waiting.iter().all(|w| w.is_mutating(self))
+    }
+
     /// `message`, a request, with what the daemon holds for it counted, to serve now, unless
     /// [`WORKERS`] of the connection's run, when it waits for one of them to be done, which serves
     /// it then ([`Connection::serve_in_turn`]).
@@ -1330,6 +1381,10 @@ impl Connection {
             let reply = answer.reply_header();
             answer.send(Err(errno), reply, Vec::new(), Vec::new())
         };
+        if self.peer_gone.load(Ordering::Acquire) && !Request::header_might_mutate(&message.header)
+        {
+            return refuse(answer, Errno::EIO);
+        }
         // cladefs: a cell a panic went through serves nothing more, of whatever the panic left half
         // done (`crate::halt`, TASK-153.16): `EIO`; nor one whose tenant's or cell's keys the
         // daemon forgot, `EACCES` (TASK-411.7).
@@ -1341,12 +1396,15 @@ impl Connection {
             return refuse(answer, errno);
         }
         let request = Request::decode(&message).and_then(|request| {
+            if self.peer_gone.load(Ordering::Acquire) && !request.is_mutating() {
+                return Err(Errno::EIO);
+            }
             match &request {
-                // Disk versions have their own grant set, checked before pinning in open().
-                Request::Open { opening: codec::Opening::DiskVersion(_), .. } => {}
-                Request::Open { path, opening: codec::Opening::ReadOnlySqlite, .. } => {
-                    self.named(path).map(drop)?;
-                }
+                // Named versions have their own grant/tenant check before opening in open().
+                Request::Open {
+                    opening: codec::Opening::DiskVersion(_) | codec::Opening::SqliteVersion(_),
+                    ..
+                } => {}
                 #[cfg(not(madsim))]
                 Request::Open { path, opening: codec::Opening::Existing, .. }
                     if self.tenant.policy.pinned_version.is_some() =>
@@ -1460,13 +1518,15 @@ impl Connection {
         }
     }
 
-    /// Whether it may name the cell at `path`: when a managed [`DiskPool`] is active, as
-    /// [`Connection::named`] has it; without one (standalone unit tests), by directory containment
-    /// (`self.tenant.holds`).
+    /// Whether it may name the cell at `path`: as [`Connection::named`] has it when a managed
+    /// [`DiskPool`] is active or its view is scoped to cells (a VM socket's for a cell or a
+    /// version, which names no directories); otherwise (standalone unit tests), by directory
+    /// containment (`self.tenant.holds`).
     pub(super) fn authorize(&self, path: &Path) -> Result<(), Errno> {
-        match self.daemon().disk_pool() {
-            Some(_) => self.named(path).map(drop),
-            None => self.tenant.holds(path),
+        if self.daemon().disk_pool().is_some() || self.tenant.is_cell_scoped() {
+            self.named(path).map(drop)
+        } else {
+            self.tenant.holds(path)
         }
     }
 

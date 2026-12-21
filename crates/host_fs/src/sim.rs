@@ -232,6 +232,7 @@ pub fn walk_disk(node: madsim::task::NodeId) -> BTreeMap<PathBuf, mem::Stat> {
 pub fn clear_thread_state() {
     let thread = std::thread::current().id();
     DISKS.lock().unwrap().retain(|(((_, tid), _), _, _)| *tid != thread);
+    LOST.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     DEAD.lock().unwrap().retain(|(((_, tid), _), _)| *tid != thread);
     ODDS.lock().unwrap().retain(|((_, tid), _)| *tid != thread);
     {

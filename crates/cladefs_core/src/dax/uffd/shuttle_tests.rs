@@ -502,9 +502,9 @@ fn remaps_end_as_steps_do() {
         make(&mut at_once_dax);
         assert_eq!(maps(&at_once) - before, mmaps, "{what}: mmaps");
     };
-    change("sealed", 0, &|dax| dax.map(0, &sealed, 0, 2 * ps));
+    change("sealed", 0, &|dax| dax.map(0, &sealed, 0, 2 * ps).unwrap());
     assert_eq!(reads(), [[1, 1]; 2], "sealed");
-    change("the same pages", 0, &|dax| dax.map(0, &sealed, 0, 2 * ps));
+    change("the same pages", 0, &|dax| dax.map(0, &sealed, 0, 2 * ps).unwrap());
     assert_eq!(reads(), [[1, 1]; 2], "the same pages");
     // A write faulted on the second page, which the window refused, as it doesn't copy on write.
     for stage in [&steps_stage, &at_once_stage] {
@@ -512,12 +512,12 @@ fn remaps_end_as_steps_do() {
         stage.restrict(addr, stage.seen(addr), libc::PROT_READ);
     }
     // The run, its second page restricted, left out.
-    change("the same, one restricted", 1, &|dax| dax.map(0, &sealed, 0, 2 * ps));
+    change("the same, one restricted", 1, &|dax| dax.map(0, &sealed, 0, 2 * ps).unwrap());
     assert_eq!(reads(), [[1, 1]; 2], "the same, one restricted");
-    change("other memory", 1, &|dax| dax.map(0, &other, 0, 2 * ps));
+    change("other memory", 1, &|dax| dax.map(0, &other, 0, 2 * ps).unwrap());
     assert_eq!(reads(), [[2, 2]; 2], "other memory");
-    change("nothing in memory", 1, &|dax| dax.map(0, &unwritten, 0, 2 * ps));
-    change("nothing in memory, never touched", 0, &|dax| dax.map(0, &other, 0, 2 * ps));
+    change("nothing in memory", 1, &|dax| dax.map(0, &unwritten, 0, 2 * ps).unwrap());
+    change("nothing in memory, never touched", 0, &|dax| dax.map(0, &other, 0, 2 * ps).unwrap());
 }
 
 /// cladefs: a vCPU's write of [`STORED`] at `offset` through `guest`, retried as each fault is
@@ -594,12 +594,12 @@ fn refusal_races_changes() {
     let (mut dax, _) = Dax::new(ps, Some(telling)).unwrap();
     let window = dax.window.clone();
     let sealed = TestSource::filled(1, SEALED).source();
-    dax.map(0, &sealed, 0, ps);
+    dax.map(0, &sealed, 0, ps).unwrap();
     let guest = HostGuest { memory, stage: stage.clone(), window, base };
     // Installed, as a load first touches it (TASK-276.6), for the change to take away.
     assert_eq!(load_byte(&guest, 0), SEALED);
 
-    let change = thread::spawn(move || dax.map_zeros(0, ps));
+    let change = thread::spawn(move || dax.map_zeros(0, ps).unwrap());
     // A write faulted on the page, which the window refused, as it maps it read-only.
     let seen = stage.seen(base);
     stage.restrict(base, seen, libc::PROT_READ);
@@ -638,7 +638,7 @@ fn refusals_lifted_still_refuse() {
     let (mut dax, _) = Dax::new(5 * ps, Some(telling)).unwrap();
     let window = dax.window.clone();
     let sealed = TestSource::filled(5, SEALED).source();
-    dax.map(0, &sealed, 0, 5 * ps);
+    dax.map(0, &sealed, 0, 5 * ps).unwrap();
     let guest = Arc::new(HostGuest { memory, stage: stage.clone(), window, base });
     let writer = {
         let guest = guest.clone();
@@ -698,7 +698,7 @@ fn withholding_races_maps() {
     let guest = HostGuest { memory, stage: stage.clone(), window: window.clone(), base };
 
     let map = thread::spawn(move || {
-        dax.map(0, &file, 0, ps);
+        dax.map(0, &file, 0, ps).unwrap();
         dax
     });
     // A load's fault, as KVM makes for the guest.
@@ -886,7 +886,7 @@ fn worker_writes_copy_nothing(vcpu_writes: bool, not_here: NotHere) {
     let window = dax.window.clone();
     // Not in memory as it is mapped, and zeros as it is brought in: not here until a fault.
     let file = TestSource::anonymous(pages).source();
-    dax.map(0, &file, 0, pages * ps);
+    dax.map(0, &file, 0, pages * ps).unwrap();
     let guest = HostGuest { memory, stage: stage.clone(), window: window.clone(), base };
     if not_here == NotHere::LeftOut {
         load(&guest, 0);
@@ -1017,7 +1017,7 @@ fn writes_to_pages_here_copy_them() {
     let (mut dax, _) = Dax::copying(1 * page_size(), telling).unwrap();
     let window = dax.window.clone();
     let sealed = TestSource::filled(1, SEALED);
-    dax.map(0, &sealed.source(), 0, ps);
+    dax.map(0, &sealed.source(), 0, ps).unwrap();
     let guest = HostGuest { memory, stage: stage.clone(), window: window.clone(), base };
     let mut shared = None;
     sealed.each_present(0..1, &mut |present| shared = Some(present.at));
@@ -1084,7 +1084,7 @@ fn worker_writes_of_pages_here_copy_nothing(vcpu_writes: bool) {
     // In memory as it is mapped: installed here as a vCPU's load first touches it,
     // write-protected (TASK-276.6).
     let sealed = TestSource::filled(1, SEALED);
-    dax.map(0, &sealed.source(), 0, ps);
+    dax.map(0, &sealed.source(), 0, ps).unwrap();
     let guest = HostGuest { memory, stage: stage.clone(), window: window.clone(), base };
     assert_eq!(load_byte(&guest, 0), SEALED);
     assert!(stage.pages.lock().unwrap().pages[0].mapped.is_some_and(|mapped| mapped.installed()));
@@ -1167,7 +1167,7 @@ fn private_pages_race_loads() {
     let ps = page_size();
     let (memory, stage, mut dax) = modelled_copying(1);
     let sealed = TestSource::filled(1, SEALED).source();
-    dax.map(0, &sealed, 0, ps);
+    dax.map(0, &sealed, 0, ps).unwrap();
     let window = dax.window.clone();
     let guest =
         HostGuest { memory, stage: stage.clone(), window: window.clone(), base: 64 * ps as usize };
@@ -1221,8 +1221,8 @@ fn private_runs_map_at_once() {
     let (memory, stage, mut dax) = modelled_copying(8);
     let (installed, not_in_memory) =
         (TestSource::filled(4, SEALED).source(), TestSource::anonymous(4).source());
-    dax.map(0, &installed, 0, 4 * ps);
-    dax.map(4 * ps, &not_in_memory, 0, 4 * ps);
+    dax.map(0, &installed, 0, 4 * ps).unwrap();
+    dax.map(4 * ps, &not_in_memory, 0, 4 * ps).unwrap();
     let window = dax.window.clone();
     let base = 64 * ps as usize;
     let guest =
@@ -1281,7 +1281,7 @@ fn private_runs_race_loads() {
     let remapping = Arc::new(Remapping { stage: telling, held: Default::default() });
     let (mut dax, _) = Dax::copying(2 * page_size(), remapping).unwrap();
     let sealed = TestSource::filled(2, SEALED).source();
-    dax.map(0, &sealed, 0, 2 * ps);
+    dax.map(0, &sealed, 0, 2 * ps).unwrap();
     let window = dax.window.clone();
     let guest = Arc::new(HostGuest { memory, stage: stage.clone(), window: window.clone(), base });
     let loading = guest.clone();
@@ -1340,7 +1340,7 @@ fn writes_to_pages_not_here_install_nothing_after_them() {
     guest_thread(VCPU);
     // Not in memory as it is mapped: not here until a fault.
     let file = TestSource::anonymous(4).source();
-    dax.map(0, &file, 0, 4 * ps);
+    dax.map(0, &file, 0, 4 * ps).unwrap();
     let window = dax.window.clone();
     let base = 64 * ps as usize;
     let guest = HostGuest { memory, stage: stage.clone(), window: window.clone(), base };
@@ -1380,7 +1380,7 @@ fn private_pages_go_with_their_unmaps() {
     let ps = page_size();
     let (memory, stage, mut dax) = modelled_copying(1);
     let sealed = TestSource::filled(1, SEALED).source();
-    dax.map(0, &sealed, 0, ps);
+    dax.map(0, &sealed, 0, ps).unwrap();
     let window = dax.window.clone();
     future::block_on(stage.make_private(dax.window.as_ref(), 0, ps)).unwrap();
     let guest = HostGuest { memory, stage, window, base: 64 * ps as usize };
@@ -1388,7 +1388,7 @@ fn private_pages_go_with_their_unmaps() {
         Outcome::Made(read) => assert_eq!(read, STORED),
         _ => panic!("a write to a private page faulted, or failed"),
     }
-    dax.unmap(0, ps);
+    dax.unmap(0, ps).unwrap();
     for _ in 0..ATTEMPTS {
         match guest.access(0, Access::Read, None) {
             Outcome::Made(read) => panic!("an access found a private page gone: {read:#x}"),
@@ -1444,7 +1444,7 @@ fn first_writes_race_changes(racing: Racing) {
     let (memory, stage, mut dax) = modelled_copying(1);
     guest_thread(VCPU);
     let sealed = TestSource::filled(1, SEALED);
-    dax.map(0, &sealed.source(), 0, ps);
+    dax.map(0, &sealed.source(), 0, ps).unwrap();
     assert!(stage.pages.lock().unwrap().pages[0].mapped.is_some_and(|mapped| !mapped.installed()));
     let window = DaxWindow(dax.window.clone());
     let base = 64 * ps as usize;
@@ -1468,8 +1468,8 @@ fn first_writes_race_changes(racing: Racing) {
     let other = TestSource::filled(1, OTHER);
     let change = thread::spawn(move || {
         match racing {
-            Racing::Map => dax.map(0, &other.source(), 0, ps),
-            Racing::Unmap => dax.unmap(0, ps),
+            Racing::Map => dax.map(0, &other.source(), 0, ps).unwrap(),
+            Racing::Unmap => dax.unmap(0, ps).unwrap(),
             Racing::Evict => {
                 let identity = crate::dax::source_identity(&sealed.source());
                 dax.window.unmap_pages_of(identity, &|_| true);
@@ -1575,7 +1575,7 @@ fn first_loads_race_changes() {
     let (memory, stage, mut dax) = modelled_copying(1);
     guest_thread(VCPU);
     let sealed = TestSource::filled(1, SEALED);
-    dax.map(0, &sealed.source(), 0, ps);
+    dax.map(0, &sealed.source(), 0, ps).unwrap();
     let base = 64 * ps as usize;
     let guest = Arc::new(HostGuest { memory, stage, window: dax.window.clone(), base });
     let loading = guest.clone();
@@ -1601,9 +1601,9 @@ fn first_loads_race_changes() {
         }
     });
     let other = TestSource::filled(1, OTHER);
-    dax.map(0, &other.source(), 0, ps);
+    dax.map(0, &other.source(), 0, ps).unwrap();
     assert_eq!(load_byte(&guest, 0), OTHER, "a load after the map read other bytes");
-    dax.unmap(0, ps);
+    dax.unmap(0, ps).unwrap();
     loads.join().unwrap();
     let after = (0..ATTEMPTS).find_map(|_| match guest.access(0, Access::Read, None) {
         Outcome::Made(read) => Some(Some(read)),
@@ -1659,7 +1659,7 @@ fn pages_never_touched_change_with_no_mmap() {
     let sealed = TestSource::filled(4, SEALED).source();
     let maps = || memory.0.lock().unwrap().maps;
     let before = maps();
-    dax.map(0, &sealed, 0, 4 * ps);
+    dax.map(0, &sealed, 0, 4 * ps).unwrap();
     assert_eq!(maps() - before, 0, "a map");
     let window = dax.window.clone();
     let base = 64 * ps as usize;
@@ -1699,7 +1699,7 @@ fn unmaps_empty_private_pages_unmapped() {
     guest_thread(VCPU);
     // Its pages scattered, a run each, which a load installs alone.
     let sealed = TestSource::scattered(8, |_| SEALED).source();
-    dax.map(0, &sealed, 0, 8 * ps);
+    dax.map(0, &sealed, 0, 8 * ps).unwrap();
     let window = dax.window.clone();
     let base = 64 * ps as usize;
     let guest =
@@ -1717,11 +1717,11 @@ fn unmaps_empty_private_pages_unmapped() {
     };
     let (maps, punched, filled) = counts();
     assert_eq!(filled, 3);
-    dax.unmap(0, 4 * ps);
+    dax.unmap(0, 4 * ps).unwrap();
     assert_eq!(counts(), (maps + 1, punched, 1), "an unmap of pages installed and private");
-    dax.unmap(4 * ps, 2 * ps);
+    dax.unmap(4 * ps, 2 * ps).unwrap();
     assert_eq!(counts(), (maps + 1, punched + 1, 0), "an unmap of a private page alone");
-    dax.unmap(6 * ps, 2 * ps);
+    dax.unmap(6 * ps, 2 * ps).unwrap();
     assert_eq!(counts(), (maps + 1, punched + 1, 0), "an unmap of pages never touched");
     assert_eq!(stage.private_pages(), 0);
     for page in 0..8 {
@@ -1801,13 +1801,13 @@ fn copies_race_maps() {
     let (memory, stage, mut dax) = modelled_copying(1);
     guest_thread(VCPU);
     let (first, second) = (TestSource::filled(1, FIRST), TestSource::filled(1, SECOND));
-    dax.map(0, &first.source(), 0, ps);
+    dax.map(0, &first.source(), 0, ps).unwrap();
     let guest = Arc::new(guest_of(memory, &stage, &dax));
     let storing = guest.clone();
     let vcpu = thread::spawn(move || assert!(stored(&storing, 0, 1), "the write was refused"));
     let mapped = second.source();
     let map = thread::spawn(move || {
-        dax.map(0, &mapped, 0, ps);
+        dax.map(0, &mapped, 0, ps).unwrap();
         dax
     });
     vcpu.join().unwrap();
@@ -1848,7 +1848,7 @@ fn copies_race_evictions() {
     let (memory, stage, mut dax) = modelled_copying(1);
     guest_thread(VCPU);
     let extent = TestSource::evictable(1, FIRST);
-    dax.map(0, &extent.source(), 0, ps);
+    dax.map(0, &extent.source(), 0, ps).unwrap();
     let guest = Arc::new(guest_of(memory, &stage, &dax));
     let storing = guest.clone();
     let vcpu = thread::spawn(move || assert!(stored(&storing, 0, 1), "the write was refused"));
@@ -1886,7 +1886,7 @@ fn copies_race_their_bound() {
     let (memory, stage, mut dax) = modelled_copying_at_most(2, 1);
     guest_thread(VCPU);
     let source = TestSource::filled(2, FIRST);
-    dax.map(0, &source.source(), 0, 2 * ps);
+    dax.map(0, &source.source(), 0, 2 * ps).unwrap();
     let guest = Arc::new(guest_of(memory, &stage, &dax));
     let vcpus: Vec<_> = (0..2)
         .map(|page| {
@@ -1941,7 +1941,7 @@ fn sub_host_page_remap_races_make_private(private: Private) {
     .unwrap();
     let src_a = TestSource::filled(1, FIRST).source();
     let src_b = TestSource::filled(1, SECOND).source();
-    dax.map(0, &src_a, 0, ps);
+    dax.map(0, &src_a, 0, ps).unwrap();
     let mut new_phys = None;
     src_b.each_present(0..1, &mut |present| new_phys = Some(present.at));
     let new_phys = new_phys.expect("src_b is in memory");
@@ -2025,7 +2025,7 @@ fn unaligned_sub_host_page_remap_races_make_private(private: Private) {
     .unwrap();
     let src_a = TestSource::filled(1, FIRST).source();
     let src_b = TestSource::filled(1, SECOND).source();
-    dax.map(0, &src_a, 0, ps);
+    dax.map(0, &src_a, 0, ps).unwrap();
     let mut new_phys = None;
     src_b.each_present(0..1, &mut |present| new_phys = Some(present.at));
     let new_phys = new_phys.expect("src_b is in memory");

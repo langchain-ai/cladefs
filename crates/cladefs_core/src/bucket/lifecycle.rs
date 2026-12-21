@@ -26,7 +26,7 @@ use crate::open_cell::Opening;
 use crate::{CellId, ExtentId, OpenCell, VolatileSlice};
 use base32_id::Padded;
 use bucket_cell::faults::{Fault, Faults, Faulty};
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use futures::StreamExt as _;
 use futures::stream::BoxStream;
 use object_store::path::Path as Key;
@@ -456,6 +456,25 @@ impl Made {
         let dir = tempfile::tempdir().unwrap();
         // The host the base is made on, and its version: another's than the one measured.
         let elsewhere = gated(objects, storage);
+        // Format the bucket's gates before writing base objects so `host()`'s `new_cell` sees a
+        // bucket gated at `storage` rather than an unformatted pre-ratchet bucket.
+        let initial = formats::gates::Gates {
+            storage: storage.unwrap_or(formats::gates::CURRENT_STORAGE),
+            ..formats::gates::Gates::current()
+        };
+        let meta = bucket_cell::metadata::Metadata::new(
+            initial,
+            std::collections::BTreeSet::from([initial.storage]),
+        )
+        .encode();
+        bucket_cell::Bucket::put(
+            &*elsewhere,
+            bucket_cell::layout::METADATA,
+            bucket_cell::Bytes::from(meta),
+            bucket_cell::bucket::PutMode::Overwrite,
+        )
+        .await
+        .unwrap();
         let capacity = (8 * extents * BLOCK as u64).max(1 << 30);
         let made = dir.path().join("made");
         // Test harness scratch directories outside the simulation.
@@ -465,18 +484,40 @@ impl Made {
         Self { dir, version, capacity }
     }
 
-    /// A copy of the version, made at `name` on the host measured, kept in `bucket`, and opened:
-    /// as the daemon's `CreateCell` with a version, then the open cell's opening, make it.
-    async fn copied(&self, bucket: &Arc<RoutedBucket>, name: &str) -> OpenCell {
+    /// A copy of the version, made at `name` on the host measured, kept in `bucket`, and opened
+    /// via `OpenCell::create_at_version` (requires `storage >= STORAGE_READER_PINS` to hold an
+    /// expiring `ReaderPin` keeper, board 18895).
+    async fn copied(&self, bucket: &Arc<ObjectBucket>, name: &str) -> OpenCell {
         let ((cell, version), capacity) = (self.version, self.capacity);
         let url = super::tests::url_of(bucket);
         let description = local_cell::Description { block_size: BLOCK as u32, capacity, cell };
         let kind = bucket_cell::cell::Kind::Disk;
-        host_fs::may_block(|| {
+        host_fs::blocking_async(|| {
             OpenCell::create_at_version(&self.at(name), (&url, kind), description, version)
         })
+        .await
         .unwrap();
         opening().take(self.at(name), capacity, cell, None).await.unwrap()
+    }
+
+    /// A [`crate::read_only::VersionReader`] for the version on `bucket` using a test external
+    /// hold so storage-v6 (`STORAGE_EPOCH_STATES`) restore-cost tests measure recovery without
+    /// acquiring a `ReaderPin`.
+    async fn reader(&self, bucket: &Arc<ObjectBucket>) -> crate::read_only::VersionReader {
+        let (cell, version) = self.version;
+        let read = bucket_cell::states::read_trusted(&**bucket, cell).await.unwrap();
+        let head = read.head().unwrap().expect("version cell head missing");
+        crate::read_only::VersionReader::recover(
+            Arc::clone(crate::Host::process()),
+            Arc::clone(bucket),
+            cell,
+            version,
+            head,
+            None,
+            local_cell::upload::VersionHold::external(Arc::new(())),
+        )
+        .await
+        .unwrap()
     }
 
     /// The path of the open cell `name` on the host measured.
@@ -490,7 +531,7 @@ impl Made {
 async fn based(
     extents: u64,
     made: &Path,
-    (capacity, bucket): (u64, &Arc<RoutedBucket>),
+    (capacity, bucket): (u64, &Arc<ObjectBucket>),
     run: &mut Run,
 ) -> (CellId, u64) {
     let base = kept_in(made.join("base"), (capacity, None), bucket, idle()).await.unwrap();
@@ -522,7 +563,7 @@ async fn based(
 /// host does once, not for each restore: its conditional writes probed, a block of object IDs
 /// taken. Made so without the environment, which the base's open cells' threads, and the S3
 /// server's, may read meanwhile (TASK-444.16).
-async fn host(bucket: &Arc<RoutedBucket>) {
+async fn host(bucket: &Arc<ObjectBucket>) {
     crate::host_cell::use_host_bucket(url_of(bucket));
     bucket.probed(rand::random()).await.unwrap();
     host_cell::new_cell(bucket, DEFAULT_TENANT).await.unwrap();
@@ -530,13 +571,13 @@ async fn host(bucket: &Arc<RoutedBucket>) {
 
 /// The bucket of `objects` as a host gated at `storage` sees it, if given; else at the tests'
 /// gate, this build's.
-fn gated(objects: &Arc<dyn ObjectStore>, storage: Option<u32>) -> Arc<RoutedBucket> {
+fn gated(objects: &Arc<dyn ObjectStore>, storage: Option<u32>) -> Arc<ObjectBucket> {
     let bucket = ObjectBucket::new(objects.clone(), "");
     let bucket = match storage {
         Some(storage) => bucket.with_ratchet(bucket_cell::testing::ratchet_at(storage)),
         None => bucket,
     };
-    Arc::new(bucket.unrouted())
+    Arc::new(bucket)
 }
 
 /// A bucket's objects in memory.
@@ -572,7 +613,7 @@ async fn lifecycle(extents: u64, latency: Duration) {
     let made = Made::new(extents, &objects, &mut run).await;
     // The host measured: a bucket of its own over the same objects, which decoded nothing yet, and
     // directories of its own.
-    let bucket = Arc::new(ObjectBucket::new(objects, "").unrouted());
+    let bucket = Arc::new(ObjectBucket::new(objects, ""));
     host(&bucket).await;
     let at = |name: &str| made.at(name);
     run.late(true);
@@ -717,39 +758,16 @@ async fn bucket_lifecycle_by_phase() {
 /// evidence read once for both, 1 in 1.
 ///
 /// cladefs: since board 15702 (commit 63580aa47a) `recover_version_with_head` tries direct
-/// checkpoint GET without a LIST and `finish_fork` reuses the already-confirmed `AtVersion`
-/// checkpoint without re-probing, tightening cold copy-open to 2 in 2 and cold/warm fork to 4 in 4
-/// (board 15940).
-///
-/// cladefs: of layout 38 (storage 5), whose heads hold their progress. Board 16480's trusted read
-/// of a version opened (doc-33, Trusting a state) is the cold copy-open's read of the base's head,
-/// one GET of a 38 head, read once (board 16428).
-#[tokio::test(flavor = "multi_thread")]
-async fn restores_ask_the_bucket_what_the_protocol_needs() {
-    let costs = restore_costs(bucket_cell::layout::STORAGE_SHARED_FAST_WAL).await;
-    assert_eq!(
-        costs,
-        [
-            ("cold copy-open", (2, 2)),
-            ("cold fork", (4, 4)),
-            ("cold fork-open", (3, 3)),
-            ("warm fork", (4, 4)),
-            ("warm fork-open", (2, 2)),
-        ]
-    );
-}
-
-/// [`restores_ask_the_bucket_what_the_protocol_needs`] of layout 39 (storage 6), as doc-33 costs
-/// it (Readers, Costs; board 16633): a version's trusted read is the base's record read and its
-/// epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states listed,
-/// then the newest state read and the record read again at once: 5 requests in 3 round trips,
-/// where 38's head was one GET. So the cold copy-open reads that, then the checkpoint the state
-/// names, 6 in 4 (6 in 5 before board 16633, the record read again after the state's GET), and a
-/// fork 8 in 6 (8 in 7). A fork's first open, its record never claimed, has no state to look for:
-/// one CAS ("a warm fork's open stays at today's two round trips").
+/// Restore round-trip costs at the write floor (`OLDEST_WRITABLE_STORAGE`, layout 41), as doc-33
+/// costs it (Readers, Costs; board 16633): a version's trusted read is the base's record read and
+/// its epochs' paths listed at once (`<C>e/`, by delimiter, board 16604), its epoch's states
+/// listed, then the newest state read and the record read again at once (5 requests in 3 round
+/// trips). Cold copy-open reads that plus the checkpoint the state names (6 in 4), and a fork 8 in
+/// 6. A fork's first open, its record never claimed, has no state to look for: one CAS ("a warm
+/// fork's open stays at today's two round trips").
 #[tokio::test(flavor = "multi_thread")]
 async fn restores_of_layout_39_ask_the_bucket_what_doc_33_costs() {
-    let costs = restore_costs(bucket_cell::layout::STORAGE_EPOCH_STATES).await;
+    let costs = restore_costs(formats::gates::OLDEST_WRITABLE_STORAGE).await;
     assert_eq!(
         costs,
         [
@@ -771,8 +789,8 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
     host(&bucket).await;
     let at = |name: &str| made.at(name);
     run.late(true);
-    let taken = run.phase("cold copy-open", async || made.copied(&bucket, "copy").await).await;
-    run.phase("cold fork", async || taken.fork(at("cold"), DEFAULT_TENANT).await.unwrap()).await;
+    let taken = run.phase("cold copy-open", async || made.reader(&bucket).await).await;
+    run.phase("cold fork", async || taken.fork(&at("cold"), DEFAULT_TENANT).await.unwrap()).await;
     let cold = run
         .phase("cold fork-open", async || {
             let cold = open(&at("cold")).await;
@@ -780,7 +798,7 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
             cold
         })
         .await;
-    run.phase("warm fork", async || taken.fork(at("vm"), DEFAULT_TENANT).await.unwrap()).await;
+    run.phase("warm fork", async || taken.fork(&at("vm"), DEFAULT_TENANT).await.unwrap()).await;
     let vm = run.phase("warm fork-open", async || open(&at("vm")).await).await;
     let costs: Vec<_> =
         (run.phases.iter()).map(|(phase, asked, _)| (*phase, asked.cost())).collect();
@@ -793,9 +811,9 @@ async fn restore_costs(storage: u32) -> Vec<(&'static str, (u64, usize))> {
 /// (bytes downloaded stay constant regardless of base extent count) and takes at most 2 serial
 /// bucket round trips (down from 9), while taking a version snapshot (`make_version`) performs 0
 /// synchronous bucket round trips and downloads/re-uploads none of its own state (down from 18
-/// serial RTTs and double checkpoint upload). cladefs: of layout 38 (storage 5) and 39 (storage
-/// 6) alike: a deletion is a CAS of the cell's record, which a read of the record alone decides,
-/// no state read (doc-33, Cells made off the bucket path: "DeleteCell is one CAS").
+/// serial RTTs and double checkpoint upload). cladefs: a deletion is a CAS of the cell's taking
+/// record, which a read of the record alone decides, no state read (doc-33, Cells made off the
+/// bucket path: "DeleteCell is one CAS").
 #[tokio::test(flavor = "multi_thread")]
 async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
     let measure = async |extents: u64, storage: u32| {
@@ -805,8 +823,8 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         host(&bucket).await;
         let at = |name: &str| made.at(name);
         run.late(true);
-        let taken = made.copied(&bucket, "copy").await;
-        taken.fork(at("vm"), DEFAULT_TENANT).await.unwrap();
+        let taken = made.reader(&bucket).await;
+        taken.fork(&at("vm"), DEFAULT_TENANT).await.unwrap();
         let vm = opened_read(&at("vm")).await;
         write_and_commit(&vm).await;
         let (snap_id, snap_asked, snap_events) =
@@ -843,7 +861,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
         );
 
         // Also check deleting an unwritten closed fork.
-        taken.fork(at("unwritten"), DEFAULT_TENANT).await.unwrap();
+        taken.fork(&at("unwritten"), DEFAULT_TENANT).await.unwrap();
         let unwritten = opened_read(&at("unwritten")).await;
         unwritten.close().await;
         let (_, del_unw_asked, del_unw_events) = run
@@ -868,12 +886,11 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
             del_unw_asked.cost(),
             said(&del_unw_events)
         );
-        taken.close().await;
+        drop(taken);
         (del_asked.down, del_unw_asked.down)
     };
 
-    use bucket_cell::layout::{STORAGE_EPOCH_STATES, STORAGE_SHARED_FAST_WAL};
-    for storage in [STORAGE_SHARED_FAST_WAL, STORAGE_EPOCH_STATES] {
+    for storage in [formats::gates::OLDEST_WRITABLE_STORAGE, formats::gates::CURRENT_STORAGE] {
         let (written_small, unwritten_small) = measure(64, storage).await;
         let (written_large, unwritten_large) = measure(512, storage).await;
         assert_eq!(
@@ -900,7 +917,7 @@ async fn delete_and_snapshot_ask_the_bucket_what_the_protocol_needs() {
 async fn restores_refused_to_placements_superseded_since_their_forks() {
     let (objects, mut run) = recorded(memory(), 16, Duration::ZERO);
     let made = Made::new(16, &objects, &mut run).await;
-    let bucket = Arc::new(ObjectBucket::new(objects.clone(), "").unrouted());
+    let bucket = Arc::new(ObjectBucket::new(objects.clone(), ""));
     host(&bucket).await;
     let taken = made.copied(&bucket, "copy").await;
     let clone = taken.fork(made.at("vm"), DEFAULT_TENANT).await.unwrap();
@@ -929,7 +946,7 @@ async fn uploads_after_restores() {
     let server = bucket_cell::s3_server::S3Server::start(None);
     let (objects, mut run) = recorded(server.objects(), 16, Duration::ZERO);
     let made = Made::new(16, &objects, &mut run).await;
-    let bucket = Arc::new(ObjectBucket::new(server.objects(), "").unrouted());
+    let bucket = Arc::new(ObjectBucket::new(server.objects(), ""));
     host(&bucket).await;
     let taken = made.copied(&bucket, "copy").await;
     for restore in 0..restores {
@@ -979,7 +996,7 @@ async fn restores_connect_to_the_bucket_no_more() {
     let (objects, mut run) = recorded(server.objects(), 16, Duration::ZERO);
     let made = Made::new(16, &objects, &mut run).await;
     // The host measured: a client of its own, its own pool of connections, as another host's.
-    let bucket = Arc::new(ObjectBucket::new(server.objects(), "").unrouted());
+    let bucket = Arc::new(ObjectBucket::new(server.objects(), ""));
     host(&bucket).await;
     // Current-thread runtime (as board 7058) and three pooled connections opened on it before the
     // restores: `open` runs on the separate multi-threaded `bucket_runtime()`, so its next request
@@ -1016,76 +1033,4 @@ async fn restores_connect_to_the_bucket_no_more() {
     }
     taken.close().await;
     assert_eq!(connected, [(0, 0); 3]);
-}
-
-/// TASK-633.7: a version of a cell of one bucket, forked on a host of another: its child is a cell
-/// of the host's bucket, its ID that bucket's, its head there; it reads what it inherited. A host
-/// forks into its own region's bucket, as a host of that region (doc-23).
-///
-/// TASK-633.8: the fork starts the version's mirror in the host's bucket, in the background, which
-/// marks it there and moves the child's reference there from the parent's bucket.
-#[tokio::test(flavor = "multi_thread")]
-async fn versions_forked_on_a_host_of_another_bucket_make_children_there() {
-    use bucket_cell::identity::Details;
-    let dir = tempfile::tempdir().unwrap();
-    let url = |name: &str| {
-        // Test harness file-bucket directory outside the simulation.
-        std::fs::create_dir(dir.path().join(name)).unwrap();
-        format!("file://{}", dir.path().join(name).display())
-    };
-    let (url_a, url_b) = (url("a"), url("b"));
-    crate::bucket::format_bucket(&url_a, Details::default()).unwrap();
-    assert_eq!(crate::bucket::add_bucket(&url_a, &url_b, Details::default()).unwrap().number, 2);
-    let (bucket_a, bucket_b) =
-        (host_cell::bucket(&url_a).unwrap(), host_cell::bucket(&url_b).unwrap());
-    let capacity = 1 << 30;
-
-    // The base, a cell of bucket A, and its version, made on a host of A.
-    let cell = host_cell::new_cell(&bucket_a, DEFAULT_TENANT).await.unwrap();
-    assert_eq!(cell.id >> 48, 1);
-    let base_path = dir.path().join("base");
-    let base = kept_in(&base_path, (capacity, Some(cell)), &bucket_a, idle()).await.unwrap();
-    let extent = ExtentId { cell: cell.id, sequence: base.info().unwrap().sequence_floor };
-    let data = pattern(3, BLOCK);
-    base.write(extent, 0, &[VolatileSlice::from(&data[..])]).await.unwrap();
-    base.commit(None).await.unwrap();
-    drop(base);
-    let base = open(&base_path).await;
-    let version = base.uploaded_version_at(dir.path().join("version-a")).await.unwrap();
-    drop(base);
-
-    // On a host of B: the version opened there, then forked.
-    let at = dir.path().join("version-b");
-    let description = local_cell::Description { block_size: BLOCK as u32, capacity, cell };
-    let kind = bucket_cell::cell::Kind::Disk;
-    host_fs::may_block(|| {
-        OpenCell::create_at_version(&at, (&url_of(&bucket_b), kind), description, version)
-    })
-    .unwrap();
-    let opened = opening().take(&at, capacity, cell, None).await.unwrap();
-    let child_path = dir.path().join("child");
-    let child = opened.fork(&child_path, DEFAULT_TENANT).await.unwrap();
-    assert_eq!(child.id >> 48, 2, "the child is not a cell of the host's bucket");
-
-    let raw = |url: &str| ObjectBucket::from_url(url).unwrap();
-    let head =
-        async |bucket: &ObjectBucket, cell| bucket_cell::head::get(bucket, cell).await.unwrap();
-    let childs = head(&raw(&url_b), child).await.expect("the child's head is not in B");
-    assert!(head(&raw(&url_a), child).await.is_none(), "the child's head is in A");
-    let origin = childs.origin().expect("the child names no origin");
-    let reference = bucket_cell::layout::reference(cell, origin.at, child);
-    let got = async |url: &str, key: &str| {
-        bucket_cell::bucket::get(&raw(url), key).await.unwrap().is_some()
-    };
-    let mirrored = bucket_b.mirror_wanted(child, origin);
-    assert_eq!(mirrored.await.unwrap(), None, "not mirrored");
-    let marker = bucket_cell::layout::mirror(cell, origin.at);
-    assert_eq!((got(&url_a, &marker).await, got(&url_b, &marker).await), (false, true));
-    assert_eq!((got(&url_a, &reference).await, got(&url_b, &reference).await), (false, true));
-    drop(opened);
-
-    let child = open(&child_path).await;
-    let mut read = vec![0; BLOCK];
-    child.read(extent, 0, &mut [crate::VolatileSliceMut::from(&mut read[..])]).await.unwrap();
-    assert!(read == data, "the child reads another than its parent's data");
 }

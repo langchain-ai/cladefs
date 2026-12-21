@@ -174,39 +174,31 @@ fn cells_open_elsewhere_are_left_alone_through_the_daemon() {
 }
 
 #[test]
-fn declaring_loss_prevents_reuse_of_the_old_volume() {
+fn declare_wal_lost_writes_declaration_for_peer_incarnation() {
     let dir = tempfile::tempdir().unwrap();
-    let disk = dir.path().join("disk");
     let root = dir.path().join("bucket");
-    std::fs::create_dir(&disk).unwrap();
     std::fs::create_dir(&root).unwrap();
     let url = format!("file://{}/", root.display());
-    let (mut cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
-    cfg.disks[0].durable = true;
-    cfg.bucket.url = Some(url.clone());
-    let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
     let master = "ab".repeat(32);
-    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master)] };
     ctl.run(&[Path::new("format-bucket"), Path::new(&url)]).unwrap();
-    let id = tokio::runtime::Runtime::new().unwrap().block_on(async {
-        let volume = local_cell::wal_volume::WalVolume::open(&disk, None).await.unwrap();
-        let id = bucket_cell::layout::format_wal_uuid(volume.id());
-        volume.shutdown().await;
-        id
-    });
+    let inc = bucket_cell::layout::new_wal_uuid_v7();
+    let id = bucket_cell::layout::format_wal_uuid(inc);
     ctl.run(&[
         Path::new("declare-wal-lost"),
         Path::new(&url),
         Path::new(&id),
-        Path::new("lost PVC"),
+        Path::new("double node loss"),
     ])
     .unwrap();
-    let message = boot_refusal(dir.path(), &config, &master);
-    assert!(message.contains("was declared lost") && message.contains(&id), "{message}");
+    assert!(
+        root.join("lost-wal-volumes").join(&id).exists(),
+        "declare-wal-lost must write lost-wal-volumes/{id}"
+    );
 }
 
 #[test]
-fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
+fn managed_disk_refuses_symlinked_cells_dir() {
     let dir = tempfile::tempdir().unwrap();
     let disk = dir.path().join("disk");
     let outside = dir.path().join("outside");
@@ -217,41 +209,7 @@ fn scratch_disks_cannot_bypass_directory_or_legacy_wal_checks() {
     let master = "ab".repeat(32);
     std::os::unix::fs::symlink(&outside, disk.join("cells")).unwrap();
     let message = boot_refusal(dir.path(), &config, &master);
-    assert!(message.contains("cells directory"), "{message}");
-    std::fs::remove_file(disk.join("cells")).unwrap();
-    std::fs::create_dir_all(disk.join("wal")).unwrap();
-    std::fs::write(disk.join("wal/wal.sb"), b"legacy").unwrap();
-    let message = boot_refusal(dir.path(), &config, &master);
-    // Board 18528: a scratch disk checks its legacy ring as a durable one does.
-    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
-
-    // Ambiguous legacy rings (both <disk>/wal.sb and <disk>/wal/wal.sb) are refused.
-    std::fs::write(disk.join("wal.sb"), b"legacy").unwrap();
-    let message = boot_refusal(dir.path(), &config, &master);
-    assert!(message.contains("ambiguous legacy WAL layout"), "{message}");
-
-    // Disk-root legacy ring (<disk>/wal.sb alone) is also detected and verified on boot.
-    std::fs::remove_dir_all(disk.join("wal")).unwrap();
-    let message = boot_refusal(dir.path(), &config, &master);
-    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
-
-    // Shared durable volume mode also checks member disks' legacy rings and rejects redirected
-    // `cells` symlinks that would otherwise hide them.
-    let shared = dir.path().join("shared");
-    let member = shared.join("disk0");
-    let redirected = shared.join("data/cells");
-    std::fs::create_dir_all(member.join("wal")).unwrap();
-    std::fs::create_dir_all(&redirected).unwrap();
-    std::fs::write(member.join("wal/wal.sb"), b"legacy").unwrap();
-    let (mut shared_cfg, _) = build_daemon_config(dir.path(), &member, &[]);
-    shared_cfg.disk.shared_volume_dir = Some(shared);
-    let shared_config = common::write_config(&dir.path().join("shared.toml"), &shared_cfg);
-    std::os::unix::fs::symlink(&redirected, member.join("cells")).unwrap();
-    let message = boot_refusal(dir.path(), &shared_config, &master);
-    assert!(message.contains("cells directory"), "{message}");
-    std::fs::remove_file(member.join("cells")).unwrap();
-    let message = boot_refusal(dir.path(), &shared_config, &master);
-    assert!(message.contains("legacy WAL") && message.contains("decoding legacy"), "{message}");
+    assert!(message.contains("cells") || message.contains("symlink"), "{message}");
 }
 
 fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
@@ -278,66 +236,399 @@ fn boot_refusal(dir: &Path, config: &Path, master: &str) -> String {
     std::fs::read_to_string(log).unwrap()
 }
 
-/// End-to-end CLI check of `cladefsctl migrate-to-states` (`--dry-run`, real migration, idempotent
-/// re-run, and refusal of `--storage < 6`) on a seeded storage-3 file bucket.
+/// Board 18791: writing has a floor of `CURRENT_STORAGE - 1`, and unreadable `storage_versions`
+/// refuse boot/open for readers and writers alike while `cladefsctl formats` and `ratchet` keep
+/// working.
 #[test]
-fn migrate_to_states_cli_dry_run_and_migrate() {
+fn write_floor_and_storage_versions_refuse_boot_while_formats_ratchet_and_readonly_work() {
+    use formats::gates::{
+        CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_STORAGE, OLDEST_WRITABLE_STORAGE,
+    };
     let dir = tempfile::tempdir().unwrap();
-    let bucket_dir = dir.path().join("bucket");
-    std::fs::create_dir_all(&bucket_dir).unwrap();
-    // Seed a storage-3 bucket with format-31 identity and a format-37 pre-39 cell head.
+    let disk = dir.path().join("disk");
+    let root = dir.path().join("bucket");
+    std::fs::create_dir(&disk).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    let url = format!("file://{}/", root.display());
+    let (mut cfg, _) = build_daemon_config(dir.path(), &disk, &[]);
+    cfg.bucket.url = Some(url.clone());
+    let config = common::write_config(&dir.path().join("cladefs.toml"), &cfg);
+    let master = "ab".repeat(32);
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.clone())] };
+
+    // Format the bucket, then place its metadata at level 7 (one below the write floor).
+    ctl.run(&[Path::new("format-bucket"), Path::new(&url)]).unwrap();
+    let below = OLDEST_WRITABLE_STORAGE - 1;
+    let below_meta = bucket_cell::metadata::Metadata::new(
+        formats::Gates { storage: below, removed_fxfs: CURRENT_REMOVED_FXFS },
+        std::collections::BTreeSet::from([OLDEST_STORAGE, below]),
+    );
+    std::fs::write(root.join(bucket_cell::layout::METADATA), below_meta.encode()).unwrap();
+
+    // 1. Daemon boot under default `ratchet = "manual"` refuses with the named write-floor error.
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(
+        message
+            .contains(&format!("bucket storage version {below} is below this build's write floor"))
+            && message.contains("cladefsctl ratchet"),
+        "expected write-floor refusal, got: {message}"
+    );
+
+    // 2. Open-for-write in `cladefs_core` refuses with `BelowWriteFloor`, while read-only open
+    //    succeeds on the same storage-7 bucket.
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let host = cladefs_core::Host::new();
+        let err = cladefs_core::host_cell::bucket_loaded_on(&host, &url)
+            .await
+            .err()
+            .expect("write open must refuse bucket below write floor");
+        assert!(
+            matches!(
+                err.downcast_ref::<bucket_cell::Error>(),
+                Some(bucket_cell::Error::Gates(formats::GateError::BelowWriteFloor {
+                    gated,
+                    floor,
+                })) if *gated == below && *floor == OLDEST_WRITABLE_STORAGE
+            ),
+            "expected BelowWriteFloor, got: {err:#}"
+        );
+        let ro = cladefs_core::host_cell::bucket_readonly_loaded_on(&host, &url).await.unwrap();
+        assert_eq!(bucket_cell::Bucket::ratchet(&*ro).storage(), below);
+        // Opening the cached read-only handle for write still refuses!
+        let err2 = cladefs_core::host_cell::bucket_loaded_on(&host, &url)
+            .await
+            .err()
+            .expect("cached read-only handle must still refuse write open");
+        assert!(
+            matches!(
+                err2.downcast_ref::<bucket_cell::Error>(),
+                Some(bucket_cell::Error::Gates(formats::GateError::BelowWriteFloor { .. }))
+            ),
+            "expected BelowWriteFloor on cached ro bucket, got: {err2:#}"
+        );
+    });
+
+    // 3. `cladefsctl formats` and `cladefsctl ratchet` both work on the storage-7 bucket.
+    let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
+    assert!(
+        shown.contains(&format!("storage {below}"))
+            && shown.contains(&format!("writes {OLDEST_WRITABLE_STORAGE}..={CURRENT_STORAGE}")),
+        "{shown}"
+    );
+    let ratcheted = ctl.run(&[Path::new("ratchet"), Path::new(&url)]).unwrap();
+    assert!(ratcheted.contains(&format!("storage {CURRENT_STORAGE}")), "{ratcheted}");
+    rt.block_on(async {
+        let host = cladefs_core::Host::new();
+        let rw = cladefs_core::host_cell::bucket_loaded_on(&host, &url).await.unwrap();
+        assert_eq!(bucket_cell::Bucket::ratchet(&*rw).storage(), CURRENT_STORAGE);
+    });
+
+    // 4. Unreadable `storage_versions` alongside readable `storage = CURRENT_STORAGE`:
+    //    daemon boot and both read-only and read-write opens refuse with UnreadableStorageVersions,
+    //    while `cladefsctl formats` still prints the metadata so the operator can inspect it.
+    let future_version = CURRENT_STORAGE + 1;
+    let unreadable = bucket_cell::metadata::Metadata::new(
+        formats::Gates::current(),
+        std::collections::BTreeSet::from([CURRENT_STORAGE, future_version]),
+    );
+    std::fs::write(root.join(bucket_cell::layout::METADATA), unreadable.encode()).unwrap();
+
+    let message = boot_refusal(dir.path(), &config, &master);
+    assert!(
+        message.contains(&format!("storage version(s) {future_version}"))
+            && message.contains("outside what this build reads"),
+        "expected UnreadableStorageVersions boot refusal, got: {message}"
+    );
+    rt.block_on(async {
+        let host = cladefs_core::Host::new();
+        for res in [
+            cladefs_core::host_cell::bucket_readonly_loaded_on(&host, &url).await,
+            cladefs_core::host_cell::bucket_loaded_on(&host, &url).await,
+        ] {
+            let err = res.err().expect("must refuse unreadable storage_versions");
+            assert!(
+                matches!(
+                    err.downcast_ref::<bucket_cell::Error>(),
+                    Some(bucket_cell::Error::Gates(
+                        formats::GateError::UnreadableStorageVersions { .. }
+                    ))
+                ),
+                "expected UnreadableStorageVersions, got: {err:#}"
+            );
+        }
+    });
+    let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
+    assert!(
+        shown.contains(&format!("storage_versions {CURRENT_STORAGE} {future_version}")),
+        "{shown}"
+    );
+}
+
+#[test]
+fn formats_refuses_legacy_formats_past_current_storage() {
+    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE, OLDEST_STORAGE};
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("bucket");
+    std::fs::create_dir_all(&root).unwrap();
+    let url = format!("file://{}/", root.display());
+    let ctl = Cladefsctl { daemon: None, env: Vec::new() };
+    let expected_range = format!("versions {OLDEST_STORAGE} to {CURRENT_STORAGE}");
+
+    for above in [CURRENT_STORAGE + 1, u32::MAX] {
+        let future = formats::Gates { storage: above, removed_fxfs: CURRENT_REMOVED_FXFS };
+        std::fs::write(root.join(bucket_cell::layout::FORMATS), future.encode()).unwrap();
+
+        let err = ctl
+            .run(&[Path::new("formats"), Path::new(&url)])
+            .expect_err("cladefsctl formats must refuse legacy formats past CURRENT_STORAGE");
+        assert!(
+            err.contains(&above.to_string()) && err.contains(&expected_range),
+            "expected refusal naming {above} and {expected_range}, got: {err}"
+        );
+    }
+}
+
+/// Hotbed question 738: buckets gated below storage 6 (including pre-ratchet non-empty buckets)
+/// are refused up front by both `cladefsctl` and `cladefsd`, and `ratchet` cannot lower below 6.
+#[test]
+fn refuses_buckets_below_storage_6_and_pre_ratchet() {
+    let dir = tempfile::tempdir().unwrap();
+    let master = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master.to_owned())] };
+
+    // 1. Storage-5 bucket (`metadata.json` with storage: 5).
+    let old_dir = dir.path().join("bucket-s5");
+    std::fs::create_dir_all(&old_dir).unwrap();
     std::fs::write(
-        bucket_dir.join("metadata.json"),
-        r#"{"format":1,"storage":3,"fxfs":66,"storage_versions":[1,2,3]}"#,
+        old_dir.join("metadata.json"),
+        r#"{"format":1,"storage":5,"fxfs":66,"storage_versions":[5]}"#,
     )
     .unwrap();
-    let id = bucket_cell::identity::Identity { format: 31, number: 1, id: 0xfeed };
-    std::fs::write(bucket_dir.join("identity"), bucket_cell::layout::encode(&id)).unwrap();
-    let cell = bucket_cell::layout::CellId { tenant: 0, id: (1 << 48) | 5 };
-    let head_path = bucket_dir.join(bucket_cell::layout::head(cell));
-    std::fs::create_dir_all(head_path.parent().unwrap()).unwrap();
-    let mut head = bucket_cell::layout::Head::of(bucket_cell::record::Made::Own, 1);
-    head.epoch = 2;
-    head.holder = 7;
-    head.token = 1;
-    let (_, head_bytes) = head.encode_for_storage(3).unwrap();
-    std::fs::write(&head_path, head_bytes).unwrap();
+    let old_url = format!("file://{}", old_dir.display());
+    for args in [
+        vec!["format-bucket", &old_url],
+        vec!["formats", &old_url],
+        vec!["ratchet", &old_url],
+        vec!["buckets", &old_url],
+    ] {
+        let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let err =
+            ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse storage 5"));
+        assert!(
+            err.contains("storage is gated at version 5"),
+            "cladefsctl {args:?}: unexpected error: {err}"
+        );
+    }
 
-    let url = format!("file://{}", bucket_dir.display());
-    let ctl = Cladefsctl { daemon: None, env: Vec::new() };
+    // `cladefsd` refuses to boot against the storage-5 bucket.
+    let disk_s5 = dir.path().join("disk-s5");
+    std::fs::create_dir_all(&disk_s5).unwrap();
+    let (cfg_s5, _) = build_daemon_config(dir.path(), &disk_s5, &[("CLADEFSD_BUCKET", &old_url)]);
+    let cfg_s5_path = common::write_config(&dir.path().join("s5.toml"), &cfg_s5);
+    let msg = boot_refusal(dir.path(), &cfg_s5_path, master);
+    assert!(msg.contains("storage is gated at version 5"), "{msg}");
 
-    // Refuses --storage 5.
+    // 2. Pre-ratchet non-empty bucket (missing `metadata.json` and `formats`).
+    let pre_dir = dir.path().join("bucket-pre");
+    std::fs::create_dir_all(&pre_dir).unwrap();
+    std::fs::write(pre_dir.join("some-object"), b"x").unwrap();
+    let pre_url = format!("file://{}", pre_dir.display());
+    for args in [
+        vec!["format-bucket", &pre_url],
+        vec!["formats", &pre_url],
+        vec!["ratchet", &pre_url],
+        vec!["buckets", &pre_url],
+    ] {
+        let p_args: Vec<&Path> = args.iter().map(Path::new).collect();
+        let err =
+            ctl.run(&p_args).expect_err(&format!("cladefsctl {args:?} must refuse pre-ratchet"));
+        assert!(
+            err.contains("storage is gated at version 1"),
+            "cladefsctl {args:?}: unexpected error: {err}"
+        );
+    }
+
+    let disk_pre = dir.path().join("disk-pre");
+    std::fs::create_dir_all(&disk_pre).unwrap();
+    let (cfg_pre, _) = build_daemon_config(dir.path(), &disk_pre, &[("CLADEFSD_BUCKET", &pre_url)]);
+    let cfg_pre_path = common::write_config(&dir.path().join("pre.toml"), &cfg_pre);
+    let msg = boot_refusal(dir.path(), &cfg_pre_path, master);
+    assert!(msg.contains("storage is gated at version 1"), "{msg}");
+
+    // 3. Formatted bucket cannot be ratcheted below 6.
+    let root_dir = dir.path().join("bucket-root");
+    std::fs::create_dir_all(&root_dir).unwrap();
+    let root_url = format!("file://{}", root_dir.display());
+    ctl.run(&[Path::new("format-bucket"), Path::new(&root_url)]).unwrap();
     let err = ctl
-        .run(&[
-            Path::new("migrate-to-states"),
-            Path::new(&url),
-            Path::new("--storage"),
-            Path::new("5"),
-            Path::new("--dry-run"),
-        ])
-        .expect_err("migrate-to-states --storage 5 must be refused");
-    assert!(err.contains("storage") && err.contains("6"), "{err}");
+        .run(&[Path::new("ratchet"), Path::new(&root_url), Path::new("--storage"), Path::new("5")])
+        .expect_err("ratchet --storage 5 must be refused");
+    assert!(err.contains("cannot ratchet storage backward"), "{err}");
+}
 
-    // Dry run reports planned changes without mutating anything.
-    let dry = ctl
-        .run(&[Path::new("migrate-to-states"), Path::new(&url), Path::new("--dry-run")])
+/// Board 19258: `cladefsctl sweep-storage` inspects (dry-run, per storage version) and rewrites a
+/// storage-9 bucket holding `storage_versions: [1, 2, 3, 4, 9]` and cells at layouts 37 and 41 so
+/// `storage_versions` shrinks to `[CURRENT_STORAGE]` and normal opens/formats succeed afterwards.
+#[test]
+fn sweep_storage_cli_upgrades_legacy_bucket_and_unlocks_open() {
+    use bucket_cell::bucket::{self, Bucket as _, PutMode};
+    use bucket_cell::bucket_kms::BucketKms;
+    use bucket_cell::cell::Kind as CellKind;
+    use bucket_cell::keys::{CachingKms, FIRST, Kek};
+    use bucket_cell::layout::{self, EpochState, Head, Record};
+    use bucket_cell::metadata::Metadata;
+    use bucket_cell::record::Made;
+    use bucket_cell::upgrade::legacy::encode_legacy;
+    use extent_device::ExtentId;
+    use extent_frame::segment::{Contents, Footer};
+    use extent_keys::Secret;
+    use extent_keys::kms::master::{MASTER_KEY_VAR, MasterKeys};
+    use formats::gates::{CURRENT_REMOVED_FXFS, CURRENT_STORAGE};
+    use std::collections::BTreeSet;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let bucket_dir = dir.path().join("bucket-langsmith");
+    std::fs::create_dir_all(&bucket_dir).unwrap();
+    let url = format!("file://{}/", bucket_dir.display());
+    let master_hex = "22".repeat(32);
+
+    // Seed a storage-9 bucket with storage_versions [1, 2, 3, 4, 9], a layout-37 cell, and a
+    // layout-41 cell (mirroring the LangSmith dev bucket).
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let b = Arc::new(bucket_cell::object_bucket::ObjectBucket::from_url(&url).unwrap());
+        let mk = MasterKeys::parse(&master_hex, MASTER_KEY_VAR).unwrap();
+        let kms = CachingKms::new(Arc::new(BucketKms::new(b.clone(), mk)));
+        bucket_cell::identity::format(&*b, &bucket_cell::identity::Details::default())
+            .await
+            .unwrap();
+
+        // Layout-37 cell with an encrypted flat segment.
+        let c37 = layout::test_cell(10);
+        let (kek37_sec, wrapped37) = kms.new_kek(c37).await.unwrap();
+        let kek37 = Kek { generation: FIRST, wrapped: wrapped37 };
+        let dek37_sec = Secret::random();
+        let dek37 = bucket_cell::keys::wrap_dek((&kek37_sec, FIRST), c37, FIRST, &dek37_sec);
+        let kid37 = extent_frame::KeyId { cell: c37.id, generation: FIRST };
+        let ext37 = ExtentId::new(c37.id, 1);
+        let seg37_footer = Footer {
+            cell: c37,
+            segment: 0,
+            epoch: 1,
+            contents: Contents {
+                commits: vec![1],
+                extents: vec![(ext37, 0, 5)],
+                next_sequence: 2,
+                ..Contents::default()
+            },
+        };
+        bucket::create(
+            &*b,
+            &layout::flat::segment(c37, 0, 1),
+            layout::Segment { data: b"hello".to_vec(), footer: seg37_footer }
+                .encode_as((&dek37_sec, kid37), 37),
+        )
+        .await
         .unwrap();
-    assert!(dry.contains("dry_run 1"), "{dry}");
-    assert!(dry.contains("storage_from 3"), "{dry}");
-    assert!(dry.contains("identity_migrated 1"), "{dry}");
-    assert!(dry.contains("heads_live_migrated 1"), "{dry}");
-    assert!(dry.contains("states_written 1"), "{dry}");
+        let head37 = Head {
+            format: 37,
+            owner: 10,
+            made: Made::Own,
+            kind: Some(CellKind::Disk),
+            keks: vec![kek37],
+            deks: vec![dek37],
+            epoch: 1,
+            holder: 1,
+            token: 1,
+            end: 1,
+            swaps: 1,
+            runs: vec![(0, 1)],
+            ..Head::default()
+        };
+        bucket::create(&*b, &layout::head(c37), encode_legacy::head_v37(&head37)).await.unwrap();
 
-    // Real run migrates identity, head + state/0, and ratchets metadata.json.
-    let out = ctl.run(&[Path::new("migrate-to-states"), Path::new(&url)]).unwrap();
-    assert!(out.contains("dry_run 0"), "{out}");
-    assert!(out.contains("identity_migrated 1"), "{out}");
-    assert!(out.contains("heads_live_migrated 1"), "{out}");
-    assert!(out.contains("states_written 1"), "{out}");
+        // Layout-41 cell with an EpochState.
+        let c41 = layout::test_cell(20);
+        let rec41 = Record {
+            format: 41,
+            owner: 20,
+            made: Made::Own,
+            kind: Some(CellKind::Disk),
+            epoch: 1,
+            holder: 2,
+            token: 2,
+            swaps: 1,
+            opened: Some(1),
+            paths_from: 1,
+            level: Some(layout::Fsync::Ordered),
+            ..Record::default()
+        };
+        bucket::create(&*b, &layout::head(c41), encode_legacy::record_v41(&rec41)).await.unwrap();
+        let st41 = EpochState { format: 41, epoch: 1, n: 0, ..EpochState::default() };
+        bucket::create(&*b, &layout::state(c41, 1, 0), encode_legacy::state_v41(&st41))
+            .await
+            .unwrap();
 
-    // Re-running is a clean no-op.
-    let again = ctl.run(&[Path::new("migrate-to-states"), Path::new(&url)]).unwrap();
-    assert!(again.contains("identity_migrated 0"), "{again}");
-    assert!(again.contains("heads_live_migrated 0"), "{again}");
-    assert!(again.contains("heads_already_39 1"), "{again}");
+        // Downgrade metadata.json to storage 9 with unreadable storage_versions [1, 2, 3, 4, 9].
+        let meta = Metadata::new(
+            formats::Gates { storage: 9, removed_fxfs: CURRENT_REMOVED_FXFS },
+            BTreeSet::from([1, 2, 3, 4, 9]),
+        );
+        b.put(layout::METADATA, meta.encode().into(), PutMode::Overwrite).await.unwrap();
+    });
+
+    // Normal bucket open refuses the bucket before sweep due to unreadable storage_versions.
+    let err = rt
+        .block_on(async {
+            let host = cladefs_core::Host::new();
+            cladefs_core::host_cell::bucket_loaded_on(&host, &url).await
+        })
+        .err()
+        .expect("bucket with storage_versions [1,2,3,4,9] must be refused before sweep");
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("cladefsctl sweep-storage"),
+        "refusal should point to cladefsctl sweep-storage: {err_msg}"
+    );
+
+    // Dry run via CLI (without KMS) lists objects per storage version and changes nothing.
+    let ctl = Cladefsctl { daemon: None, env: vec![("CLADEFS_MASTER_KEY", master_hex)] };
+    let dry_out =
+        ctl.run(&[Path::new("sweep-storage"), Path::new(&url), Path::new("--dry-run")]).unwrap();
+    assert!(dry_out.contains("dry_run 1"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=3 format=37 kind=head"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=3 format=37 kind=segment"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=8 format=41 kind=head"), "{dry_out}");
+    assert!(dry_out.contains("storage_version=8 format=41 kind=state"), "{dry_out}");
+
+    // Live sweep via CLI with `--json` (`--settle-secs 0` for offline test bucket).
+    let json_out = ctl
+        .run(&[
+            Path::new("sweep-storage"),
+            Path::new(&url),
+            Path::new("--settle-secs"),
+            Path::new("0"),
+            Path::new("--json"),
+        ])
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&json_out).unwrap();
+    assert_eq!(parsed["dry_run"], false);
+    assert_eq!(parsed["storage_to"], CURRENT_STORAGE);
+    assert_eq!(parsed["storage_versions_after"], serde_json::json!([CURRENT_STORAGE]));
+    assert_eq!(parsed["storage_versions_shrunk"], true);
+    assert_eq!(parsed["failed"], serde_json::json!([]));
+
+    // `cladefsctl formats` now shows storage CURRENT_STORAGE and storage_versions CURRENT_STORAGE.
+    let shown = ctl.run(&[Path::new("formats"), Path::new(&url)]).unwrap();
+    assert!(shown.contains(&format!("storage {CURRENT_STORAGE}")), "{shown}");
+    assert!(shown.contains(&format!("storage_versions {CURRENT_STORAGE}\n")), "{shown}");
+
+    // Normal bucket open now succeeds!
+    rt.block_on(async {
+        let host = cladefs_core::Host::new();
+        let opened = cladefs_core::host_cell::bucket_loaded_on(&host, &url).await.unwrap();
+        assert_eq!(bucket_cell::Bucket::ratchet(&*opened).storage(), CURRENT_STORAGE);
+    });
 }

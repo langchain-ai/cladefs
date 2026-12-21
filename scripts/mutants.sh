@@ -6,6 +6,8 @@
 # Mutation testing of cladefs's own crates (TASK-44.1): cargo-mutants (MIT) changes
 # their code a mutant at a time and runs their tests with cargo nextest; a mutant
 # no test fails, missed, is a gap in the tests, or a change that changes nothing.
+# Note: intentionally uses Cargo because `cargo-mutants` is a Cargo-only mutation driver with no
+# Bazel rules_rust equivalent.
 # Then, for the crates with Shuttle tests (the `shuttle` feature: the concurrency
 # rules the cell and the daemon rely on), the mutants missed run again with that
 # feature, its tests alone: cargo-mutants runs one feature set at a time.

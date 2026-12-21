@@ -90,9 +90,6 @@ impl Setup {
             cache_cap: None,
             dirty_budget: None,
             placement: cladefs::config::PlacementSpec::ReadWrite,
-            // It outlives the daemon's kill, its cells' write-ahead logs with it, which the boot
-            // scan finds again.
-            durable: true,
         });
         let config = dir.path().join("cladefs.toml");
         std::fs::write(&config, cfg.to_toml_string().unwrap()).unwrap();
@@ -152,8 +149,18 @@ struct Peaks {
 }
 
 /// The holders of the `memory:` line that are caches the governor holds within its allowance.
-const CACHES: [&str; 8] =
-    ["slabs", "pages", "held-parts", "framing-kept", "recent", "tails", "decoded-kept", "versions"];
+const CACHES: [&str; 10] = [
+    "slabs",
+    "pages",
+    "held-parts",
+    "framing-kept",
+    "recent",
+    "tails",
+    "decoded-kept",
+    "versions",
+    "disk-commits",
+    "block-buffers",
+];
 
 impl Peaks {
     fn finish(&mut self, mut read: impl FnMut() -> String) {
@@ -206,7 +213,8 @@ fn rereading_one_spike_does_not_make_it_sustained() {
     let budget = FixedBudget::of(MEMORY, None);
     let mut peaks = Peaks::default();
     let spike = "slabs=58720256 pages=0 pages-dirty=0 held-parts=0 framing-in-use=0 \
-                 framing-kept=0 recent=22106112 tails=0 decoded-kept=0 versions=0 cas=0";
+                 framing-kept=0 recent=22106112 tails=0 decoded-kept=0 versions=0 \
+                 disk-commits=0 block-buffers=0 cas=0";
     let trimmed = spike.replace("recent=22106112", "recent=0");
     let lines = format!("memory: {spike}\nsustained: {trimmed}");
     for _ in 0..6 {

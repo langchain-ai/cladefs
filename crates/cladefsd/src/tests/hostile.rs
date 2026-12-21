@@ -141,9 +141,12 @@ const WAIT: Duration = Duration::from_secs(60);
 
 /// What the daemon holds at most of what a VM process with a window of `window` bytes keeps in
 /// flight, as the protocol bounds it: its requests' stream data, what it queued for it besides,
-/// and as many mappings as a reply to `MAPPINGS` holds of its window (TASK-79.16, TASK-79.43).
+/// and as many mappings as a reply to `MAPPINGS` holds of its window (TASK-79.16, TASK-79.43,
+/// board 19254).
 fn credit(window: u64) -> u64 {
-    MAX_STREAM_BYTES + QUEUED_CREDIT + window / cladefs_core::dax::map_unit() * MAPPING_BYTES
+    let blocks =
+        cladefs_core::protocol::max_window_mappings_for(window, cladefs_core::dax::map_unit());
+    MAX_STREAM_BYTES + QUEUED_CREDIT + blocks * MAPPING_BYTES
 }
 
 /// A word of a message mallory says: as it is, or naming a cell, as the case has it.
@@ -1301,8 +1304,9 @@ struct Names {
     given: u64,
     given_version: u64,
     given_tenant: u64,
-    /// Mallory's tenant's SQLite cell, which it opens read-only, as its daemon names it.
+    /// Mallory's tenant's SQLite cell and uploaded version, which it opens read-only.
     read_only: PathBuf,
+    read_only_version: u64,
     /// Mallory's tenant's arena, whose cached pages a flood of page-ins evicts first.
     arena: ArenaId,
 }
@@ -1598,6 +1602,9 @@ struct Seen {
     page_ins: BTreeMap<Option<i32>, u64>,
     /// Its fills' writes' statuses (TASK-94).
     filled: Vec<Option<i32>>,
+    /// How its `OPEN`s said before anything else were answered, in the order sent: `None` for one
+    /// never answered.
+    opening: Vec<Option<i32>>,
     /// cladefs: whether it said what may end its connection, which its cell commits nothing after:
     /// a payload past what its kind holds (TASK-581, board 8459), or an acknowledgement of a stage
     /// operation past the last it was sent, which may be one never sent (board 8463).
@@ -1830,12 +1837,46 @@ fn run_hostile(
         next += 1;
         next
     };
-    let opened = match hostile.opens {
-        Opens::Nothing => None,
-        Opens::Shared(own) => Some(names.place(Place::Own(own))),
-        Opens::Own => Some(names.vms.join(format!("{}-c{index}", names.case))),
-        Opens::Elsewhere(place) => Some(names.place(place)),
-        Opens::Restores | Opens::Twice | Opens::ReadOnly => None,
+    // What it opens, before it says anything else: its `OPEN`s, sent at once, then each waited
+    // for, as [`answered_as_opened`] holds them to.
+    let mut create = |path: PathBuf| {
+        let open = Header::new(OPEN, id()).with_body(&OpenBody {
+            capacity: CELL_BYTES,
+            version: VERSION,
+            ..Default::default()
+        });
+        (open.with_flags(OPEN_CREATE | OPEN_DISK), path)
+    };
+    let openings = match hostile.opens {
+        Opens::Nothing => vec![],
+        Opens::Shared(own) => vec![create(names.place(Place::Own(own)))],
+        Opens::Own => vec![create(names.vms.join(format!("{}-c{index}", names.case)))],
+        Opens::Elsewhere(place) => vec![create(names.place(place))],
+        Opens::Twice => ["a", "b"]
+            .map(|which| create(names.vms.join(format!("{}-t{index}{which}", names.case))))
+            .into(),
+        Opens::ReadOnly => {
+            let open = Header::new(OPEN, id())
+                .with_body(&OpenBody {
+                    cell_version: names.read_only_version,
+                    version: VERSION,
+                    ..Default::default()
+                })
+                .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
+            vec![(open, names.read_only.clone())]
+        }
+        Opens::Restores => {
+            let restore = Header::new(OPEN, id())
+                .with_body(&OpenBody {
+                    capacity: CELL_BYTES,
+                    cell: names.given,
+                    cell_version: names.given_version,
+                    tenant: names.given_tenant,
+                    version: VERSION,
+                })
+                .with_flags(OPEN_FORK);
+            vec![(restore, names.vms.join(format!("{}-r{index}", names.case)))]
+        }
     };
     let open_payload = |path: &std::path::Path| {
         let mut bytes = path.as_os_str().as_bytes().to_vec();
@@ -1843,54 +1884,10 @@ fn run_hostile(
         bytes.extend_from_slice(cladefs_core::BUILD_COMMIT.as_bytes());
         bytes
     };
-    if let Some(path) = opened {
-        let open = Header::new(OPEN, id())
-            .with_body(&OpenBody { capacity: CELL_BYTES, version: VERSION, ..Default::default() })
-            .with_flags(OPEN_CREATE | OPEN_DISK);
-        if let Ok(id) = send(open, &open_payload(&path), None) {
-            shared.answers.wait(id);
-        }
-    }
-    if hostile.opens == Opens::Twice {
-        let opens: Vec<_> = ["a", "b"]
-            .map(|which| {
-                let path = names.vms.join(format!("{}-t{index}{which}", names.case));
-                let open = Header::new(OPEN, id()).with_body(&OpenBody {
-                    capacity: CELL_BYTES,
-                    version: VERSION,
-                    ..Default::default()
-                });
-                send(open.with_flags(OPEN_CREATE | OPEN_DISK), &open_payload(&path), None)
-            })
-            .into_iter()
-            .collect();
-        for open in opens.into_iter().flatten() {
-            shared.answers.wait(open);
-        }
-    }
-    if hostile.opens == Opens::ReadOnly {
-        let open = Header::new(OPEN, id())
-            .with_body(&OpenBody { version: VERSION, ..Default::default() })
-            .with_flags(OPEN_SQLITE | OPEN_READ_ONLY);
-        if let Ok(id) = send(open, &open_payload(&names.read_only), None) {
-            shared.answers.wait(id);
-        }
-    }
-    if hostile.opens == Opens::Restores {
-        let to = names.vms.join(format!("{}-r{index}", names.case));
-        let restore = Header::new(OPEN, id())
-            .with_body(&OpenBody {
-                capacity: CELL_BYTES,
-                cell: names.given,
-                cell_version: names.given_version,
-                tenant: names.given_tenant,
-                version: VERSION,
-            })
-            .with_flags(OPEN_FORK);
-        if let Ok(id) = send(restore, &open_payload(&to), None) {
-            shared.answers.wait(id);
-        }
-    }
+    let sent: Vec<_> =
+        (openings.into_iter()).map(|(open, path)| send(open, &open_payload(&path), None)).collect();
+    let opening: Vec<Option<i32>> =
+        (sent.into_iter()).map(|sent| sent.ok().and_then(|id| shared.answers.wait(id))).collect();
     let (size, copying) = hostile.window;
     let flags = if copying { WINDOW_COPYING } else { 0 };
     let window =
@@ -2068,7 +2065,24 @@ fn run_hostile(
     seen.flood = flood.map(|written| (written, let_go));
     seen.committed = committed;
     seen.filled = filled;
+    seen.opening = opening;
     seen
+}
+
+/// Whether a connection's `OPEN`s, said before anything else and each waited for, were answered
+/// as what it opens says (board 10510): a cell of its own, a restore of its version or its
+/// tenant's read-only cell is opened; of two of its own at once, one is and the other refused, as
+/// a connection has one cell; a name it may not open is refused; one of the case's four, which
+/// another connection may hold, is answered either way. So a daemon that refuses what it should
+/// serve fails here, whatever the cases drew, as a count of the requests served needn't.
+fn answered_as_opened(opens: Opens, opening: &[Option<i32>]) -> bool {
+    match opens {
+        Opens::Nothing => opening.is_empty(),
+        Opens::Shared(_) => matches!(opening, [Some(_)]),
+        Opens::Own | Opens::Restores | Opens::ReadOnly => opening == [Some(0)],
+        Opens::Twice => matches!(opening, [Some(a), Some(b)] if (*a == 0) != (*b == 0)),
+        Opens::Elsewhere(_) => matches!(opening, [Some(status)] if *status != 0),
+    }
 }
 
 /// TASK-149.17: a compromised VM process of one tenant, saying anything, on connections at once,
@@ -2097,8 +2111,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
     std::thread::spawn(move || serve(listener));
     std::os::unix::fs::symlink(&alices, vms.join("link")).unwrap();
 
-    // Mallory's own SQLite cell, its extents uploaded, which its VM processes open read-only.
-    let read_only = {
+    // Mallory's own SQLite cell with an uploaded version, which its VM processes open read-only.
+    let (read_only, read_only_version) = {
         let stream = UnixStream::connect(&mallory_socket).unwrap();
         let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
         let client = CellClient::over(stream, &vms.join("sqlite"), opening).unwrap();
@@ -2107,7 +2121,13 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             write(&client, extent, 0, &vec![0x6d; 2 * BLOCK]).unwrap();
         }
         client.commit(None).unwrap();
-        PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: client.cell() }.to_string())
+        let path =
+            PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: client.cell() }.to_string());
+        drop(client);
+        let version =
+            control(crate::cells::make_version(crate::Daemon::process(), vms.join("sqlite"), None))
+                .unwrap();
+        (path, version)
     };
     // Alice's cell she closed, which mallory names every way it can.
     let archive = alices.join("archive");
@@ -2206,6 +2226,7 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                 given_version: given_version.version,
                 given_tenant: given_version.tenant,
                 read_only: read_only.clone(),
+                read_only_version,
                 arena: mallory.arena(),
             });
             *CASE.lock().unwrap() = format!("case {case}: {hostiles:#?}");
@@ -2254,6 +2275,12 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
                 // It has one cell at most, however many of its OPENs were at once (TASK-150.5).
                 let opened = seen.opens.iter().filter(|(_, _, status)| *status == 0).count();
                 prop_assert!(opened <= 1, "a connection opened {opened} cells: {:?}", seen.opens);
+                prop_assert!(
+                    answered_as_opened(hostile.opens, &seen.opening),
+                    "{:?} answered {:?}",
+                    hostile.opens,
+                    seen.opening
+                );
                 // What follows, unless it said what may end its connection (TASK-581, board 8459,
                 // board 8463).
                 let ended = seen.may_end;
@@ -2379,12 +2406,10 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
             Ok(())
         };
     TestRunner::new(config).run(&strategy, check_hostile_case).unwrap();
-    let random_served = served.load(Ordering::Relaxed);
-    assert!(random_served > 8 * u64::from(cases), "{random_served} requests served");
 
     // Board 18644: every random writer may hang up or say something that lets the daemon
     // disconnect it before its final commit. Run two more cases through the same checks,
-    // after the seeded cases so neither their numbering nor their request count changes.
+    // after the seeded cases so that their numbering doesn't change.
     // Fill past the disk limit and commit what fit, then restore and page in cold extents.
     for (opens, acts) in [(Opens::Own, vec![Act::Fill { extents: 8 }]), (Opens::Restores, vec![])] {
         let writer = Hostile {
@@ -2401,8 +2426,8 @@ fn a_compromised_vm_process_harms_no_tenant_beside_it() {
         check_hostile_case((vec![writer], vec![AliceOp::Write { blocks: 1 }])).unwrap();
         assert_eq!(commits.load(Ordering::Relaxed), before + 1, "{opens:?} did not commit");
     }
-    // What it says reaches past the checks: not every request is refused, restores among them,
-    // and floods are let go.
+    // What it says reaches past the checks, beside the openings each case holds to what they
+    // open: restores are served, and floods let go.
     let (served, restored, floods, commits) =
         (served.into_inner(), restored.into_inner(), floods.into_inner(), commits.into_inner());
     let page_ins = page_ins.into_inner().unwrap();
@@ -2687,9 +2712,7 @@ async fn page_ins_in_flight_are_bounded() {
     const MIB: u64 = 1 << 20;
     host();
     let gated = Arc::new(super::GatedReads::new());
-    crate::cells::use_bucket(
-        bucket_cell::object_bucket::ObjectBucket::new(gated.clone(), "cells").unrouted(),
-    );
+    crate::cells::use_bucket(bucket_cell::object_bucket::ObjectBucket::new(gated.clone(), "cells"));
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("cladefsd.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -3094,9 +3117,9 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
     let dir = tempfile::tempdir().unwrap();
     let (cells, socket, _mallory) = served_tenant(dir.path(), "mallory", MALLORY);
     let ps = page_size();
-    // A SQLite cell of mallory's, its two extents uploaded, which a VM process may open
+    // A SQLite cell of mallory's with an uploaded version, which a VM process may open
     // read-only.
-    let sqlite = {
+    let (sqlite, sqlite_version) = {
         let stream = UnixStream::connect(&socket).unwrap();
         let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
         let client = CellClient::over(stream, &cells.join("sqlite"), opening).unwrap();
@@ -3105,13 +3128,27 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
             write(&client, extent, 0, &vec![0x5a; 2 * ps as usize]).unwrap();
         }
         client.commit(None).unwrap();
-        client.cell()
+        let cell = client.cell();
+        drop(client);
+        let version = control(crate::cells::make_version(
+            crate::Daemon::process(),
+            cells.join("sqlite"),
+            None,
+        ))
+        .unwrap();
+        (cell, version)
     };
     let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
     let opened = [
         (
             "a read-only cell's",
-            super::raw_opening(&socket, &read_only, OPEN_SQLITE | OPEN_READ_ONLY, 0),
+            super::raw_opening_version(
+                &socket,
+                &read_only,
+                OPEN_SQLITE | OPEN_READ_ONLY,
+                0,
+                sqlite_version,
+            ),
             false,
         ),
         ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
@@ -3200,6 +3237,134 @@ fn window_ranges_meaning_nothing_are_refused_before_a_window_sees_them() {
         assert_eq!(mappings.header.status, 0, "{whose} mappings");
         let mappings = crate::codec::mappings(&mappings.payload).unwrap();
         assert_eq!(mappings, mapped, "{whose} window's mappings");
+    }
+}
+
+/// Board 19254: mapping up to `MAX_WINDOW` (512 GiB) of zeros — directly or as the zero tail of
+/// a short sealed extent — on either a read-only cell or a writable cell must stay O(1) in heap
+/// and time instead of expanding into 134M `StagedRun`s and `STAGE_MAP`s, and a 512 GiB window's
+/// credit stays bounded by `MAX_WINDOW_MAPPINGS`.
+#[test]
+fn huge_window_zero_maps_stay_bounded_on_read_only_and_writable_cells() {
+    host();
+    let dir = tempfile::tempdir().unwrap();
+    let (cells, socket, _mallory) = served_tenant(dir.path(), "mallory", MALLORY);
+    let ps = page_size();
+    assert!(
+        credit(MAX_WINDOW) <= 512 << 20,
+        "512 GiB window credit must be bounded by MAX_WINDOW_MAPPINGS, got {} MiB",
+        credit(MAX_WINDOW) >> 20
+    );
+
+    let (sqlite, sqlite_version) = {
+        let stream = UnixStream::connect(&socket).unwrap();
+        let opening = crate::client::Opening::Create(CELL_BYTES, bucket_cell::cell::Kind::Sqlite);
+        let client = CellClient::over(stream, &cells.join("sqlite"), opening).unwrap();
+        let extent = ExtentId { cell: client.cell(), sequence: 1 };
+        write(&client, extent, 0, &vec![0x6d; 2 * ps as usize]).unwrap();
+        client.commit(None).unwrap();
+        let cell = client.cell();
+        drop(client);
+        let version = control(crate::cells::make_version(
+            crate::Daemon::process(),
+            cells.join("sqlite"),
+            None,
+        ))
+        .unwrap();
+        (cell, version)
+    };
+    let read_only = PathBuf::from(cladefs_core::CellId { tenant: MALLORY, id: sqlite }.to_string());
+    let opened = [
+        (
+            "a read-only cell's",
+            super::raw_opening_version(
+                &socket,
+                &read_only,
+                OPEN_SQLITE | OPEN_READ_ONLY,
+                0,
+                sqlite_version,
+            ),
+            false,
+        ),
+        ("a writer's", super::raw_connection(&socket, &cells.join("disk"), CELL_BYTES), true),
+    ];
+
+    for (whose, (sender, mut receiver, _stream, cell), copying) in opened {
+        let mut id = 1;
+        let mut call = |header: Header, payload: &[u8]| {
+            id += 1;
+            super::call(&sender, &mut receiver, Header { id, ..header }, payload)
+        };
+        if copying {
+            let written = Header::new(WRITE, 0).with_body(&WriteBody {
+                cell,
+                sequence: 1,
+                data_len: 2 * ps,
+                ..Default::default()
+            });
+            assert_eq!(call(written, &vec![0x5a; 2 * ps as usize]).header.status, 0);
+            assert_eq!(
+                call(Header::new(COMMIT, 0).with_flags(COMMIT_UPLOADED), &[]).header.status,
+                0
+            );
+        }
+        let flags = if copying { WINDOW_COPYING } else { 0 };
+        let window = Header::new(WINDOW, 0)
+            .with_body(&WindowBody { size: MAX_WINDOW, budget: 0 })
+            .with_flags(flags);
+        assert_eq!(call(window, &[]).header.status, 0, "{whose} 512 GiB window");
+
+        let extent = cladefs_core::MappingContents::Extent {
+            extent: ExtentId { cell, sequence: 1 },
+            offset: 0,
+        };
+        let mapping = |window_offset, len, contents| cladefs_core::WindowMapping {
+            window_offset,
+            len,
+            contents,
+        };
+        let peak = peak_while(|| {
+            // 1. Direct 512 GiB Zeros MAP.
+            let zeros = [mapping(0, MAX_WINDOW, cladefs_core::MappingContents::Zeros)];
+            assert_eq!(
+                call(Header::new(MAP, 0), &crate::codec::mappings_payload(&zeros)).header.status,
+                0,
+                "{whose} 512 GiB Zeros MAP"
+            );
+            // 2. Single 512 GiB Extent MAP whose tail past the 2-page extent is ~512 GiB of zeros.
+            let ext_tail = [mapping(0, MAX_WINDOW, extent)];
+            assert_eq!(
+                call(Header::new(MAP, 0), &crate::codec::mappings_payload(&ext_tail)).header.status,
+                0,
+                "{whose} 512 GiB extent+zeros MAP"
+            );
+            // 3. Multi-entry MAP matching Hunt case 693 / writable repro.
+            let batch = [
+                mapping(160 << 10, 44 << 10, cladefs_core::MappingContents::Zeros),
+                mapping(0, MAX_WINDOW, extent),
+                mapping(512 << 10, 32 << 10, cladefs_core::MappingContents::Zeros),
+            ];
+            assert_eq!(
+                call(Header::new(MAP, 0), &crate::codec::mappings_payload(&batch)).header.status,
+                0,
+                "{whose} multi-entry 512 GiB MAP"
+            );
+            // Demand-fault both the extent prefix and zero tail (start and end of the 512 GiB window).
+            for at in [0, 2 * ps, 3 * ps, MAX_WINDOW - ps] {
+                let fault = Header::new(FAULT, 0).with_body(&FaultBody { offset: at });
+                assert_eq!(call(fault, &[]).header.status, 0, "{whose} FAULT at {at:#x}");
+            }
+            let reply = call(Header::new(MAPPINGS, 0), &[]);
+            assert_eq!(reply.header.status, 0, "{whose} MAPPINGS");
+            let listed = crate::codec::mappings(&reply.payload).unwrap();
+            assert_eq!(listed.len(), 4, "{whose} expected 4 logical mappings: {listed:?}");
+        });
+        assert!(
+            peak <= SLACK,
+            "{whose} 512 GiB zero MAP held {} MiB (bound {} MiB)",
+            peak >> 20,
+            SLACK >> 20
+        );
     }
 }
 

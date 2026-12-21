@@ -39,7 +39,7 @@ tar = { version = "0.4.46", default-features = false }
 tempfile.workspace = true
 
 [target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dev-dependencies]
-libmachine-agent.workspace = true
+libmachine_agent.workspace = true
 
 [build-dependencies]
 madsim-tonic-build = { version = "=0.6.0", default-features = false, features = ["prost", "transport"] }

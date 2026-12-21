@@ -4,8 +4,8 @@
 # found in the LICENSE file.
 
 # cladefs: board 16307: makes cells and boots VMs against a real GCS bucket, and fails on a missed
-# latency budget. Every other run of ours uses a file bucket (spaced as GCS is since board 16307,
-# CLADEFS_BUCKET_REWRITE_EVERY); this one pays GCS itself: its per-object write spacing, its
+# latency budget. Every other run of ours uses a file bucket (or `CLADEFS_BUCKET_FAULTS` with
+# `rewrite-every-ms=1000`); this one pays GCS itself: its per-object write rate limit, its
 # latency, its errors, which no run paid before a client found a VM's boot spending 6.6 s of 8.4 s
 # in control RPCs on GCS (board 16305). It runs as hotbed's schedule `gcs-budgets` (below), in an
 # amd64 workspace with KVM, at the head of main.
@@ -77,9 +77,8 @@ for name in "${given[@]}"; do test_env+=("--test_env=$name"); done
 (cd "$repo" && CLADEFS_BUDGET_BUCKET="$prefix/rpcs" bazel test //crates/cladefs:latency_budget_test \
     "${test_env[@]}" --test_output=all --cache_test_results=no) || status=1
 
-# 2. VMs booted on forks of one base, each boot's cell work within its budget. Spacing is GCS's
-# own: no file bucket's to add.
-CLADEFSD_BUCKET="$prefix/boots" CLADEFS_BUCKET_REWRITE_EVERY=0 CLADEFS_E2E_RESULTS="$results/e2e" \
+# 2. VMs booted on forks of one base, each boot's cell work within its budget.
+CLADEFSD_BUCKET="$prefix/boots" CLADEFS_E2E_RESULTS="$results/e2e" \
     CLADEFS_CELLS_MAX="$vms" CLADEFS_CELLS_FLOOR="$vms" CLADEFS_CELLS_STEP=4 \
     CLADEFS_E2E_REPEATS=1 "$repo/scripts/test-e2e.sh" cells-per-host-dax || status=1
 # Its summary, judged of the one case run here, held to the VMs it was told to boot.

@@ -151,9 +151,9 @@ impl Host {
         if let Some(threads) = cfg.daemon.pager_threads {
             self.cache.set_pager_threads(threads);
         }
-        let registered =
-            Arc::new(bucket_cell::object_bucket::Registered::from_config_and_vars(cfg, extra));
-        self.host_cells.set_registered(registered);
+        let options =
+            Arc::new(bucket_cell::object_bucket::BucketOptions::from_config_and_vars(cfg, extra));
+        self.host_cells.set_bucket_options(options);
         Ok(())
     }
 

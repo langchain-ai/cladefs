@@ -39,7 +39,9 @@ Semaphore::MAX_PERMITS;
 std::fs::read(path)?;
 host_fs::read(path)?;
 std::thread::spawn(f);
+bucket::list(bucket, &layout::origin(parent, at));
 Command::new("mke2fs").spawn();
+tokio::select! { _ = a => {} _ = b => {} }
 """
         seen = set()
         for crate in ("cladefsd", "cladefs_core", "cladefs_wire", "unkernel_host", "cladefs_gofer"):
@@ -51,7 +53,8 @@ Command::new("mke2fs").spawn();
                     self.assertIn(crate, simulated)
                 expected = {"mixed-orderings", "bytes-copied", "unbounded-semaphore",
                             "silent-fallback", "process-wide-static", "unseeded-rand",
-                            "madsim-tempfile", "unconfined-spawn"}
+                            "madsim-tempfile", "unbiased-select", "flat-refs-list",
+                            "unconfined-spawn"}
                 expected.add("off-host-fs")
                 expected.add("async-host-fs")
                 if crate == "cladefsd":
@@ -63,12 +66,19 @@ Command::new("mke2fs").spawn();
                 self.assertEqual([m.line for m in hits if m.rule == "unseeded-rand"], [3, 4])
                 self.assertEqual([m.line for m in hits if m.rule == "madsim-tempfile"], [5])
                 seen.update(expected)
+        with tempfile.TemporaryDirectory() as tmp:
+            sim_file = Path(tmp) / "crates/cladefs/tests/sim/rpc.rs"
+            sim_file.parent.mkdir(parents=True)
+            sim_file.write_text("let _ = CreateCellRequest { id: 1, ..Default::default() };\n")
+            hits = rules.check([tmp])
+            self.assertEqual({m.rule for m in hits}, {"sim-no-default-request"})
+            seen.add("sim-no-default-request")
         self.assertEqual(seen, {fn.__name__.replace("_", "-") for fn, _ in rules.RULES})
 
     def test_madsim_tempfile_flags_madsim_tests_and_allows_non_madsim_tests(self):
         source = "let dir = tempfile::tempdir().unwrap();\n"
         self.assertEqual(
-            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim/regions.rs"), source)],
+            [m.line for m in rules.madsim_tempfile(Path("crates/cladefs/tests/madsim/gates.rs"), source)],
             [1],
         )
         self.assertEqual(
@@ -713,6 +723,118 @@ class Mutants(unittest.TestCase):
                 "unexplained: no rule names it, nor scripts/rust-rules/unruled",
                 "scripts/rust-rules/unruled: no mutant gone",
             ])
+
+
+class FlatRefsList(unittest.TestCase):
+    """boards 18881, 18894: flat listings under refs/ must fail lint without justification."""
+
+    def matches(self, source, path="/nowhere/crates/bucket_cell/src/x.rs"):
+        return [(match.line, match.rule)
+                for match in rules.flat_refs_list(Path(path), textwrap.dedent(source))]
+
+    def test_flags_bucket_list_method_calls_and_wrapped_bindings(self):
+        self.assertEqual(self.matches("""\
+            async fn f(bucket: &impl Bucket, parent: CellId, at: u64) {
+                let _ = bucket::list(bucket, &layout::origin(parent, at)).await;
+                let _ = bucket.list(&layout::origin(parent, at)).await;
+                let _ = bucket
+                    .list(&layout::references(parent))
+                    .await;
+                let _ = bucket.list_any(&layout::references(parent), &|_| true).await;
+                let prefix =
+                    layout::origin(parent, at);
+                let _ = bucket::list(bucket, &prefix).await;
+                // flat-refs-list: justified read-only call.
+                let _ = bucket.list(&layout::origin(parent, at)).await;
+            }
+            """), [
+                (2, "flat-refs-list"),
+                (3, "flat-refs-list"),
+                (5, "flat-refs-list"),
+                (7, "flat-refs-list"),
+                (10, "flat-refs-list"),
+            ])
+
+
+class UnbiasedSelect(unittest.TestCase):
+    """board 16572: unbiased tokio::select! / futures::select! breaks madsim determinism."""
+
+    def hits(self, path, source):
+        with mock.patch.object(rules, "simulated_crates", return_value={"bucket_cell", "cladefsd"}):
+            return [m.line for m in rules.unbiased_select(Path(path), textwrap.dedent(source))]
+
+    def test_flags_unbiased_and_allows_biased_or_justified(self):
+        self.assertEqual(self.hits("crates/bucket_cell/src/gcs/write.rs", """\
+            async fn f() {
+                tokio::select! {
+                    a = one() => a,
+                    b = two() => b,
+                }
+                tokio::select! {
+                    biased;
+                    a = one() => a,
+                    b = two() => b,
+                }
+                tokio::select! {
+                    // comment before biased
+                    biased;
+                    a = one() => a,
+                }
+                tokio::select! { biased; a = one() => a, }
+                futures::select! {
+                    a = one() => a,
+                }
+                futures_util::select! {
+                    a = one() => a,
+                }
+                tokio::select!
+                {
+                    a = one() => a,
+                }
+                futures::select_biased! {
+                    a = one() => a,
+                }
+                // outside the simulation: host CLI only.
+                tokio::select! {
+                    a = one() => a,
+                }
+            }
+            """), [2, 17, 20, 23])
+
+    def test_scope_checks_madsim_tests_and_skips_unit_tests_and_bins(self):
+        src = "tokio::select! { _ = a => {} _ = b => {} }\n"
+        self.assertEqual(self.hits("crates/cladefs/tests/madsim.rs", src), [1])
+        self.assertEqual(self.hits("crates/cladefs/tests/cells.rs", src), [])
+        self.assertEqual(self.hits("crates/bucket_cell/src/bin/cladefs-gc.rs", src), [])
+        self.assertEqual(self.hits("crates/machined/src/main.rs", src), [])
+        self.assertEqual(self.hits("crates/cladefsd/src/x.rs", """\
+            #[cfg(test)]
+            mod tests {
+                async fn f() { tokio::select! { _ = a => {} _ = b => {} } }
+            }
+            """), [])
+
+
+class SimNoDefaultRequest(unittest.TestCase):
+    """Unified simulator files under tests/sim/ must construct proto request fields explicitly."""
+
+    def test_flags_default_struct_update_only_under_tests_sim(self):
+        src = textwrap.dedent("""\
+            let a = CreateCellRequest { cell_id: 1, ..Default::default() };
+            let b = TakeCellRequest { cell_id: 1, ..TakeCellRequest::default() };
+            let c = CreateCellRequest { cell_id: 1, fsync: 0 }; // explicit
+            // ..Default::default() in a comment is fine
+        """)
+        self.assertEqual(
+            [m.line for m in rules.sim_no_default_request(
+                Path("crates/cladefs/tests/sim/rpc.rs"), src)],
+            [1, 2],
+        )
+        self.assertEqual(
+            [m.line for m in rules.sim_no_default_request(
+                Path("crates/cladefs/tests/madsim/wal.rs"), src)],
+            [],
+        )
 
 
 if __name__ == "__main__":

@@ -1754,8 +1754,9 @@ fn qid_from_stat(st: &libc::stat) -> Qid {
 }
 
 fn open_opath_dup(fd: RawFd) -> Result<OwnedFd, u32> {
-    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a valid descriptor.
-    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+    // SAFETY: `fcntl(F_DUPFD_CLOEXEC)` duplicates a valid descriptor. Pass `c_long` for wasm64
+    // variadic ABI (musl `fcntl` reads `va_arg(ap, unsigned long)`).
+    let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0 as libc::c_long) };
     if dup < 0 {
         return Err(last_errno());
     }

@@ -1706,6 +1706,7 @@ fn sustained_cache_peak_requires_three_consecutive_passes() {
 pub(super) fn start_fixed_on(daemon: &Arc<Daemon>, budget: FixedBudget) -> Result<(), String> {
     daemon.governor.fixed.set(budget).map_err(|_| "the memory governor started already")?;
     let allowance = budget.caches;
+    memory::apply_initial_fixed_limits(daemon, allowance);
     let mode = ReclaimMode::Mapped { max_shrink_bytes: u64::MAX };
     #[cfg(not(madsim))]
     {

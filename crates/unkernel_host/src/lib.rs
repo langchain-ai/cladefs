@@ -14,7 +14,6 @@
 //! - [`vsock`]: host-side `AF_VSOCK` stream multiplexer (`VsockHost`, `VsockStream`).
 
 pub mod block;
-pub mod cpio;
 pub mod dax;
 pub mod shm;
 pub mod vsock;
@@ -23,7 +22,6 @@ pub mod w2c_lib;
 pub mod wasi;
 
 pub use block::BlockDisk;
-pub use cpio::{CpioBuilder, concat_initrd};
 pub use dax::{
     DAX_DEFAULT_BASE, DAX_MAX_LINEAR_BYTES, DAX_PAGE_SIZE, DAX_SECTION_SIZE, DAX_SUBSECTION_SIZE,
     DaxDevice, DaxFaultCb, DaxHost, DaxMemory, DaxMemoryLayout, DaxOptions, MemoryDaxDisk,

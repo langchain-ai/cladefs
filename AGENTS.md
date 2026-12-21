@@ -1,8 +1,8 @@
 # Working on cladefs
 
-## Words: CONTEXT.md
+## Words: docs/glossary.md
 
-`CONTEXT.md` is the project's glossary: one word per concept, and the words to avoid. Use its
+`docs/glossary.md` is the project's glossary: one word per concept, and the words to avoid. Use its
 terms in new code, docs and tasks; where it lists a word as ambiguous, say the qualified form.
 A new term of art, or one that changed meaning, goes into it with the change.
 
@@ -14,9 +14,8 @@ bucket_cell::Bucket`), so that one spelling finds a crate in code, manifests, Ba
 scripts (the user asked for a convention, 2026-11-27). Commands keep their hyphens, whatever
 crate builds them: binaries (`cladefs-gc`) and examples.
 
-`scripts/tests/test_crate_names.py` holds every crate to it, but the three named before it, which
-its `HYPHENATED` lists until board 14600 renames them (`cladefs-examples`, `libmachine-agent`,
-`libmachine-firecracker`): a new crate is never added to that list.
+`scripts/tests/test_crate_names.py` holds every cladefs crate to this convention (`HYPHENATED` is
+empty; no hyphenated crate may be added).
 
 ## Always use Bazel: never build, test, or lint with Cargo
 
@@ -31,7 +30,7 @@ since Bazel's `crate_universe` resolves Rust dependencies from `Cargo.toml`/`Car
 configs live in `.bazelrc` (`--config=clippy-cladefs`, `--config=madsim`, `--config=sim`,
 `--config=release`, `--config=musl-x86_64`, `--config=musl-aarch64`, `--config=v8`) and top-level
 bundles in `BUILD.bazel` (`//:release_bins`, `//:vmm_bins`, `//crates/...`, `//go/...`,
-`//guide/...`, `//scripts/...`, `//specs/...`); a setting a build needs goes into `.bazelrc`, not a
+`//guide/...`, `//scripts/...`); a setting a build needs goes into `.bazelrc`, not a
 command line.
 
 **Linkers (2026-12-09):** every Linux build (glibc, static musl `x86_64`/`aarch64`, `madsim`, and
@@ -94,19 +93,36 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   `Format::check`) and refuse any other by name. Never make backwards-incompatible changes: stored
   data from every frozen version must remain readable indefinitely, with old types and decoders
   preserved and converted on read (e.g., `From<V27> for V28`). Nothing is rewritten in place to
-  convert it.
-- **New versions are not written until ungated by the home bucket's ratchet.** Each bucket stores
-  its gates in `metadata.json` (`formats::Gates`: active `storage` plus the retired `removed_fxfs`
-  field, serialized as `fxfs` 66) at format time (`format-bucket` initializes `storage`
-  to this build's current version; `add-bucket` copies the root bucket's gates). Host writers
-  consult `formats::Ratchet` (`ratchet.storage() >= N`) only where a format actually differs
-  between `N-1` and `N`; existing per-format header numbers stay private to each format's decoder.
-  During partial/rolling upgrades and potential rollbacks, new builds read `oldest..=current` while
-  continuing to write the gated version until an operator explicitly ratchets forward
-  (`cladefsctl ratchet`), so mixed old/new nodes interoperate and rollbacks stay safe. When adding
-  a new `storage` version `N+1`, keep the `N` encoder working and fail hard (`ENOTSUP` /
-  format-gated error) if a caller explicitly requests an `N+1`-only feature before the bucket is
-  ratcheted.
+  convert it. (Exception: `bucket layout`'s `oldest` was raised from 31 to 39 — `storage` 6 — by
+  hotbed question 738.)
+- **New versions wait for the ratchet, and writing has a floor (the user, 2026-12-17; board 18791).**
+  Each bucket stores its gates in `metadata.json` (`formats::Gates`: active `storage` plus the
+  retired `removed_fxfs` field, serialized as `fxfs` 66) at format time (`format-bucket` initializes
+  `storage` to this build's current version; `add-bucket` copies the root bucket's gates). Reading
+  stays `OLDEST_STORAGE..=CURRENT_STORAGE` (`oldest..=current` of every family, indefinitely);
+  writing has a floor of `CURRENT_STORAGE - 1` (`formats::gates::OLDEST_WRITABLE_STORAGE`). A build
+  writes its current storage version (`CURRENT_STORAGE`) and the one before
+  (`CURRENT_STORAGE - 1`) — keeping rolling upgrades and one-step rollbacks safe while mixed
+  old/new nodes run side by side — and refuses, hard and by name (`GateError::BelowWriteFloor`,
+  naming the bucket's level, the floor, and `cladefsctl ratchet`), to write to any readable bucket
+  ratcheted lower (`OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`; buckets below `OLDEST_STORAGE` or
+  lacking gates while non-empty are refused as `GateError::IncompatibleGate`). `[bucket] ratchet =
+  "latest"` ratchets readable older buckets first and checks after, and read-only paths and
+  `cladefsctl ratchet` still work on buckets in `OLDEST_STORAGE..OLDEST_WRITABLE_STORAGE`. Host
+  writers consult `formats::Ratchet` (`ratchet.storage() >= CURRENT_STORAGE`) only where a format
+  actually differs between `CURRENT_STORAGE - 1` and `CURRENT_STORAGE`; existing per-format header
+  numbers stay private to each format's decoder. When adding a new `storage` version `N+1`, keep
+  the `N` encoder working, delete the `N-1` writer path in the same change, and fail hard
+  (`ENOTSUP` / format-gated error) if a caller explicitly requests an `N+1`-only feature before the
+  bucket is ratcheted. Upgrading across several storage versions goes through the last build that
+  writes each, or ratchets first.
+- **Unreadable `storage_versions` are refused at open (the user, 2026-12-17; board 18791).** Every
+  build checks a bucket's `metadata.json` `storage_versions` against
+  `OLDEST_STORAGE..=CURRENT_STORAGE` whenever loading a bucket to open cells, for readers and
+  writers alike, and refuses hard by name (`GateError::UnreadableStorageVersions`) if any version
+  in the list is outside what this build reads. Metadata inspection (`cladefsctl formats`,
+  `cladefsctl buckets`) and `cladefsctl ratchet` keep working so operators can inspect why a bucket
+  was refused.
 - **The corpus is append-only.** An approved new version adds its cases (`CLADEFS_FORMATS_WRITE=1`
   on the family's corpus test writes the missing ones) and never edits, deletes or moves an old
   case, nor raises `oldest`. `scripts/format-freeze.py` refuses corpus edits, deletions, and raised
@@ -115,11 +131,11 @@ field frozen at `66`, and `storage_versions`, every version the bucket holds obj
   default implementation (wrappers must explicitly delegate or load the bucket's gate), and
   production encoders must take an explicit format/storage version rather than defaulting to
   `FORMAT.current` (default-to-current helpers stay `#[cfg(any(test, feature = "testing"))]`). Every
-  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers
-  (including pre-ratchet buckets lacking `formats`), (b) in-flight crash recovery across an upgrade
+  format bump must test: (a) mixed-version / storage-`N` rollback readability across all writers,
+  (b) in-flight crash recovery across an upgrade
   from `N` to `N+1`, and (c) `decode` rejecting illegal combinations of newly added fields. Any new
-  TLA+ rule/guard must ship with both a reachability config (`Reaches*.cfg`) and a failing mutation
-  (`No*.cfg`).
+  protocol model rule/guard must ship with both a reachability witness (`check_reaches`) and a
+  failing mutation (`check_mutation`).
 
 Only what doc-28 explicitly leaves unfrozen (the VM process and daemon's intra-build wire,
 rebuildable caches, and diagnostics) stays unfrozen and exact (refused unless it is this build's).
@@ -176,22 +192,34 @@ never stalls guest `fsync` replies.
 ## No trivial unit tests: an end-to-end or simulation test covers it, or nothing
 
 The user's rule (2026-11-21): no test is better than a trivial one. Behaviour an end-to-end test
-(a daemon, a control API, a mount) or a simulation test (tests/madsim.rs, Shuttle, TLA+) already
+(a daemon, a control API, a mount) or a simulation test (tests/madsim.rs, Shuttle, Stateright) already
 exercises gets no unit test of its own: that is the default. A unit test earns its place only by
 reaching what those can't reach, or reach only by luck: a pure function's edge cases, a parser's
 malformed inputs, an interleaving. A unit test restating its code (a map's insert and remove, a
 getter, a constant) is never written; one found is deleted, saying so in a `Weakens-tests:` line.
 
-## One simulator: the madsim world
+## One simulator: the unified coverage-guided madsim world
 
-The user's rule (2026-11-27, board 14493), FoundationDB's way: cladefs has one simulator, the madsim
-world (`crates/cladefs/tests/madsim.rs`, doc-24), which runs real cladefsd daemons under one seed.
-`local_cell::sim` (`crates/local_cell/src/sim`) is frozen: no new feature, step, profile or check
-goes into it. A new feature's simulation goes into the madsim world. `local_cell::sim`'s step families
-move there one by one as workloads in its swarm, each family's rule searches moving with it, and are
-deleted from `local_cell::sim` once the madsim world catches their rules (boards 14565-14571).
-A rare interleaving comes from a BUGGIFY site in production code (`bucket_cell::buggify`), never from
-a harness faking it; seeds cost compute, run in parallel, not a cheaper simulator.
+The user's rule (2026-11-27, board 14493; unified 2026-12-20), FoundationDB's way: cladefs has one
+simulator, the unified coverage-guided MadSim world (`crates/cladefs/tests/sim/`, shared by
+`crates/cladefs/tests/madsim_fuzz.rs` and `crates/cladefs/tests/madsim.rs`, doc-24), which runs real
+`cladefsd` daemons under one seed with always-on LLVM SanCov + CmpLog + protocol `StateTrace`
+(`--config=madsim`; `local_cell::sim` has been retired and deleted).
+
+- **Impossible to bypass:** Every distributed enum (`Fsync`, `FsyncLevel`, `Kind`, `CellKind`,
+  `Commit`, `gcs_server::Layout`, `RatchetPolicy`, `DiskPlacement`, `DrainMode`, `Decision`),
+  daemon config section (`BucketConfig`, `DaemonConfig`, `DiskDefaultsConfig`, `DiskEntryConfig`,
+  `MemoryConfig`, `PeersConfig`), and `bucket_cell::Rules` entry is exhaustively matched in
+  `crates/cladefs/tests/sim/coverage_guards.rs` (`#[deny(clippy::wildcard_enum_match_arm)]`);
+  every proto RPC in `cladefsd.proto` and `peer.proto` is inventoried in
+  `crates/cladefs/tests/sim/rpc_inventory.rs` (checked in CI by `scripts/tests/test_sim_exhaustiveness.py`
+  and `scripts/test-weakening.py`); request builders in `sim/rpc.rs` ban `..Default::default()`
+  (`scripts/rust-rules.py`'s `sim-no-default-request`); and `sim_corpus_reaches_all_modes_and_buggify_sites`
+  asserts at runtime that every active mode, config family, Peer WAL phase, and live SanCov edge
+  coverage is hit.
+- A rare interleaving comes from a `BUGGIFY` site in production code (`bucket_cell::buggify`), never
+  from a harness faking it; seeds and coverage-guided mutations cost compute, run in parallel, not a
+  cheaper simulator.
 
 ## A daemon's state lives on Host/Daemon, not in statics (or say why)
 
@@ -211,14 +239,17 @@ the daemon's (a listener, a cell's I/O, a client of a service) gets a path in it
 
 Every tool below runs through Bazel (never raw `cargo`):
 
-- **MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test`):** Deterministic
-  multi-host simulator running real `cladefsd` daemons, collectors, and bucket faults under one
-  seed (`crates/cladefs/tests/madsim.rs`, `workloads/`). Inject rare interleavings in production
-  code with `bucket_cell::buggify!` / `buggify::hold(...)` (enabled via `buggify::enable(seed)`),
-  and record protocol violations with `buggify::violated(...)`.
-- **TLA+ (`bazel test //specs:all_tla` or `//specs:<name>_tla_test`):** Model-checked protocol specs
-  under `specs/<name>/` (checked with `tlx`). Every rule/guard must ship with a failing mutation
-  (`mutations/No*.cfg`) and reachability witness (`mutations/Reaches*.cfg`).
+- **Unified Coverage-Guided MadSim + BUGGIFY (`bazel test --config=madsim //crates/cladefs:madsim_test //crates/cladefs:madsim_fuzz_test`):**
+  Single deterministic multi-host simulator (`crates/cladefs/tests/sim/`) running real `cladefsd`
+  daemons, collectors, Peer WAL, ephemeral migrations/promotions, persistent handovers, GCS
+  regional/zonal servers, and bucket/disk/network faults under one seed with always-on LLVM SanCov
+  8-bit edge counters + CmpLog + protocol `StateTrace` (`//crates/fuzz_engine:sancov_rt`). Inject
+  rare interleavings in production code with `bucket_cell::buggify!` / `buggify::hold(...)`
+  (enabled via `buggify::enable(seed)`), and record protocol violations with `buggify::violated(...)`.
+- **Stateright (`bazel test //crates/spec_models:all_specs` or `//crates/spec_models:<name>_spec_test`):**
+  Model-checked protocol specs in `crates/spec_models/` (with `SYMMETRY`/`VIEW` reduction via
+  `Representative` and exact `WF`/`SF` liveness checking in `liveness.rs`). Every rule/guard must
+  ship with a failing mutation (`check_mutation`) and reachability witness (`check_reaches`).
 - **Shuttle (`bazel test --config=shuttle ...`):** Deterministic thread-interleaving explorer for
   concurrent lock, lifecycle, and drain state machines without requiring special kernel devices.
 - **Loom (`//crates/...:*_loom_test`, `scripts/loom-mutants.sh --check`):** Exhaustive atomic memory
@@ -237,11 +268,14 @@ Every tool below runs through Bazel (never raw `cargo`):
   `//:rewind_bins`, so a change that breaks a harness binary breaks CI's build.
 - **Guest / VMM end-to-end:** Firecracker KVM tests on Linux (`test (firecracker)`), HVF/libmachine
   guest tests on macOS, and extension tests (`//crates/sqlite_cladefs_ext:...`).
-- **Nightly hunters (`nightly.yml`, `hunt.yml`):** run on GitHub's runners and as hotbed's
-  registered `nightly`/`hunt`, each at its scale (`scripts/hunt-scale.py`: madsim seeds, fuzz
-  seconds and corpus, soak, hostile cases, F_DISK seeds), seeds disjoint between the two. A new
-  hunter takes its size from the plan, not a constant; hotbed's schedule runs the copy registered,
-  so re-register a workflow after a change to it lands (hotbed board 17505).
+- **CI and nightly hunters (`ci.yml`, `release.yml`, `nightly.yml`, `hunt.yml`):** `ci.yml` and
+  `release.yml` run on GitHub Actions only — do not register them on hotbed or duplicate GitHub
+  CI checks on hotbed. Hotbed runs only the Hotbed-scaled nightly hunters with disjoint seeds
+  (`hunt.yml`, plus `nightly.yml`'s `plan`/`madsim-build`/`madsim-soak` with the 9 non-scaled
+  GitHub-run jobs excluded), sized by `scripts/hunt-scale.py` (madsim seeds, fuzz seconds and
+  corpus, soak, hostile cases, F_DISK seeds, proptests). A new hunter takes its size from the
+  plan, not a constant; hotbed's schedule runs the copy registered, so re-register `nightly`/`hunt`
+  after a change to them lands (hotbed board 17505).
 
 ## New subsystems ship with the verification stack
 
@@ -399,38 +433,43 @@ or ad-hoc markdown tables.
 
 The user's rule (2026-12-17, board 18844): no guest program of cladefs's runs under unkernel's
 aarch64 emulator, `kwemu`, neither its interpreter nor its JIT. Every unkernel helper
-(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`CONTEXT.md`), built the
+(`cladefs-unkernel-dax`, `unkernel-fs-hardened`) runs a **fused guest** (`docs/glossary.md`), built the
 way semistrict/rekernel builds its unikernels:
 
 1. the program is compiled to `wasm64-unknown-linux-musl` against `gpl/unkernel`'s wasm64 musl
-   (`unikernel/`);
-2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`),
-   so a system call is a call to `kw_uk_syscall`;
-3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO.
+   (`unikernel/`); Rust's std for that target is built from the toolchain's own rust-src
+   (`//tools/rust_wasm64`, `tools/bazel/rust_wasm64.bzl`);
+2. it is linked into the Linux `arch/wasm` kernel in its unikernel mode (`CONFIG_KW_UNIKERNEL`,
+   SMP), so a system call is a direct call to `kw_sys_<name>` (with lazy `libuk_dynsys.a` fallback
+   only for runtime-variable `syscall(nr, ...)`);
+3. `wasm2c` compiles the fused module ahead of time, with ThinLTO and PGO, and cladefs's host
+   (`gpl/host`) runs it, each CPU a thread with an instance of its own over the one memory.
 
-An emulator costs every operation a tenant makes an Arm interpreter's work: cladefs builds
-kwemu without its JIT (`unkernel_kwemu`'s `jit = False`), so every instruction is interpreted,
-and turning the JIT on would generate code at run time inside the process meant to hold a
-compromised guest.
+The one guest program is `cladefs-guest` (`crates/cladefs_guest`): `lisafsd`, `9pd` and `nfsd`
+are its subcommands, each a crate's `daemon::run`, so that one kernel serves all three
+(`//gpl:cladefs-guest-wasm`). Nothing builds kwemu; `scripts/tests/test_no_kwemu.py` refuses its
+return to a build rule, a configuration, CI or a script.
 
-- **No new aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, put an ELF
-  into a helper's initramfs, or enable kwemu in a kernel config. A guest that needs a program
-  gets it built for wasm64 and fused in.
+An emulator costs every operation a tenant makes an Arm interpreter's work, and a JIT would
+generate code at run time inside the process meant to hold a compromised guest.
+
+- **No aarch64 guest.** Don't build a guest program with `--config=musl-aarch64`, give a helper an
+  initramfs, or enable kwemu in a kernel config. A guest that needs a program gets it compiled
+  for wasm64 and fused in, as a subcommand of `cladefs-guest` or a program of its own.
 - **No tool binaries in a guest.** Guests serve XFS alone (the Mac FSKit's ext4, exFAT and NTFS
-  go, board 18850). An XFS is made by stamping a template on the host and growing it in the guest
-  (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
-- **Today's users are the migration's.** Until board 18844's subtasks land, `cladefs-lisafsd`,
-  `cladefs-9pd` and `cladefs-nfsd` still run under kwemu (`validate_aarch64_elf` in
-  `cladefs_gofer::runtime` and `cladefs_fskit::volume` checks for them). A change may keep them
-  working, but adds no new use of kwemu. Board 18852 removes kwemu and adds a check that refuses
-  its return.
+  went, board 18850). An XFS is made by stamping a template on the host and growing it in the
+  guest (`XFS_IOC_FSGROWFSDATA`), as rekernel does, never by `mkfs.xfs`.
+- **A guest's threads run on every CPU.** unkernel's unikernel pins a program's threads to their
+  creator's CPU only when `__uk_cow_start` is defined (for rekernel's process-per-CPU COW fork);
+  cladefs's host runs a thread per CPU over shared memory and leaves `__uk_cow_start` undefined, so
+  `gpl/unkernel` spreads new threads over all online CPUs with a per-CPU `kw_uk_tls` global.
 
 ## libmachine: the library VMM for the Mac beside Firecracker
 
-`crates/libmachine` (with `libmachine-agent`, `libmachine-firecracker` and `machined`) is a VMM
+`crates/libmachine` (with `libmachine_agent`, `libmachine_firecracker` and `machined`) is a VMM
 linked into its caller's process on Hypervisor.framework, imported from semistrict/libmachine on
 2026-11-26 (board 13054) and cut down on 2026-11-27 (the user, board 14519) to what the Mac path
-needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine-firecracker`, a
+needs: cladefs's guests on an Apple Silicon Mac (`crates/libmachine_firecracker`, a
 Firecracker-compatible VMM on libmachine, which cladefs's guest tests run as `CLADEFS_FIRECRACKER`;
 DAX included), and a Mac build worker's VMM (`crates/machined`, whose calls its client makes are
 CreateMachine, StartMachine, GetMachine, ListMachines, DeleteMachine and StreamConsole). The KVM and

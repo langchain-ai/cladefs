@@ -1,0 +1,28 @@
+# A Firecracker-compatible VMM on libmachine, for macOS (board 13446): what cladefs's guest tests
+# run as CLADEFS_FIRECRACKER on a Mac, booting each case's VM on Hypervisor.framework from
+# Firecracker's command line and configuration file, its console on standard output, its vsock
+# behind Firecracker's Unix sockets.
+[package]
+name = "libmachine_firecracker"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "libmachine-firecracker"
+path = "src/main.rs"
+
+[target.'cfg(all(target_os = "macos", target_arch = "aarch64"))'.dependencies]
+# cladefs's memory backend protocol (`cladefs::memory_backend`) and page size (board 15017).
+cladefs = { path = "../cladefs" }
+libc.workspace = true
+libmachine.workspace = true
+serde.workspace = true
+serde_json = "1.0.157"
+sha2.workspace = true
+# A persist's private pages, sent to cladefsd's memory backend (board 15017).
+tempfile.workspace = true
+
+[lints]
+workspace = true

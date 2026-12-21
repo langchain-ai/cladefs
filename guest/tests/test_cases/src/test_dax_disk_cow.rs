@@ -191,21 +191,27 @@ mod guest {
         String::from_utf8_lossy(&Command::new("dmesg").output().expect("dmesg").stdout).into_owned()
     }
 
-    /// The kernel's log since it was last cleared: what it said went wrong, a line each.
-    fn kernel_complaints() -> Vec<String> {
-        dmesg()
-            .lines()
+    /// The kernel's log since it was last cleared (since it booted, in the verify VM): what it said
+    /// went wrong, a line each. That is what the runner fails a console on
+    /// (`kernel_complaints::complaints_in`), whose rule a list of this test's own once missed: it
+    /// took the host CPU's boot advisories ("Speculative Return Stack Overflow: WARNING: See
+    /// ...", on GitHub's AMD runners) for a complaint (board 19020). Added to it are a task's
+    /// stack ("Call Trace"), such as a blocked task's report, which the runner lets by, and a
+    /// leaked `nrpages`, which CoW faults left before 0018's downgrade.
+    fn complaints() -> Vec<String> {
+        let log = dmesg();
+        let complained = crate::kernel_complaints::complaints_in(&log);
+        log.lines()
             .filter(|line| {
-                ["WARNING:", "BUG:", "kernel BUG", "Oops", "Call Trace", "nrpages"]
-                    .iter()
-                    .any(|word| line.contains(word))
+                complained.contains(line)
+                    || ["Call Trace", "nrpages"].iter().any(|word| line.contains(word))
             })
             .map(str::to_owned)
             .collect()
     }
 
     fn assert_kernel_quiet(phase: &str) {
-        let complaints = kernel_complaints();
+        let complaints = complaints();
         assert!(complaints.is_empty(), "the kernel complained {phase}:\n{}", complaints.join("\n"));
     }
 

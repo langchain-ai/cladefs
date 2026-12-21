@@ -97,6 +97,7 @@ commit 0018-dax-downgrade-pmd-entry-on-pte-cow-write-fault.patch
 commit 0019-dax-revert-cow-entry-on-fault-failure.patch
 commit 0020-dax-do-not-replace-existing-shared-entry-on-read-faults.patch
 commit 0021-mm-page-reporting-let-nr-page-orders-pause-reporting.patch
+commit 0022-dax-wait-for-folio-idle-before-disassociating.patch
 rm -f "$index"
 kgit reset -q --hard "$series"
 rm -f "$out"/patches/*.patch

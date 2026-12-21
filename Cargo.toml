@@ -68,6 +68,9 @@ shuttle = "0.9.7"
 # protocols of atomics that cladefs's and virtio_extent's `loom` features build on loom's
 # atomics (docs/memory-ordering.md, TASK-444.2).
 loom = "0.7.3"
+# Explicit-state Rust model checker (stateright/stateright, MIT): protocol models and their
+# rule-removal mutations in crates/spec_models.
+stateright = "0.31.0"
 siphasher = "1.0.3"
 thiserror = "2.0.20"
 tempfile = "3.2"
@@ -100,6 +103,7 @@ extent_frame = { path = "crates/extent_frame" }
 extent_keys = { path = "crates/extent_keys" }
 bucket_cell = { path = "crates/bucket_cell" }
 base32_id = { path = "crates/base32_id" }
+sqlite_workloads = { path = "crates/sqlite_workloads" }
 confine = { path = "crates/confine" }
 formats = { path = "crates/formats" }
 formats_macros = { path = "crates/formats_macros" }
@@ -116,12 +120,14 @@ cladefs_fs = { path = "crates/cladefs_fs" }
 cladefsd = { path = "crates/cladefsd" }
 libcladefs = { path = "crates/libcladefs" }
 unkernel_host = { path = "crates/unkernel_host" }
+cladefs_9p_guest = { path = "crates/cladefs_9p_guest" }
 cladefs_lisafs_guest = { path = "crates/cladefs_lisafs_guest" }
+cladefs_nfs_guest = { path = "crates/cladefs_nfs_guest" }
 
 # libmachine, the library VMM (crates/libmachine, board 13054), and its guest agent: on the
 # rust-vmm crates (Apache-2.0 OR BSD-3-Clause).
 libmachine = { path = "crates/libmachine" }
-libmachine-agent = { path = "crates/libmachine-agent" }
+libmachine_agent = { path = "crates/libmachine_agent" }
 machine_net = { path = "crates/machine_net" }
 virtio-queue = "0.18.0"
 vm-memory = { version = "0.18.0", features = ["backend-mmap"] }

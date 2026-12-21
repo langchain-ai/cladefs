@@ -59,7 +59,7 @@ const CRASH_PORT: u32 = 5086;
 mod host {
     use super::*;
     use crate::common::{
-        cladefs_guest_should_run, control, create_disk_cell, give_to_the_jail,
+        ManagedDaemon, cladefs_guest_should_run, control, create_disk_cell, give_to_the_jail,
         guest_kernel_slowness, setup_rootfs, spawn_host_daemon, wait_closed,
     };
     use crate::dax_oracle::{bind_oracle_listener, wait_vm_with_oracle};
@@ -80,34 +80,6 @@ mod host {
 FROM alpine:3.22
 RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
 ";
-
-    struct ManagedDaemon<'a> {
-        test_setup: &'a TestSetup,
-        child: std::process::Child,
-    }
-
-    impl<'a> ManagedDaemon<'a> {
-        fn new(test_setup: &'a TestSetup, child: std::process::Child) -> Self {
-            Self { test_setup, child }
-        }
-
-        fn stop(mut self) {
-            let pid = self.child.id();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = self.test_setup.unregister_cleanup_pid(pid);
-        }
-    }
-
-    impl Drop for ManagedDaemon<'_> {
-        fn drop(&mut self) {
-            if matches!(self.child.try_wait(), Ok(None)) {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-            let _ = self.test_setup.unregister_cleanup_pid(self.child.id());
-        }
-    }
 
     #[derive(Debug, Default)]
     struct DiskReclaimMetrics {

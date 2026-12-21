@@ -47,31 +47,30 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 /// file recording dead extents punched via `FALLOC_FL_PUNCH_HOLE` prior to coalesced upload.
 pub const FORMAT: formats::Format = formats::Format::new("cell directory", 18, 21);
 
-/// Cell directory format written when a bucket's `storage` ratchet is below `STORAGE_DISK_KIND`
-/// (v1 or v2, doc-28), keeping local directories readable across rolling upgrades and rollbacks.
-pub const FORMAT_STORAGE_V2: u32 = 19;
-
-/// Cell directory format written when a bucket's `storage` ratchet is at least `STORAGE_DISK_KIND`
-/// (v3) and below `STORAGE_LOCAL_PUNCH_TAIL` (v9, doc-28).
-pub const FORMAT_STORAGE_V3: u32 = 20;
-
-/// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28).
-pub const fn format_for_storage(storage: u32) -> u32 {
-    if storage >= bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
-        FORMAT.current
-    } else if storage >= bucket_cell::layout::STORAGE_DISK_KIND {
-        FORMAT_STORAGE_V3
-    } else {
-        FORMAT_STORAGE_V2
-    }
+/// Returns the cell directory format version to write for a bucket gated at `storage` (doc-28),
+/// refusing any level outside `OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE` via
+/// [`formats::gates::check_writable_storage`].
+///
+/// Both writable storage levels (`OLDEST_WRITABLE_STORAGE` = 11 and `CURRENT_STORAGE` = 12) write
+/// cell directory format 21 (`FORMAT.current`).
+pub fn format_for_storage(storage: u32) -> Result<u32, formats::gates::GateError> {
+    const _: () = assert!(
+        formats::gates::OLDEST_WRITABLE_STORAGE == bucket_cell::layout::STORAGE_EPHEMERAL_HEAD
+            && formats::gates::CURRENT_STORAGE == bucket_cell::layout::STORAGE_PEER_WAL,
+        "storage ratchet floor/current moved: update local_cell::layout::format_for_storage arms \
+         and drop pre-floor encoders"
+    );
+    formats::gates::check_writable_storage(storage)?;
+    Ok(FORMAT.current)
 }
 
-/// A routed bucket's gate takes precedence. Look up the host only if needed.
+/// A routed bucket's live ratchet takes precedence. Look up the host only if needed.
 pub(crate) fn storage_for<'a>(
     host: impl FnOnce() -> Option<&'a std::sync::Arc<crate::Host>>,
-    bucket_storage: Option<u32>,
+    bucket_ratchet: Option<&formats::Ratchet>,
 ) -> u32 {
-    bucket_storage
+    bucket_ratchet
+        .map(formats::Ratchet::storage)
         .or_else(|| host().map(|h| h.bucket().ratchet().storage()))
         .unwrap_or(formats::gates::CURRENT_STORAGE)
 }
@@ -84,7 +83,7 @@ pub(crate) fn storage_for_dir<D: Dir>(dir: &D) -> u32 {
 
 /// Returns the cell directory format version to write for `dir` based on its bucket's storage
 /// ratchet.
-pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> u32 {
+pub(crate) fn format_for_dir<D: Dir>(dir: &D) -> Result<u32, formats::gates::GateError> {
     format_for_storage(storage_for_dir(dir))
 }
 
@@ -245,18 +244,11 @@ impl CellFile {
         ))
     }
 
-    /// Formats `self` for a bucket gated at `storage` (doc-28): writes v20 when `storage >= 3`,
-    /// or v19 when `storage < 3` (refusing `Kind::Disk` with `bucket_cell::Error::FormatGated`).
+    /// Formats `self` for a bucket gated at `storage` (doc-28): enforces the storage write floor
+    /// and writes v21 for every writable storage level (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`).
     pub(crate) fn text_for_storage(&self, storage: u32) -> Result<String, Error> {
-        if storage < bucket_cell::layout::STORAGE_DISK_KIND && self.kind == Some(Kind::Disk) {
-            return Err(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_DISK_KIND,
-                gated: storage,
-            }
-            .into());
-        }
-        Ok(self.text_as(format_for_storage(storage)))
+        let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
+        Ok(self.text_as(format))
     }
 
     #[cfg(test)]
@@ -349,22 +341,15 @@ pub struct LocalPunchTail {
 }
 
 impl LocalPunchTail {
-    /// Encodes `self` as a v21 cell-directory record with a trailing CRC32C checksum, gated on
-    /// `storage >= STORAGE_LOCAL_PUNCH_TAIL` (9).
+    /// Encodes `self` as a v21 cell-directory record with a trailing CRC32C checksum, enforcing
+    /// the storage write floor (`OLDEST_WRITABLE_STORAGE..=CURRENT_STORAGE`).
     pub fn encode_for_storage(&self, storage: u32) -> Result<Vec<u8>, Error> {
-        if storage < bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL {
-            return Err(bucket_cell::Error::FormatGated {
-                family: "storage",
-                needed: bucket_cell::layout::STORAGE_LOCAL_PUNCH_TAIL,
-                gated: storage,
-            }
-            .into());
-        }
+        let format = format_for_storage(storage).map_err(bucket_cell::Error::from)?;
         ensure!(
             self.punched_extents.is_empty() || self.punched_through_commit > 0,
             "local-punch tail has punched extents with punched_through_commit == 0"
         );
-        let mut bytes = versioned_as(self, FORMAT.current);
+        let mut bytes = versioned_as(self, format);
         let crc = extent_frame::crc(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         Ok(bytes)
@@ -479,6 +464,18 @@ pub(crate) const FRAMING: &str = "framing-";
 /// cladefs: the path of `segment`'s framed file being made durable ([`FRAMING`]).
 pub(crate) fn framing_path(segment: SegmentId) -> String {
     format!("{}/{FRAMING}{}", cell_dir(SEGMENTS, segment.cell), Padded(segment.number))
+}
+
+/// Recycled logs contain no commits. In-progress frames become useful only
+/// once renamed. Neither file participates in recovery on a different host.
+pub fn disposable_on_handover(path: &str) -> bool {
+    let mut parts = path.split('/');
+    let (Some(kind), Some(_cell), Some(name), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    (kind == LOGS && name.starts_with(SPARE)) || (kind == SEGMENTS && name.starts_with(FRAMING))
 }
 
 /// The numbers of the files in `path`, in order; cladefs: but spare logs, which hold none, and

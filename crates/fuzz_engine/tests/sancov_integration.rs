@@ -29,6 +29,9 @@ fn sancov_and_cmplog_solve_nested_magic_puzzle() {
     if fuzz_engine::sancov_active() {
         assert!(stats.total_edges > 0, "expected SanCov to register edge counters");
         assert!(stats.covered_edges > 0, "expected SanCov to record edge coverage");
+        // `--config=madsim` compiles with 8-bit SanCov edge counters only (no `trace-compares`
+        // CmpLog); full CmpLog solving of multi-byte magic constants is verified under `--config=fuzz`.
+        #[cfg(not(madsim))]
         assert_eq!(
             best_stage.load(Ordering::Relaxed),
             5,

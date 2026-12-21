@@ -997,6 +997,127 @@ fn cells_upload_again_once_their_bucket_is_reached_again() {
     }
 }
 
+/// Board 18874: a bucket refusing listings (`Mode::RefuseLists`) or deletes (`Mode::RefuseDeletes`)
+/// delays a writer's inline cleanup and counts the failures in the host's metrics, fails no commit,
+/// and resumes inline cleanup with no daemon restart once the bucket serves again.
+#[test]
+fn inline_cleanup_survives_refused_deletes_and_listings() {
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("cladefsd.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    std::thread::spawn(move || crate::server::serve(listener));
+    let daemon = crate::Daemon::process();
+    assert!(daemon.inline_cleanup(), "inline cleanup must default on in tests");
+
+    let cell = Arc::new(CellClient::connect(&socket, dir.path().join("cell"), 64 << 20).unwrap());
+    let mut told = BTreeMap::new();
+    let mut sequences = 1u64..;
+    let mut next = || ExtentId { cell: cell.cell(), sequence: sequences.next().unwrap() };
+
+    // Anchor one live extent that stays allocated across all fault windows.
+    let anchor = next();
+    let anchor_data = written(anchor);
+    write(&cell, anchor, 0, &anchor_data).unwrap();
+    cell.commit(None).unwrap();
+    told.insert(anchor, anchor_data);
+
+    let mut scratch: Option<ExtentId> = None;
+    let mut churn_once = |keep: bool| {
+        if let Some(old) = scratch.take() {
+            cell.free(old).unwrap();
+        }
+        let extent = next();
+        let data = written(extent);
+        write(&cell, extent, 0, &data).unwrap();
+        cell.commit(None).expect("refused lists/deletes must never fail a commit");
+        if keep {
+            told.insert(extent, data);
+        } else {
+            scratch = Some(extent);
+        }
+    };
+
+    // Phase 1: bucket refuses listings -> commits succeed, cleanup is delayed, list errors counted.
+    bucket.proxy.set_mode(Mode::RefuseLists);
+    let mut saw_list_error = false;
+    for i in 0..140 {
+        churn_once(i == 0);
+        if daemon.host.local().upload_metrics().cleanup_list_errors > 0 {
+            saw_list_error = true;
+            break;
+        }
+    }
+    if !saw_list_error {
+        saw_list_error = eventually(HEALED_WITHIN, Poll::Sleep(20), || {
+            daemon.host.local().upload_metrics().cleanup_list_errors > 0
+        });
+    }
+    assert!(
+        saw_list_error,
+        "expected cleanup_list_errors > 0 under Mode::RefuseLists, got {:?}",
+        daemon.host.local().upload_metrics()
+    );
+    assert_eq!(
+        daemon.host.local().upload_metrics().cleanup_deleted_objects,
+        0,
+        "no objects should be deleted while listings are refused"
+    );
+
+    // Phase 2: bucket refuses deletes -> commits still succeed, cleanup is delayed, delete errors counted.
+    bucket.proxy.set_mode(Mode::RefuseDeletes);
+    let mut saw_delete_error = false;
+    for i in 0..140 {
+        churn_once(i == 0);
+        if daemon.host.local().upload_metrics().cleanup_delete_errors > 0 {
+            saw_delete_error = true;
+            break;
+        }
+    }
+    if !saw_delete_error {
+        saw_delete_error = eventually(HEALED_WITHIN, Poll::Sleep(20), || {
+            daemon.host.local().upload_metrics().cleanup_delete_errors > 0
+        });
+    }
+    assert!(
+        saw_delete_error,
+        "expected cleanup_delete_errors > 0 under Mode::RefuseDeletes, got {:?}",
+        daemon.host.local().upload_metrics()
+    );
+    assert_eq!(
+        daemon.host.local().upload_metrics().cleanup_deleted_objects,
+        0,
+        "no objects should be deleted while deletes are refused"
+    );
+
+    // Phase 3: bucket serves again with NO restart -> inline cleanup resumes and deletes dead data.
+    bucket.proxy.set_mode(Mode::Serve);
+    let mut saw_deleted = false;
+    for i in 0..140 {
+        churn_once(i == 0);
+        if daemon.host.local().upload_metrics().cleanup_deleted_objects > 0 {
+            saw_deleted = true;
+            break;
+        }
+    }
+    if !saw_deleted {
+        saw_deleted = eventually(HEALED_WITHIN, Poll::Sleep(20), || {
+            daemon.host.local().upload_metrics().cleanup_deleted_objects > 0
+        });
+    }
+    let stats = daemon.host.local().upload_metrics();
+    assert!(
+        saw_deleted && stats.cleanup_deleted_objects > 0,
+        "expected inline cleanup to resume after Mode::Serve, got {stats:?}"
+    );
+    assert!(stats.cleanup_rounds > 0);
+
+    // Every live extent committed before, during, and after the fault windows reads back intact.
+    for (extent, data) in &told {
+        assert_eq!(read(&cell, *extent, 0, data.len()).as_ref(), Ok(data), "{extent:?}, told");
+    }
+}
+
 /// Board 15000, board 14869: the daemon's bucket, at the endpoint `bucket` makes, reached while
 /// its blocking threads are all held. A disk that stops answering holds the cells' I/O of 40 calls in
 /// `cells::blocking`, which every control call's cell work runs in, `control::BLOCKING_THREADS` at
@@ -1013,7 +1134,7 @@ fn bucket_reached_while_the_daemons_blocking_threads_are_held(bucket: fn() -> Bu
     let dir = tempfile::tempdir().unwrap();
     let daemon = crate::Daemon::process();
     let objects = crate::cells::daemon_bucket().unwrap();
-    let get = |objects: &Arc<bucket_cell::object_bucket::RoutedBucket>| {
+    let get = |objects: &Arc<bucket_cell::object_bucket::ObjectBucket>| {
         let objects = objects.clone();
         daemon.spawn(async move { objects.get("nothing-there").await.map(|object| object.bytes) })
     };
@@ -1163,6 +1284,116 @@ fn abandoned_take_cell_on_stalled_bucket_cancels_and_drains() {
     let drained = daemon.block_on(crate::drain::drain_daemon(daemon, Duration::from_secs(5)));
     assert_eq!(drained, Ok(()), "drain must not wedge on abandoned TakeCell calls");
     bucket.proxy.set_mode(Mode::Serve);
+}
+
+/// While a `CreateCell(cell != 0)` is in flight (before publishing the canonical directory on disk),
+/// a concurrent `CreateCell` for the same cell must receive `FailedPrecondition` (`Errno::EBUSY`),
+/// never `AlreadyExists` (`Errno::EEXIST`), because `DropCell` only sees published on-disk cells
+/// (`NotFound` / `Errno::ENOENT`). Once the first take publishes the cell, a duplicate `CreateCell`
+/// returns `AlreadyExists` and `DropCell` finds and removes it.
+#[test]
+fn concurrent_take_cell_returns_ebusy_not_already_exists_while_in_flight() {
+    use crate::control::proto::{CellKind, CreateCellRequest, DropCellRequest};
+    let bucket = Bucket::host();
+    let dir = tempfile::tempdir().unwrap();
+    let disk_root = dir.path().join("disk0");
+    let control_sock = dir.path().join("control.sock");
+    let grants_dir = dir.path().join("grants");
+    std::fs::create_dir(&grants_dir).unwrap();
+
+    let daemon = crate::Daemon::process();
+    daemon.configure_disks(&[disk_root]).unwrap();
+    let listener = UnixListener::bind(&control_sock).unwrap();
+    let daemon_serve = Arc::clone(daemon);
+    let grants_serve = grants_dir.clone();
+    std::thread::spawn(move || {
+        let _ = crate::control::serve_control_on(&daemon_serve, listener, grants_serve);
+    });
+
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+    let mut client = runtime.block_on(connect_control(&control_sock));
+
+    let created = runtime
+        .block_on(client.create_cell(CreateCellRequest {
+            capacity: 4 << 20,
+            kind: CellKind::Disk as i32,
+            ..Default::default()
+        }))
+        .unwrap()
+        .into_inner();
+    runtime
+        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .unwrap();
+
+    let cell_id = cladefs_core::CellId { tenant: created.tenant, id: created.cell };
+    bucket.proxy.set_mode(Mode::Stall);
+    let take_req = CreateCellRequest {
+        capacity: 4 << 20,
+        token: Some(2),
+        tenant: created.tenant,
+        cell: created.cell,
+        kind: CellKind::Disk as i32,
+        ..Default::default()
+    };
+    let mut first_client = client.clone();
+    let first_req = take_req.clone();
+    let first_take = runtime.spawn(async move { first_client.create_cell(first_req).await });
+    eventually(Duration::from_secs(5), Poll::Sleep(10), || {
+        daemon.disk_pool().is_some_and(|pool| pool.is_cell_reserved(cell_id))
+    });
+    assert!(
+        daemon.disk_pool().is_some_and(|pool| pool.is_cell_reserved(cell_id)),
+        "first TakeCell must hold pool.reserve_cell before the concurrent TakeCell runs"
+    );
+
+    // A concurrent TakeCell while the first holds `pool.reserve_cell` must report `EBUSY`
+    // (`FailedPrecondition`), never `AlreadyExists`, matching `DropCell`'s `NotFound` (`ENOENT`).
+    let second_err = runtime
+        .block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), client.create_cell(take_req.clone())).await
+        })
+        .expect("concurrent TakeCell must fail fast with EBUSY rather than stall")
+        .unwrap_err();
+    assert_eq!(
+        second_err.code(),
+        tonic::Code::FailedPrecondition,
+        "in-flight TakeCell must return FailedPrecondition (EBUSY), got {second_err:?}"
+    );
+    assert_eq!(
+        crate::control::errno(&second_err),
+        Some(cladefs_core::Errno::EBUSY),
+        "in-flight TakeCell errno must be EBUSY, got {second_err:?}"
+    );
+    let drop_err = runtime
+        .block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(5),
+                client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }),
+            )
+            .await
+        })
+        .expect("DropCell of unpublished in-flight cell must answer promptly")
+        .unwrap_err();
+    assert_eq!(
+        drop_err.code(),
+        tonic::Code::NotFound,
+        "DropCell of unpublished in-flight cell must return NotFound, got {drop_err:?}"
+    );
+
+    // Unstall the bucket so the first take finishes publishing on disk.
+    bucket.proxy.set_mode(Mode::Serve);
+    runtime.block_on(first_take).unwrap().expect("first TakeCell must succeed once unstalled");
+
+    // Once published on disk, duplicate TakeCell returns AlreadyExists and DropCell removes it.
+    let dup_err = runtime.block_on(client.create_cell(take_req)).unwrap_err();
+    assert_eq!(
+        dup_err.code(),
+        tonic::Code::AlreadyExists,
+        "published cell duplicate TakeCell must return AlreadyExists, got {dup_err:?}"
+    );
+    runtime
+        .block_on(client.drop_cell(DropCellRequest { tenant: created.tenant, cell: created.cell }))
+        .expect("DropCell must succeed after TakeCell published the cell");
 }
 
 /// Board 14867 (hotbed review 266 #1451, review 264 #1447): when a closed-cell `SyncCell` client

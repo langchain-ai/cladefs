@@ -1,0 +1,27 @@
+# Mutant (board 18894): flat-list `<parent>/refs/<at>/` in collector::needing when an origin's
+# state is lost, allowing a migrating or promoting keeper across pages to return empty so needing
+# returns Ok(None) and lets the pass delete remaining data under a live keeper.
+# Killer: handoff::needing_preserves_migrating_and_promoting_keeper_on_lost_origin
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -2492,15 +2492,11 @@
+     bucket: &impl Bucket,
+     (parent, at): (CellId, u64),
+ ) -> Result<Option<Needer>, Error> {
+-    let listed = crate::refs::list(bucket, parent).await?;
+-    if listed.ats.contains(&at) {
+-        return Ok(Some(Needer::Prefix(format!(
+-            "reference prefix {}",
+-            layout::origin(parent, at)
+-        ))));
+-    }
+-    if let Some(unrecognized) = listed.unrecognized {
+-        return Ok(Some(Needer::Unrecognized(unrecognized)));
++    let prefix = layout::origin(parent, at);
++    for meta in bucket::list(bucket, &prefix).await? {
++        if !matches!(layout::kind(&meta.key), Kind::Retired { .. }) {
++            return Ok(Some(Needer::Prefix(meta.key)));
++        }
+     }
+     Ok(None)
+ }

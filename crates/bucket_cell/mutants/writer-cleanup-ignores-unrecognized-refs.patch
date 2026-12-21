@@ -1,0 +1,16 @@
+# Inline cleanup ignores direct unrecognized objects under `<C>refs/` instead of failing closed
+# for the round (board 18874): a future keeper key placed directly under `refs/` would be missed
+# and the writer would delete objects it holds.
+# Killer: cleanup::tests::stale_reader_pin_and_unrecognized_ref_keep_origin
+--- a/crates/bucket_cell/src/refs.rs
++++ b/crates/bucket_cell/src/refs.rs
+@@ -51,9 +51,6 @@
+ #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+ pub fn parse_page(cell: CellId, listing: &Listing) -> ListedRefs {
+     let mut parsed = ListedRefs::default();
+-    if let Some(first_obj) = listing.objects.first() {
+-        parsed.unrecognized = Some(first_obj.key.clone());
+-    }
+     for prefix in &listing.prefixes {
+         match layout::referenced_at(cell, prefix) {
+             Some(at) => {

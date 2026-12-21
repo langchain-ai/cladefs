@@ -1,0 +1,14 @@
+# Mutant (board 19163): a deleted clone others still read through (a reference of its own
+# standing) counts as holding nothing, so a pass over its parent, the origin's state lost,
+# reports no loss while a grandchild lives on it.
+# Killer: handoff::lost_origin_only_children_holding_nothing_refer_to_is_left_whole
+--- a/crates/bucket_cell/src/collector.rs
++++ b/crates/bucket_cell/src/collector.rs
+@@ -2584,7 +2584,6 @@
+             Made::Clone(origin) => {
+                 (origin.parent, origin.at) == (parent, at)
+                     && head.deleted()
+-                    && !(rules().references_held && crate::refs::has_any(bucket, child).await?)
+             }
+             Made::Root | Made::Own => false,
+         };

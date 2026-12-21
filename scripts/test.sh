@@ -86,8 +86,8 @@ if part clippy; then
     esac
     libmachine_targets=(
         //crates/libmachine/...
-        //crates/libmachine-agent/...
-        //crates/libmachine-firecracker/...
+        //crates/libmachine_agent/...
+        //crates/libmachine_firecracker/...
         //crates/machine_net/...
         //crates/machined/...
     )
@@ -108,13 +108,13 @@ if part clippy; then
             bazel build --keep_going --config=clippy-cladefs -- \
                 //crates/... \
                 "${shuttle_loom_targets[@]}" \
-                -//crates/libmachine/... -//crates/libmachine-agent/... \
-                -//crates/libmachine-firecracker/... -//crates/machine_net/... -//crates/machined/...
+                -//crates/libmachine/... -//crates/libmachine_agent/... \
+                -//crates/libmachine_firecracker/... -//crates/machine_net/... -//crates/machined/...
             # libmachine's crates (doc-30) and machined's: all of clippy's default lints, including
             # the manual `*_unsigned` rust_test targets behind `hvf_entitlement` wrappers.
             bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}" \
                 //crates/libmachine:libmachine_test_unsigned \
-                //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
+                //crates/libmachine_firecracker:libmachine_firecracker_test_unsigned \
                 //crates/machined:machined_unit_test_unsigned
             # The madsim build's (doc-24, board 5652): .rmeta-only clippy under --cfg=madsim.
             bazel build --keep_going --config=madsim-clippy //:madsim_tests //:madsim_fuzz_tests
@@ -125,8 +125,8 @@ if part clippy; then
             bazel build --keep_going --config=rustfmt //crates/...
             bazel build --keep_going --config=clippy-cladefs -- \
                 //crates/... \
-                -//crates/libmachine/... -//crates/libmachine-agent/... \
-                -//crates/libmachine-firecracker/... -//crates/machine_net/... -//crates/machined/...
+                -//crates/libmachine/... -//crates/libmachine_agent/... \
+                -//crates/libmachine_firecracker/... -//crates/machine_net/... -//crates/machined/...
         )
     elif [[ $clippy_part == extra ]]; then
         (
@@ -134,7 +134,7 @@ if part clippy; then
             bazel build --keep_going --config=clippy-cladefs "${shuttle_loom_targets[@]}"
             bazel build --keep_going --config=clippy-strict "${libmachine_targets[@]}" \
                 //crates/libmachine:libmachine_test_unsigned \
-                //crates/libmachine-firecracker:libmachine_firecracker_test_unsigned \
+                //crates/libmachine_firecracker:libmachine_firecracker_test_unsigned \
                 //crates/machined:machined_unit_test_unsigned
             bazel build --keep_going --config=madsim-clippy //:madsim_tests //:madsim_fuzz_tests
         )
@@ -179,9 +179,8 @@ if part unit; then
     )
 fi
 if part sim; then
-    source "$root/scripts/lib/bazel-test.sh"
-    bazel_check_test_args "scripts/test.sh (sim)" "$@"
-    (cd "$root" && bazel test --keep_going --config=sim //crates/local_cell:local_cell_sim_test)
+    echo "scripts/test.sh: 'sim' (legacy local_cell::sim) was retired into the unified MadSim simulator; use CLADEFS_TEST_PARTS=madsim" >&2
+    exit 1
 fi
 # Bazel-native coverage-guided fuzzing (LLVM SanCov 8-bit counters + CmpLog on stable rustc).
 if part fuzz; then
@@ -197,7 +196,7 @@ if part fuzz; then
         cd "$root"
         bazel test --keep_going --config=fuzz \
             ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:fuzz_tests
-        bazel test --keep_going --config=madsim-fuzz \
+        bazel test --keep_going --config=madsim \
             ${fuzz_env_args[@]+"${fuzz_env_args[@]}"} //:madsim_fuzz_tests
     )
 fi
@@ -379,8 +378,8 @@ if part hvf; then
             --test_env=CLADEFS_TEST_NICE=19 \
             --test_env="LIBMACHINE_GUEST_DIR=$arm64_guest" \
             --test_env="CLADEFS_GUEST_KERNEL=${CLADEFS_GUEST_KERNEL:-$arm64_guest/Image}" \
-            //crates/libmachine/... //crates/libmachine-agent/... \
-            //crates/libmachine-firecracker/... //crates/machined/...
+            //crates/libmachine/... //crates/libmachine_agent/... \
+            //crates/libmachine_firecracker/... //crates/machined/...
     ) 2>&1 | tee "$hvf_log"
     if grep -q "skipping:" "$hvf_log"; then
         grep "skipping:" "$hvf_log" | sort | uniq -c >&2

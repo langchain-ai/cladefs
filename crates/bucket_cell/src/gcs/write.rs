@@ -145,7 +145,10 @@ async fn watched<T>(
         if still >= stall {
             return Err(stalled(stall));
         }
+        // Biased: prefer an already-ready answer over the stall timer, and avoid Tokio's
+        // OS-seeded `select!` RNG diverging madsim's timer heap across replays (board 16572).
         tokio::select! {
+            biased;
             answered = &mut call => return Ok(answered),
             () = tokio::time::sleep(stall - still) => {}
         }

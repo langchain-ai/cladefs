@@ -56,8 +56,9 @@ impl Connection {
             unit,
             max_cached_nodes: None,
         };
+        let block_memory = Arc::clone(&self.tenant.daemon().memory.block_buffers);
         let opened = cladefs_fs::OpenCellDevice::new_cached(open_cell.clone(), None)
-            .and_then(|device| crate::disk_image::open(open_cell, device, how));
+            .and_then(|device| crate::disk_image::open(open_cell, device, how, block_memory));
         let (blocks, size) = match opened {
             Ok((blocks, size)) if how.fits(size) => (blocks, size),
             Ok((_, size)) => {

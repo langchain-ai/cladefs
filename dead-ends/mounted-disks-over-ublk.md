@@ -1,0 +1,7 @@
+# Mounted disks over Linux ublk (`MountDisk`)
+
+**Tried:** 2026-12-04 to 2026-12-17, boards 15893 and 18790 (`crates/cladefsd/src/ublk.rs`, `mounted.rs`, `ublk/shuttle_tests.rs`; `MountDisk`, `UnmountDisk`, and `ListMountedDisks` RPCs; `CONFIG_BLK_DEV_UBLK` and `CONFIG_EROFS_FS` in `guest/linux/configs/cladefs.config`).
+**Idea:** serve an immutable version of a `Kind::Disk` cell on the host as a read-only kernel block device (`/dev/ublkbN`) through Linux's ublk so remote-execution build workers could mount EROFS toolchain and sysroot images directly on the host with lazy bucket/part-cache fetches.
+**Result:** the feature worked end to end, including an `io_uring` ublk server, stale-device ownership sweeping, drain handling, and Shuttle interleaving tests (~3,400 lines of daemon code plus RPCs, CLI commands, and guest kernel config). Its only consumer was hotbed's remote-execution subsystem, which was removed on 2026-12-11, leaving zero callers outside the daemon's own Shuttle tests.
+**Why it's dead:** maintaining a second host block view of a cell beside the FUSE disk file (`crates/cladefsd/src/fuse.rs`, which has a real consumer and stays) with its own `io_uring` server, kernel device lifecycle, drain steps, guest kernel options, and Shuttle tests has no justification without a consumer.
+**Reopen if:** a consumer needs a host kernel block device where FUSE's overhead is measured to matter — and before reintroducing ublk, weigh serving read-only versions as files on the FUSE mount first.

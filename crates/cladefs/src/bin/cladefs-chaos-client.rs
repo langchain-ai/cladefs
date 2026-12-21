@@ -1324,7 +1324,7 @@ mod linux_main {
             return transient_reply("ForkCell requires non-zero cell");
         }
         let version = req_u64(req, "version", 0);
-        let ephemeral = req_bool(req, "ephemeral", false) && version != 0;
+        let ephemeral = req_bool(req, "ephemeral", false);
         let warm = req_opt_bool(req, "warm");
         let target_tenant = req_opt_u64(req, "target_tenant");
         let mut client = match state.control_client().await {
@@ -5255,12 +5255,12 @@ mod linux_main {
             "fork" => {
                 #[allow(deprecated)]
                 let freq = proto::ForkCellRequest {
-                    version,
+                    version: version.max(1),
                     tenant,
                     cell: cell.max(1),
-                    ephemeral: version != 0,
+                    ephemeral: true,
                     target_tenant: None,
-                    persistent: Some(version == 0),
+                    persistent: Some(false),
                     warm: Some(true),
                     token: None,
                     capacity: None,

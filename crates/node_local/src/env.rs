@@ -125,3 +125,12 @@ pub fn set_vars<K: Into<OsString>, V: Into<OsString>>(vars: impl IntoIterator<It
 pub(crate) fn clear(node: crate::Node) {
     VARS.lock().unwrap().retain(|(of, _)| *of != Key::Node(node));
 }
+
+/// Removes simulated environments belonging to dropped runtimes.
+#[cfg(madsim)]
+pub(crate) fn prune_runtimes(dead: &[crate::RuntimeId]) {
+    VARS.lock().unwrap().retain(|(of, _)| match of {
+        Key::Node((rt, _)) => !dead.contains(rt),
+        Key::Thread(_) => true,
+    });
+}

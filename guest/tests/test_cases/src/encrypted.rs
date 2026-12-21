@@ -246,22 +246,14 @@ async fn bucket(
             | layout::Kind::Evidence { .. } => true,
             layout::Kind::Head { cell } => {
                 report.cells += 1;
-                let (keks_empty, shredded, deks_empty, deleted) = if object
-                    .bytes
-                    .first_chunk::<4>()
-                    .is_some_and(|b| u32::from_le_bytes(*b) >= 39)
-                {
-                    let record = layout::Record::decode(cell, &object.bytes).with_context(at)?;
-                    (
-                        record.keks.is_empty(),
-                        record.shredded,
-                        record.deks.is_empty(),
-                        record.deleted(),
-                    )
-                } else {
-                    let head = layout::Head::decode(cell, &object.bytes).with_context(at)?;
-                    (head.keks.is_empty(), head.shredded, head.deks.is_empty(), head.deleted())
-                };
+                // Every head is a record (layout 39 on): the layouts before it are read no more.
+                let record = layout::Record::decode(cell, &object.bytes).with_context(at)?;
+                let (keks_empty, shredded, deks_empty, deleted) = (
+                    record.keks.is_empty(),
+                    record.shredded,
+                    record.deks.is_empty(),
+                    record.deleted(),
+                );
                 if keks_empty && !shredded {
                     report.clear.push(format!("{}: cell {cell}: no KEK, in the clear", at()));
                 }
@@ -421,10 +413,10 @@ mod tests {
         assert!(report.verdict().is_err());
     }
 
-    /// Board 16723: layout 39 `head` objects hold `layout::Record`, while v31..=38 hold
-    /// `layout::Head`. Both must decode and have their KEK/DEK invariants checked.
+    /// Board 16723: layout 39 `head` objects hold `layout::Record`, which must decode and have its
+    /// KEK/DEK invariants checked (the layouts before 39, `layout::Head`s, are read no more).
     #[test]
-    fn bucket_checks_layout_39_records_and_v38_heads() {
+    fn bucket_checks_layout_39_records() {
         use bucket_cell::layout::Keys as _;
 
         let dir = tempfile::Builder::new().prefix("encrypted-bucket").tempdir().unwrap();
@@ -456,29 +448,18 @@ mod tests {
             opened: Some(1),
             paths: layout::Paths::NEW,
             keks: vec![kek.clone()],
-            deks: vec![dek.clone()],
+            deks: vec![dek],
             ..layout::Head::default()
         };
         put(&layout::head(cell_ok), &layout::Record::of(&head_ok).encode());
         put(&layout::Paths::NEW.segment(cell_ok, 1, 0), &encrypted_seg(cell_ok));
 
-        // 2. Legacy v38 encrypted head -> clean.
-        let cell_v38 = CellId { tenant: 0, id: 2 };
-        let head_v38 = layout::Head {
-            epoch: 1,
-            keks: vec![kek.clone()],
-            deks: vec![dek.clone()],
-            ..layout::Head::default()
-        };
-        let (_, v38_bytes) = head_v38.encode_for_storage(layout::STORAGE_SHARED_FAST_WAL).unwrap();
-        put(&layout::head(cell_v38), &v38_bytes);
-
         let report = run(std::slice::from_ref(&url), &[]).unwrap();
-        assert_eq!(report.cells, 2);
+        assert_eq!(report.cells, 1);
         assert!(report.clear.is_empty(), "unexpected clear findings: {:?}", report.clear);
         report.verdict().unwrap();
 
-        // 3. Layout 39 cell with no KEK (not shredded) -> flagged.
+        // 2. Layout 39 cell with no KEK (not shredded) -> flagged.
         let cell_no_kek = CellId { tenant: 0, id: 3 };
         let head_no_kek = layout::Head {
             format: layout::FORMAT.current,
@@ -489,7 +470,7 @@ mod tests {
         };
         put(&layout::head(cell_no_kek), &layout::Record::of(&head_no_kek).encode());
 
-        // 4. Layout 39 cell with KEK, no DEK, and a written per-epoch segment -> flagged.
+        // 3. Layout 39 cell with KEK, no DEK, and a written per-epoch segment -> flagged.
         let cell_no_dek = CellId { tenant: 0, id: 4 };
         let head_no_dek = layout::Head {
             format: layout::FORMAT.current,
@@ -503,7 +484,7 @@ mod tests {
         put(&layout::Paths::NEW.segment(cell_no_dek, 1, 0), &encrypted_seg(cell_no_dek));
 
         let report = run(std::slice::from_ref(&url), &[]).unwrap();
-        assert_eq!(report.cells, 4);
+        assert_eq!(report.cells, 3);
         assert_eq!(report.clear.len(), 2, "clear findings: {:?}", report.clear);
         assert!(report.clear.iter().any(|l| l.contains("no KEK, in the clear")));
         assert!(report.clear.iter().any(|l| l.contains("wrote objects, its head has no DEK")));

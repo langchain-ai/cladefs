@@ -1,0 +1,15 @@
+# cladefs's own: the SQLite workloads cladefs's databases are measured by (TASK-298), one copy of
+# them for every side of a comparison: sqlite_cladefs's sqlite-bench, and the guest tests'
+# sqlite-xfs-dax-disk, in a VM and on its host.
+[package]
+name = "sqlite_workloads"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+rusqlite = { version = "0.41.1", features = ["bundled"] }
+
+[lints]
+workspace = true

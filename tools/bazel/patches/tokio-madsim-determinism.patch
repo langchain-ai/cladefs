@@ -1,0 +1,75 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+diff --git a/src/sync/watch.rs b/src/sync/watch.rs
+--- a/src/sync/watch.rs
++++ b/src/sync/watch.rs
+@@ -385,41 +385,42 @@
+     // circular access.
+ 
+     pub(super) struct BigNotify {
+-        #[cfg(not(all(not(loom), feature = "sync", any(feature = "rt", feature = "macros"))))]
++        #[cfg(not(all(not(loom), not(madsim), feature = "sync", any(feature = "rt", feature = "macros"))))]
+         next: std::sync::atomic::AtomicUsize,
+         inner: [Notify; 8],
+     }
+ 
+     impl BigNotify {
+         pub(super) fn new() -> Self {
+             Self {
+                 #[cfg(not(all(
+                     not(loom),
++                    not(madsim),
+                     feature = "sync",
+                     any(feature = "rt", feature = "macros")
+                 )))]
+                 next: std::sync::atomic::AtomicUsize::new(0),
+                 inner: Default::default(),
+             }
+         }
+ 
+         pub(super) fn notify_waiters(&self) {
+             for notify in &self.inner {
+                 notify.notify_waiters();
+             }
+         }
+ 
+         /// This function implements the case where randomness is not available.
+-        #[cfg(not(all(not(loom), feature = "sync", any(feature = "rt", feature = "macros"))))]
++        #[cfg(not(all(not(loom), not(madsim), feature = "sync", any(feature = "rt", feature = "macros"))))]
+         pub(super) fn notified(&self) -> Notified<'_> {
+             let i = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % 8;
+             self.inner[i].notified()
+         }
+ 
+         /// This function implements the case where randomness is available.
+-        #[cfg(all(not(loom), feature = "sync", any(feature = "rt", feature = "macros")))]
++        #[cfg(all(not(loom), not(madsim), feature = "sync", any(feature = "rt", feature = "macros")))]
+         pub(super) fn notified(&self) -> Notified<'_> {
+             let i = crate::runtime::context::thread_rng_n(8) as usize;
+             self.inner[i].notified()
+         }
+     }
+diff --git a/src/runtime/context.rs b/src/runtime/context.rs
+--- a/src/runtime/context.rs
++++ b/src/runtime/context.rs
+@@ -127,8 +127,17 @@
+         }
+     }
+ }
+ 
+-#[cfg(any(feature = "macros", feature = "rt"))]
++#[cfg(all(madsim, any(feature = "macros", feature = "rt")))]
++pub(crate) fn thread_rng_n(_n: u32) -> u32 {
++    // Under madsim, never draw from Tokio's OS-seeded thread-local FastRand.
++    // Returning 0 also pins unbiased `tokio::select!` in third-party deps (e.g.
++    // tonic, hyper-util) to start polling at branch 0 under simulation (an
++    // intentional determinism tradeoff; cladefs crates enforce `biased;`).
++    0
++}
++
++#[cfg(all(not(madsim), any(feature = "macros", feature = "rt")))]
+ pub(crate) fn thread_rng_n(n: u32) -> u32 {
+     CONTEXT.with(|ctx| {
+         let mut rng = ctx.rng.get().unwrap_or_else(FastRand::new);

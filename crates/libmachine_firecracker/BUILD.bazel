@@ -1,0 +1,48 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@cladefs_crate_deps//:defs.bzl", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary", "cladefs_rust_test")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*.rs", "tests/**/*.rs"], allow_empty = True),
+)
+
+# `libmachine-firecracker` drives macOS Hypervisor.framework on arm64 macOS; elsewhere
+# `src/main.rs` compiles cleanly as a stub binary.
+_SRCS = select({
+    "//tools/bazel:macos_arm64": glob(["src/**/*.rs"]),
+    "//conditions:default": ["src/main.rs"],
+})
+
+_DEPS = select({
+    "//tools/bazel:macos_arm64": [
+        "//crates/cladefs",
+        "//crates/libmachine",
+    ],
+    "//conditions:default": [],
+}) + all_crate_deps(normal = True)
+
+cladefs_rust_binary(
+    name = "libmachine-firecracker",
+    srcs = _SRCS,
+    crate_root = "src/main.rs",
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = _DEPS,
+)
+
+cladefs_rust_test(
+    name = "libmachine_firecracker_test",
+    crate = ":libmachine-firecracker_unsigned",
+    hvf_entitlement = True,
+    proc_macro_deps = all_crate_deps(proc_macro_dev = True),
+    tags = ["local"],
+    deps = all_crate_deps(normal_dev = True),
+)

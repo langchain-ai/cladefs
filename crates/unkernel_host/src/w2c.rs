@@ -2,14 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Jailed subprocess host for `unkernel`'s hardened `wasm2c` AOT kernel binary
-//! (`unkernel-fs-hardened`).
+//! Jailed subprocess host for fused guests: the unkernel kernel with `cladefs-guest` linked into it,
+//! compiled by `wasm2c` (gpl/host's standalone host, and `cladefs-unkernel-dax`).
 //!
 //! Runs one isolated OS process per mount with:
 //! - `--blk-fd FD[:ro]`: pre-opened block image FD with host-enforced read-only (`-EROFS`)
 //! - `--vsock-fd FD`: `AF_UNIX` `socketpair` carrying 4-byte LE length-prefixed virtio-vsock
 //!   packets bridged directly into [`VsockHost`]
-//! - `--initrd /dev/fd/N` (macOS) or `/proc/self/fd/N` (Linux): unlinked anonymous CPIO initramfs
+//! - `--cpus N`: the guest's CPUs, each a thread of the helper
 //! - `--sandbox`: macOS Seatbelt default-deny / Linux `seccomp-bpf` strict syscall allowlist
 //!
 //! Every helper, `cladefs-unkernel-dax` too (boards 17372, 17799), is spawned confined to what
@@ -33,16 +33,13 @@ use crate::{ExitKind, ExitResult};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use confine::spawn::Spawn;
 use std::collections::VecDeque;
-// Real OS subprocess/helper binary file I/O (outside the simulation).
+// Real OS helper disk file I/O (outside the simulation).
 use std::fs::OpenOptions;
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
-// Real OS temporary initrd permissions (outside the simulation).
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -61,10 +58,6 @@ const MAX_W2C_DISKS: usize = 16;
 
 /// How long [`W2cProcessVm::stop`] waits after `SIGTERM` before escalating to `SIGKILL`.
 const SIGTERM_EXIT_WAIT: Duration = Duration::from_secs(2);
-
-/// Monotonic counter for unique temporary initrd names before immediate unlink.
-// Process-wide unique temp filename suffix; never holds per-host or simulation state.
-static INITRD_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Controls whether a helper process confines itself with its OS sandbox: `--sandbox` for
 /// `unkernel-fs-hardened`, and for `cladefs-unkernel-dax` unless `--unconfined`.
@@ -131,12 +124,12 @@ pub struct W2cDaxProcessConfig {
     /// `--read-only-cell`), which requires `copying = false` on `Request::Window`. Live writable
     /// cells mounted `--read-only` keep `read_only_cell = false`.
     pub read_only_cell: bool,
-    /// Optional runtime CPIO initramfs bytes (passed via an unlinked FD `--initrd-fd`).
-    pub initrd: Option<Vec<u8>>,
-    /// Optional Linux kernel command line override (`--cmdline`).
+    /// The kernel command line (`--cmdline`): the fused guest program's arguments after its `--`.
     pub cmdline: Option<String>,
     /// Guest RAM in MiB (`--mem`, default 256, minimum 64).
     pub memory_mib: u64,
+    /// The guest's CPUs (`--cpus`), each a thread of the helper (default 2).
+    pub cpus: u32,
     /// Private DAX page reclaim cap in MiB (`--dax-private-mib`, 0 disables reclaim).
     pub dax_private_mib: u64,
     /// Enable `AF_VSOCK` framed packet transport over `--vsock-fd` (default `true`).
@@ -170,9 +163,9 @@ impl W2cDaxProcessConfig {
             backing,
             read_only: false,
             read_only_cell: false,
-            initrd: None,
             cmdline: None,
             memory_mib: 256,
+            cpus: 2,
             dax_private_mib: 64,
             vsock: true,
             dax_read_fd: None,
@@ -185,14 +178,14 @@ impl W2cDaxProcessConfig {
 
 /// Configuration for spawning a hardened `wasm2c` AOT `unkernel` subprocess.
 pub struct W2cProcessConfig {
-    /// Path to the standalone `wasm2c` Mach-O / ELF executable (e.g. `unkernel-fs-hardened`).
+    /// Path to the fused guest's standalone executable (gpl/host's, Mach-O or ELF).
     pub binary_path: PathBuf,
-    /// Optional CPIO initramfs bytes (passed via an unlinked anonymous FD).
-    pub initrd: Option<Vec<u8>>,
-    /// Optional Linux kernel command line (`--cmdline`).
+    /// The kernel command line (`--cmdline`): the fused guest program's arguments after its `--`.
     pub cmdline: Option<String>,
     /// Linear memory size in MiB (default: 128, minimum: 64).
     pub memory_mib: u64,
+    /// The guest's CPUs (`--cpus`), each a thread of the helper (default 1).
+    pub cpus: u32,
     /// Attached block devices (`/dev/wda`, `/dev/wdb`, ...).
     pub disks: Vec<W2cDiskSpec>,
     /// Enable `AF_VSOCK` (`--vsock-fd`). Defaults to `true`.
@@ -207,9 +200,9 @@ impl W2cProcessConfig {
     pub fn new(binary_path: PathBuf) -> Self {
         Self {
             binary_path,
-            initrd: None,
             cmdline: None,
             memory_mib: 128,
+            cpus: 1,
             disks: Vec::new(),
             vsock: true,
             sandbox: SandboxMode::Auto,
@@ -399,44 +392,6 @@ fn create_vsock_socketpair() -> io::Result<(OwnedFd, OwnedFd)> {
         }
     }
     Ok((host, guest))
-}
-
-/// Writes `bytes` into a freshly created, immediately unlinked `0600` file, rewound to offset 0,
-/// so the child can read it through `/dev/fd/N` (macOS) or `/proc/self/fd/N` (Linux) with zero
-/// leftover files on disk even after `SIGKILL`.
-fn create_unlinked_initrd_fd(bytes: &[u8]) -> Result<OwnedFd> {
-    let dir = std::env::temp_dir();
-    let pid = std::process::id();
-    for _ in 0..32 {
-        let seq = INITRD_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = dir.join(format!(".cladefs-w2c-initrd-{pid}-{seq}.cpio"));
-        match OpenOptions::new().read(true).write(true).create_new(true).mode(0o600).open(&path) {
-            Ok(mut file) => {
-                // Immediately unlink before writing bytes so crash/kill never leaks a temp file
-                // (outside the simulation).
-                let _ = std::fs::remove_file(&path);
-                file.write_all(bytes).context("writing temporary initrd")?;
-                file.seek(SeekFrom::Start(0)).context("rewinding temporary initrd")?;
-                return Ok(file.into());
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-            Err(e) => {
-                return Err(e).with_context(|| format!("creating temp initrd {}", path.display()));
-            }
-        }
-    }
-    bail!("exhausted unique names creating anonymous initrd file")
-}
-
-fn fd_path_for_child(fd: RawFd) -> String {
-    #[cfg(target_os = "linux")]
-    {
-        format!("/proc/self/fd/{fd}")
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        format!("/dev/fd/{fd}")
-    }
 }
 
 /// Non-blocking, trust-boundary-checked decoder for `wasm2c-host.c`'s framed `--vsock-fd` wire:
@@ -1056,11 +1011,6 @@ impl W2cProcessVm {
 
         let enable_sandbox = config.sandbox.enabled();
 
-        let initrd_fd = match &config.initrd {
-            Some(bytes) if !bytes.is_empty() => Some(create_unlinked_initrd_fd(bytes)?),
-            _ => None,
-        };
-
         let (vsock_host_fd, vsock_guest_fd) = if config.vsock {
             let (h, g) = create_vsock_socketpair().context("creating vsock socketpair")?;
             set_nonblocking(h.as_raw_fd()).context("setting vsock host fd nonblocking")?;
@@ -1072,12 +1022,9 @@ impl W2cProcessVm {
         let mut spawn = Spawn::new(&config.binary_path);
         let mem_mib = config.memory_mib.max(64);
         spawn.command().arg("--mem").arg(mem_mib.to_string());
+        spawn.command().arg("--cpus").arg(config.cpus.max(1).to_string());
         if let Some(cmdline) = &config.cmdline {
             spawn.command().arg("--cmdline").arg(cmdline);
-        }
-        if let Some(fd) = &initrd_fd {
-            let raw = spawn.pass(fd.as_fd());
-            spawn.command().arg("--initrd").arg(fd_path_for_child(raw));
         }
         for disk in &config.disks {
             let raw = spawn.pass(disk.fd.as_fd());
@@ -1101,7 +1048,6 @@ impl W2cProcessVm {
             None,
         );
         // Drop parent copies of FDs now owned by the child process.
-        drop(initrd_fd);
         drop(vsock_guest_fd);
         drop(config.disks);
         res
@@ -1115,11 +1061,6 @@ impl W2cProcessVm {
             "cladefs-unkernel-dax binary not found: {}",
             config.binary_path.display()
         );
-
-        let initrd_fd = match &config.initrd {
-            Some(bytes) if !bytes.is_empty() => Some(create_unlinked_initrd_fd(bytes)?),
-            _ => None,
-        };
 
         let (vsock_host_fd, vsock_guest_fd) = if config.vsock {
             let (h, g) = create_vsock_socketpair().context("creating vsock socketpair")?;
@@ -1144,6 +1085,7 @@ impl W2cProcessVm {
         let mem_mib = config.memory_mib.max(64);
         spawn.command().arg("--mem").arg(mem_mib.to_string());
         spawn.command().arg("--dax-private-mib").arg(config.dax_private_mib.to_string());
+        spawn.command().arg("--cpus").arg(config.cpus.max(1).to_string());
         if let Some(cmdline) = &config.cmdline {
             spawn.command().arg("--cmdline").arg(cmdline);
         }
@@ -1164,10 +1106,6 @@ impl W2cProcessVm {
         if !sandboxed {
             spawn.command().arg("--unconfined");
         }
-        if let Some(fd) = &initrd_fd {
-            let raw = spawn.pass(fd.as_fd());
-            spawn.command().arg("--initrd-fd").arg(raw.to_string());
-        }
         if let Some(gfd) = &vsock_guest_fd {
             let raw = spawn.pass(gfd.as_fd());
             spawn.command().arg("--vsock-fd").arg(raw.to_string());
@@ -1186,7 +1124,6 @@ impl W2cProcessVm {
             config.diagnostics_sink,
         );
         drop(disk_fd);
-        drop(initrd_fd);
         drop(vsock_guest_fd);
         drop(config.dax_read_fd);
         res

@@ -1,0 +1,881 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+# Upstream: not yet sent (board 19256); drop once upstream and in the base kernel.
+fs/dax: wait for folio idle before disassociating on CoW or stale replace
+
+After commit 38607c62b34b ("fs/dax: properly refcount fs dax pages"),
+FS-DAX page table mappings take a reference on the mapped folio via
+folio_get() and drop it on unmap via tlb_remove_page_size() /
+tlb_finish_mmu() -> folios_put_refs() -> free_zone_device_folio(), which
+calls wake_up_var(&folio->page) when the refcount reaches zero.
+
+When dax_downgrade_pmd_entry() or dax_insert_entry() replaces an existing
+real DAX entry on a CoW write fault (or a stale shared read fault), it
+calls unmap_mapping_pages() and then dax_disassociate_entry() ->
+dax_folio_put().  However, unmap_mapping_pages() returning does not
+guarantee folio_ref_count(folio) == 0:
+
+- A concurrent madvise(MADV_DONTNEED) or munmap() may already have cleared
+  the PMD/PTE under ptl and queued &folio->page in its mmu_gather batch,
+  deferring folios_put_refs() until tlb_finish_mmu() (after TLB shootdown
+  IPIs).  unmap_mapping_pages() sees pmd_none/pte_none and returns
+  immediately while the other thread still holds a reference.
+- A GUP holder (such as vmsplice or O_DIRECT) may actively pin the folio.
+- On architectures that synchronize get_user_pages_fast() with TLB
+  shootdown IPIs (such as x86), a lockless gup_fast() that observed the
+  entry before unmap may still be dropping its speculative reference.
+  (Architectures using broadcast TLBI without IPIs, such as arm64, still
+  have a narrow speculative gup_fast() window after unmap.)
+
+If dax_folio_put() runs on the last XArray association of a compound PMD
+folio while folio_ref_count(folio) > 0, it resets the folio order and
+clears PageHead and compound_head on all 512 pages while live references
+remain, tripping WARN_ON_ONCE(folio_ref_count(new_folio)) in
+dax_folio_put() and corrupting refcounts when a tail-page holder later
+calls put_page() or a subsequent fault re-associates subpages.
+
+Fix this in three parts:
+
+1. Serialize folio->mapping and folio->share updates across reflinked
+   address_spaces (which each hold their own i_pages.xa_lock) with a
+   64-bucket hashed leaf spinlock table (dax_folio_locks[], nested inside
+   dax_srcu -> i_pages.xa_lock).  Add dax_try_disassociate_entry() to
+   atomically check under dax_folio_lock() whether this is the last
+   association on a non-idle folio; if another twin still holds a share,
+   it decrements folio->share and succeeds immediately without racing a
+   concurrent twin's disassociation, and otherwise leaves folio->share
+   and the compound folio intact and returns false.
+
+2. In dax_downgrade_pmd_entry() and dax_insert_entry(), use
+   dax_try_disassociate_entry() (with an early fast check in
+   dax_downgrade_pmd_entry() before splitting the XArray, and rollback on
+   a late -EBUSY).  When a folio is busy, abort the iomap iteration with
+   -EAGAIN so the filesystem cancels any CoW allocation, unlock the DAX
+   entry lock, and return the busy folio to the filesystem.
+
+3. Add dax_iomap_fault_wait() and dax_wait_busy_folio(), wire XFS's
+   xfs_dax_read_fault() and __xfs_write_fault() to call them after
+   releasing XFS_MMAPLOCK and sb_start_pagefault(), and allow
+   wp_pfn_shared() to propagate VM_FAULT_RETRY from ->pfn_mkwrite().
+   dax_wait_busy_folio() drops mmap_lock/per-VMA lock when permitted,
+   waits interruptibly/killably on &folio->page (woken by
+   free_zone_device_folio(), dax_associate_entry() adding a share, or
+   dax_folio_put_locked() releasing the folio), and returns
+   VM_FAULT_RETRY so waiting on a GUP pin neither holds locks nor puts
+   other tasks faulting on the entry into unkillable D state, and fatal
+   signals exit cleanly without VM_FAULT_SIGBUS.
+
+Fixes: 38607c62b34b ("fs/dax: properly refcount fs dax pages")
+Signed-off-by: Ramon Nogueira <ramon@echophase.com>
+
+diff --git a/fs/dax.c b/fs/dax.c
+index 7756309..177052d 100644
+--- a/fs/dax.c
++++ b/fs/dax.c
+@@ -11,6 +11,7 @@
+ #include <linux/buffer_head.h>
+ #include <linux/dax.h>
+ #include <linux/fs.h>
++#include <linux/hash.h>
+ #include <linux/highmem.h>
+ #include <linux/memcontrol.h>
+ #include <linux/mm.h>
+@@ -33,11 +34,25 @@
+ #define DAX_WAIT_TABLE_BITS 12
+ #define DAX_WAIT_TABLE_ENTRIES (1 << DAX_WAIT_TABLE_BITS)
+ 
++/*
++ * Hashed leaf spinlocks serializing folio->mapping and folio->share updates
++ * across reflinked address_spaces (each of which has its own i_pages.xa_lock).
++ * Lock order: dax_srcu -> i_pages.xa_lock (irq disabled) -> dax_folio_lock.
++ */
++#define DAX_FOLIO_LOCK_BITS 6
++#define DAX_FOLIO_LOCK_ENTRIES (1 << DAX_FOLIO_LOCK_BITS)
++
+ /* The 'colour' (ie low bits) within a PMD of a page offset.  */
+ #define PG_PMD_COLOUR	((PMD_SIZE >> PAGE_SHIFT) - 1)
+ #define PG_PMD_NR	(PMD_SIZE >> PAGE_SHIFT)
+ 
+ static wait_queue_head_t wait_table[DAX_WAIT_TABLE_ENTRIES];
++static spinlock_t dax_folio_locks[DAX_FOLIO_LOCK_ENTRIES];
++
++static spinlock_t *dax_folio_lock(struct folio *folio)
++{
++	return &dax_folio_locks[hash_ptr(folio, DAX_FOLIO_LOCK_BITS)];
++}
+ 
+ static int __init init_dax_wait_table(void)
+ {
+@@ -45,6 +60,8 @@ static int __init init_dax_wait_table(void)
+ 
+ 	for (i = 0; i < DAX_WAIT_TABLE_ENTRIES; i++)
+ 		init_waitqueue_head(wait_table + i);
++	for (i = 0; i < DAX_FOLIO_LOCK_ENTRIES; i++)
++		spin_lock_init(&dax_folio_locks[i]);
+ 	return 0;
+ }
+ fs_initcall(init_dax_wait_table);
+@@ -367,32 +384,68 @@ static void dax_folio_make_shared(struct folio *folio)
+ {
+ 	/*
+ 	 * folio is not currently shared so mark it as shared by clearing
+-	 * folio->mapping.
++	 * folio->mapping.  Caller holds dax_folio_lock(folio).
+ 	 */
+-	folio->mapping = NULL;
++	WRITE_ONCE(folio->mapping, NULL);
+ 
+ 	/*
+ 	 * folio has previously been mapped into one address space so set the
+ 	 * share count.
+ 	 */
+-	folio->share = 1;
++	WRITE_ONCE(folio->share, 1);
++}
++
++static bool dax_folio_busy_locked(struct folio *folio,
++				  struct address_space *mapping)
++{
++	bool sole_owner;
++
++	if (folio->mapping)
++		sole_owner = (folio->mapping == mapping);
++	else
++		sole_owner = (folio->share == 1);
++
++	return sole_owner && !dax_page_is_idle(&folio->page);
++}
++
++static bool dax_entry_is_busy(void *entry, struct address_space *mapping,
++			      struct folio **foliop)
++{
++	struct folio *folio;
++	spinlock_t *lock;
++	unsigned long flags;
++	bool busy;
++
++	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
++		return false;
++
++	folio = dax_to_folio(entry);
++	lock = dax_folio_lock(folio);
++	spin_lock_irqsave(lock, flags);
++	busy = dax_folio_busy_locked(folio, mapping);
++	spin_unlock_irqrestore(lock, flags);
++	if (busy)
++		*foliop = folio;
++	return busy;
+ }
+ 
+-static inline unsigned long dax_folio_put(struct folio *folio)
++static inline unsigned long dax_folio_put_locked(struct folio *folio)
+ {
+ 	unsigned long ref;
+ 	int order, i;
+ 
+-	if (!dax_folio_is_shared(folio))
++	if (!dax_folio_is_shared(folio)) {
+ 		ref = 0;
+-	else
+-		ref = --folio->share;
++	} else {
++		ref = folio->share - 1;
++		WRITE_ONCE(folio->share, ref);
++	}
+ 
+ 	if (ref)
+ 		return ref;
+ 
+-	folio->mapping = NULL;
+-	folio->share = 0;
++	WRITE_ONCE(folio->mapping, NULL);
++	WRITE_ONCE(folio->share, 0);
+ 	order = folio_order(folio);
+ 	if (!order)
+ 		return 0;
+@@ -406,13 +459,13 @@ static inline unsigned long dax_folio_put(struct folio *folio)
+ 		ClearPageHead(page);
+ 		clear_compound_head(page);
+ 
+-		new_folio->mapping = NULL;
++		WRITE_ONCE(new_folio->mapping, NULL);
+ 		/*
+ 		 * Reset pgmap which was over-written by
+ 		 * prep_compound_page().
+ 		 */
+ 		new_folio->pgmap = pgmap;
+-		new_folio->share = 0;
++		WRITE_ONCE(new_folio->share, 0);
+ 		WARN_ON_ONCE(folio_ref_count(new_folio));
+ 	}
+ 
+@@ -426,7 +479,7 @@ static void dax_folio_init(void *entry)
+ 
+ 	/*
+ 	 * Folio should have been split back to order-0 pages in
+-	 * dax_folio_put() when they were removed from their
++	 * dax_folio_put_locked() when they were removed from their
+ 	 * final mapping.
+ 	 */
+ 	WARN_ON_ONCE(folio_order(folio));
+@@ -445,25 +498,40 @@ static void dax_associate_entry(void *entry, struct address_space *mapping,
+ {
+ 	unsigned long size = dax_entry_size(entry), index;
+ 	struct folio *folio;
++	spinlock_t *lock;
++	bool wake = false;
+ 
+ 	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
+ 		return;
+ 
+-	folio = dax_to_folio(entry);
+ 	index = linear_page_index(vma, address & ~(size - 1));
++retry:
++	folio = dax_to_folio(entry);
++	lock = dax_folio_lock(folio);
++	spin_lock(lock);
++	if (unlikely(dax_to_folio(entry) != folio)) {
++		spin_unlock(lock);
++		goto retry;
++	}
+ 	if (shared && (folio->mapping || dax_folio_is_shared(folio))) {
+ 		if (folio->mapping)
+ 			dax_folio_make_shared(folio);
+ 
+ 		WARN_ON_ONCE(!folio->share);
+ 		WARN_ON_ONCE(dax_entry_order(entry) != folio_order(folio));
+-		folio->share++;
++		WRITE_ONCE(folio->share, folio->share + 1);
++		wake = true;
+ 	} else {
+ 		WARN_ON_ONCE(folio->mapping);
+ 		dax_folio_init(entry);
+ 		folio = dax_to_folio(entry);
+-		folio->mapping = mapping;
+-		folio->index = index;
++		WRITE_ONCE(folio->mapping, mapping);
++		WRITE_ONCE(folio->index, index);
++	}
++	spin_unlock(lock);
++	if (wake) {
++		smp_mb();
++		wake_up_var(&folio->page);
+ 	}
+ }
+ 
+@@ -471,12 +539,60 @@ static void dax_disassociate_entry(void *entry, struct address_space *mapping,
+ 				bool trunc)
+ {
+ 	struct folio *folio;
++	spinlock_t *lock;
++	unsigned long ref;
+ 
+ 	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
+ 		return;
+ 
+ 	folio = dax_to_folio(entry);
+-	dax_folio_put(folio);
++	lock = dax_folio_lock(folio);
++	spin_lock(lock);
++	ref = dax_folio_put_locked(folio);
++	spin_unlock(lock);
++	if (!ref) {
++		smp_mb();
++		wake_up_var(&folio->page);
++	}
++}
++
++/*
++ * Atomically check under dax_folio_lock() whether @entry can be disassociated
++ * from @mapping without tearing down a folio that still has live references.
++ *
++ * If another address_space still shares the folio (folio->share > 1), this
++ * decrements folio->share and returns true without waiting because the folio
++ * remains intact.  If this is the last association and folio_ref_count() is
++ * still non-zero, leaves folio->share and the compound folio untouched, sets
++ * *@foliop = folio, and returns false so the caller can drop its locks and
++ * wait for the folio to become idle.
++ */
++static bool dax_try_disassociate_entry(void *entry,
++				       struct address_space *mapping,
++				       struct folio **foliop)
++{
++	struct folio *folio;
++	spinlock_t *lock;
++	unsigned long ref;
++
++	if (dax_is_zero_entry(entry) || dax_is_empty_entry(entry))
++		return true;
++
++	folio = dax_to_folio(entry);
++	lock = dax_folio_lock(folio);
++	spin_lock(lock);
++	if (dax_folio_busy_locked(folio, mapping)) {
++		spin_unlock(lock);
++		*foliop = folio;
++		return false;
++	}
++	ref = dax_folio_put_locked(folio);
++	spin_unlock(lock);
++	if (!ref) {
++		smp_mb();
++		wake_up_var(&folio->page);
++	}
++	return true;
+ }
+ 
+ static struct page *dax_busy_page(void *entry)
+@@ -779,12 +895,13 @@ static bool dax_entry_has_hwpoison(void *entry)
+  * dax_is_conflict() instead of livelocking.
+  *
+  * On success, updates *@entryp to the locked order-0 DAX_EMPTY entry and
+- * returns 0.  On failure (-ENOMEM or -ENXIO), leaves *@entryp as the
+- * original locked PMD entry.
++ * returns 0.  On failure (-ENOMEM, -ENXIO, or -EBUSY with @busy populated),
++ * leaves *@entryp as the original locked PMD entry.
+  */
+ static int dax_downgrade_pmd_entry(struct xa_state *xas,
+ 				   struct address_space *mapping,
+-				   struct dax_device *dax_dev, void **entryp)
++				   struct dax_device *dax_dev, void **entryp,
++				   struct dax_busy_wait *busy)
+ {
+ 	void *entry = *entryp;
+ 	void *locked = xa_mk_value(xa_to_value(entry) | DAX_LOCKED);
+@@ -795,6 +912,7 @@ static int dax_downgrade_pmd_entry(struct xa_state *xas,
+ 	XA_STATE(split_xas, &mapping->i_pages, index);
+ 	XA_STATE(rollback_xas, &mapping->i_pages, pmd_start);
+ 	XA_STATE(clear_xas, &mapping->i_pages, pmd_start);
++	struct folio *folio;
+ 	void *new_entry, *tmp;
+ 	int id, err;
+ 
+@@ -822,6 +940,22 @@ static int dax_downgrade_pmd_entry(struct xa_state *xas,
+ 		return -ENXIO;
+ 	}
+ 
++	/*
++	 * Fast check before flushing or splitting the XArray: if this is the
++	 * only association on the folio and references are still live (e.g.
++	 * a deferred mmu_gather put or an active GUP pin), return -EBUSY now
++	 * so the caller can drop all locks and wait.  The authoritative check
++	 * happens atomically under dax_folio_lock() before committing below.
++	 */
++	if (dax_entry_is_busy(entry, mapping, &folio)) {
++		dax_read_unlock(id);
++		xas_destroy(&rollback_xas);
++		busy->folio = folio;
++		busy->dax_dev = dax_dev;
++		busy->mapping = mapping;
++		return -EBUSY;
++	}
++
+ 	xas_reset(xas);
+ 	xas_lock_irq(xas);
+ 	xas_load(xas);	/* Walk the xa_state */
+@@ -881,9 +1015,20 @@ static int dax_downgrade_pmd_entry(struct xa_state *xas,
+ 	/*
+ 	 * index now sits in a shift-0 leaf slot, so installing DAX_EMPTY and
+ 	 * clearing the remaining split slots in [pmd_start, pmd_end] cannot
+-	 * allocate or fail.
++	 * allocate or fail.  Disassociate atomically under dax_folio_lock();
++	 * if another twin dropped its share in the meantime leaving us as the
++	 * last owner of a still-referenced folio, roll back the split and let
++	 * the caller drop its locks and wait.
+ 	 */
+-	dax_disassociate_entry(entry, mapping, false);
++	if (!dax_try_disassociate_entry(entry, mapping, &folio)) {
++		xas_unlock_irq(xas);
++		dax_read_unlock(id);
++		busy->folio = folio;
++		busy->dax_dev = dax_dev;
++		busy->mapping = mapping;
++		err = -EBUSY;
++		goto rollback;
++	}
+ 
+ 	new_entry = dax_make_entry(0, DAX_EMPTY);
+ 	xas_reset(xas);
+@@ -1257,11 +1402,13 @@ static bool dax_entry_covers_pfn(void *entry, pgoff_t index, unsigned long pfn)
+  * a matching PMD already in the tree, we will skip the insertion and just
+  * dirty the PMD as appropriate.
+  */
+-static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+-		const struct iomap_iter *iter, void *entry, unsigned long pfn,
+-		unsigned long flags, bool unmapped, bool *old_dirty)
++static int dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
++		const struct iomap_iter *iter, void **entryp, unsigned long pfn,
++		unsigned long flags, bool unmapped, bool *old_dirty,
++		struct dax_busy_wait *busy)
+ {
+ 	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
++	void *entry = *entryp;
+ 	void *new_entry = dax_make_entry(pfn, flags);
+ 	bool write = iter->flags & IOMAP_WRITE;
+ 	bool dirty = write && !dax_fault_is_synchronous(iter, vmf->vma);
+@@ -1270,6 +1417,11 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 	bool stale = shared && !(flags & DAX_ZERO_PAGE) &&
+ 		!dax_is_zero_entry(entry) && !dax_is_empty_entry(entry) &&
+ 		!dax_entry_covers_pfn(entry, xas->xa_index, pfn);
++	bool replacing = cow || stale || dax_is_zero_entry(entry) ||
++		dax_is_empty_entry(entry);
++	bool need_dax_lock = busy && replacing &&
++		!dax_is_zero_entry(entry) && !dax_is_empty_entry(entry);
++	int id = 0;
+ 
+ 	if (old_dirty)
+ 		*old_dirty = false;
+@@ -1289,13 +1441,34 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 			unmap_mapping_pages(mapping, index, 1, false);
+ 	}
+ 
++	if (need_dax_lock) {
++		id = dax_read_lock();
++		if (!dax_alive(iter->iomap.dax_dev)) {
++			dax_read_unlock(id);
++			return -ENXIO;
++		}
++	}
++
+ 	xas_reset(xas);
+ 	xas_lock_irq(xas);
+-	if (cow || stale || dax_is_zero_entry(entry) ||
+-	    dax_is_empty_entry(entry)) {
++	if (replacing) {
+ 		void *old;
+ 
+-		dax_disassociate_entry(entry, mapping, false);
++		if (need_dax_lock) {
++			struct folio *folio;
++
++			if (!dax_try_disassociate_entry(entry, mapping,
++							&folio)) {
++				xas_unlock_irq(xas);
++				dax_read_unlock(id);
++				busy->folio = folio;
++				busy->dax_dev = iter->iomap.dax_dev;
++				busy->mapping = mapping;
++				return -EBUSY;
++			}
++		} else {
++			dax_disassociate_entry(entry, mapping, false);
++		}
+ 		dax_associate_entry(new_entry, mapping, vmf->vma,
+ 					vmf->address, shared);
+ 
+@@ -1329,7 +1502,10 @@ static void *dax_insert_entry(struct xa_state *xas, struct vm_fault *vmf,
+ 		xas_set_mark(xas, PAGECACHE_TAG_TOWRITE);
+ 
+ 	xas_unlock_irq(xas);
+-	return entry;
++	if (need_dax_lock)
++		dax_read_unlock(id);
++	*entryp = entry;
++	return 0;
+ }
+ 
+ /*
+@@ -1651,8 +1827,8 @@ static vm_fault_t dax_load_hole(struct xa_state *xas, struct vm_fault *vmf,
+ 	unsigned long pfn = my_zero_pfn(vaddr);
+ 	vm_fault_t ret;
+ 
+-	*entry = dax_insert_entry(xas, vmf, iter, *entry, pfn, DAX_ZERO_PAGE,
+-				  false, NULL);
++	dax_insert_entry(xas, vmf, iter, entry, pfn, DAX_ZERO_PAGE,
++			 false, NULL, NULL);
+ 
+ 	ret = vmf_insert_page_mkwrite(vmf, pfn_to_page(pfn), false);
+ 	trace_dax_load_hole(inode, vmf, ret);
+@@ -1675,8 +1851,8 @@ static vm_fault_t dax_pmd_load_hole(struct xa_state *xas, struct vm_fault *vmf,
+ 		return VM_FAULT_FALLBACK;
+ 	}
+ 
+-	*entry = dax_insert_entry(xas, vmf, iter, *entry, folio_pfn(zero_folio),
+-				  DAX_PMD | DAX_ZERO_PAGE, false, NULL);
++	dax_insert_entry(xas, vmf, iter, entry, folio_pfn(zero_folio),
++			 DAX_PMD | DAX_ZERO_PAGE, false, NULL, NULL);
+ 
+ 	ret = vmf_insert_folio_pmd(vmf, zero_folio, false);
+ 	if (ret == VM_FAULT_NOPAGE)
+@@ -2095,7 +2271,8 @@ static vm_fault_t dax_fault_cow_page(struct vm_fault *vmf,
+  */
+ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 		const struct iomap_iter *iter, unsigned long *pfnp,
+-		struct xa_state *xas, void **entry, bool pmd)
++		struct xa_state *xas, void **entry, bool pmd,
++		struct dax_busy_wait *busy)
+ {
+ 	const struct iomap *iomap = &iter->iomap;
+ 	const struct iomap *srcmap = iomap_iter_srcmap(iter);
+@@ -2141,15 +2318,17 @@ static vm_fault_t dax_fault_iter(struct vm_fault *vmf,
+ 	if (!pmd && (cow || stale_shared) && dax_is_pmd_entry(*entry)) {
+ 		err = dax_downgrade_pmd_entry(xas,
+ 					      vmf->vma->vm_file->f_mapping,
+-					      iomap->dax_dev, entry);
++					      iomap->dax_dev, entry, busy);
+ 		if (err)
+-			return dax_fault_return(err);
++			return err == -EBUSY ? 0 : dax_fault_return(err);
+ 		unmapped = true;
+ 	}
+ 
+ 	old_entry = *entry;
+-	*entry = dax_insert_entry(xas, vmf, iter, *entry, pfn, entry_flags,
+-				  unmapped, cow ? &old_dirty : NULL);
++	err = dax_insert_entry(xas, vmf, iter, entry, pfn, entry_flags,
++			       unmapped, cow ? &old_dirty : NULL, busy);
++	if (err)
++		return err == -EBUSY ? 0 : dax_fault_return(err);
+ 
+ 	if (cow) {
+ 		err = dax_iomap_copy_around(pos, size, size, srcmap, kaddr);
+@@ -2195,7 +2374,8 @@ out:
+ }
+ 
+ static vm_fault_t dax_iomap_pte_fault(struct vm_fault *vmf, unsigned long *pfnp,
+-			       int *iomap_errp, const struct iomap_ops *ops)
++			       int *iomap_errp, const struct iomap_ops *ops,
++			       struct dax_busy_wait *busy)
+ {
+ 	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
+ 	XA_STATE(xas, &mapping->i_pages, vmf->pgoff);
+@@ -2246,7 +2426,12 @@ static vm_fault_t dax_iomap_pte_fault(struct vm_fault *vmf, unsigned long *pfnp,
+ 			continue;
+ 		}
+ 
+-		ret = dax_fault_iter(vmf, &iter, pfnp, &xas, &entry, false);
++		ret = dax_fault_iter(vmf, &iter, pfnp, &xas, &entry, false,
++				     busy);
++		if (busy->folio) {
++			iter.status = -EAGAIN;
++			continue;
++		}
+ 		if (ret != VM_FAULT_SIGBUS &&
+ 		    (iter.iomap.flags & IOMAP_F_NEW)) {
+ 			count_vm_event(PGMAJFAULT);
+@@ -2260,6 +2445,10 @@ static vm_fault_t dax_iomap_pte_fault(struct vm_fault *vmf, unsigned long *pfnp,
+ 		}
+ 	}
+ 
++	if (busy->folio) {
++		ret = VM_FAULT_NOPAGE;
++		goto unlock_entry;
++	}
+ 	if (iomap_errp)
+ 		*iomap_errp = error;
+ 	if (!ret && error)
+@@ -2307,7 +2496,8 @@ static bool dax_fault_check_fallback(struct vm_fault *vmf, struct xa_state *xas,
+ }
+ 
+ static vm_fault_t dax_iomap_pmd_fault(struct vm_fault *vmf, unsigned long *pfnp,
+-			       const struct iomap_ops *ops)
++			       const struct iomap_ops *ops,
++			       struct dax_busy_wait *busy)
+ {
+ 	struct address_space *mapping = vmf->vma->vm_file->f_mapping;
+ 	XA_STATE_ORDER(xas, &mapping->i_pages, vmf->pgoff, PMD_ORDER);
+@@ -2368,13 +2558,21 @@ static vm_fault_t dax_iomap_pmd_fault(struct vm_fault *vmf, unsigned long *pfnp,
+ 		if (iomap_length(&iter) < PMD_SIZE)
+ 			continue; /* actually breaks out of the loop */
+ 
+-		ret = dax_fault_iter(vmf, &iter, pfnp, &xas, &entry, true);
++		ret = dax_fault_iter(vmf, &iter, pfnp, &xas, &entry, true,
++				     busy);
++		if (busy->folio) {
++			iter.status = -EAGAIN;
++			continue;
++		}
+ 		if (!(ret & VM_FAULT_ERROR)) {
+ 			u64 length = PMD_SIZE;
+ 			iter.status = iomap_iter_advance(&iter, &length);
+ 		}
+ 	}
+ 
++	if (busy->folio)
++		ret = VM_FAULT_NOPAGE;
++
+ unlock_entry:
+ 	dax_unlock_entry(&xas, entry);
+ fallback:
+@@ -2388,12 +2586,135 @@ out:
+ }
+ #else
+ static vm_fault_t dax_iomap_pmd_fault(struct vm_fault *vmf, unsigned long *pfnp,
+-			       const struct iomap_ops *ops)
++			       const struct iomap_ops *ops,
++			       struct dax_busy_wait *busy)
+ {
+ 	return VM_FAULT_FALLBACK;
+ }
+ #endif /* CONFIG_FS_DAX_PMD */
+ 
++static bool dax_folio_wait_done(const struct dax_busy_wait *busy)
++{
++	spinlock_t *lock;
++	unsigned long flags;
++	bool done;
++	int id;
++
++	id = dax_read_lock();
++	if (!dax_alive(busy->dax_dev)) {
++		dax_read_unlock(id);
++		return true;
++	}
++	lock = dax_folio_lock(busy->folio);
++	spin_lock_irqsave(lock, flags);
++	done = !dax_folio_busy_locked(busy->folio, busy->mapping);
++	spin_unlock_irqrestore(lock, flags);
++	dax_read_unlock(id);
++	return done;
++}
++
++/**
++ * dax_wait_busy_folio - wait for a busy DAX folio to become idle after
++ *                       dropping filesystem and DAX entry locks
++ * @vmf: The description of the fault
++ * @busy: Folio and device populated by dax_iomap_fault_wait()
++ *
++ * Called by filesystems after releasing their own fault locks (e.g.
++ * XFS_MMAPLOCK and sb_start_pagefault) when dax_iomap_fault_wait() found
++ * that replacing an entry would tear down a folio with live references.
++ * Releases mmap_lock/per-VMA lock when allowed so waiting on a GUP pin does
++ * not hold mmap_lock, filesystem locks, or DAX entry locks, and returns
++ * VM_FAULT_RETRY (or VM_FAULT_NOPAGE / VM_FAULT_SIGBUS when retry with
++ * unlocked mmap_lock is not permitted).
++ */
++vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
++			       const struct dax_busy_wait *busy)
++{
++	unsigned int flags = vmf->flags;
++	/*
++	 * Only wait interruptibly when the caller can bail out on a non-fatal
++	 * signal: arch fault_signal_pending() ignores non-fatal signals for
++	 * kernel-mode faults (e.g. copy_to_user), even though FAULT_FLAG_DEFAULT
++	 * includes FAULT_FLAG_INTERRUPTIBLE, so waking on a non-fatal signal
++	 * there would spin in the retry loop.
++	 */
++	bool interruptible = (flags & (FAULT_FLAG_INTERRUPTIBLE |
++				       FAULT_FLAG_USER |
++				       FAULT_FLAG_KILLABLE)) ==
++			     (FAULT_FLAG_INTERRUPTIBLE | FAULT_FLAG_USER |
++			      FAULT_FLAG_KILLABLE);
++	struct file *fpin;
++	int err;
++
++	if (fault_flag_allow_retry_first(flags)) {
++		if (flags & FAULT_FLAG_RETRY_NOWAIT)
++			return VM_FAULT_RETRY;
++
++		fpin = get_file(vmf->vma->vm_file);
++		release_fault_lock(vmf);
++		if (interruptible)
++			wait_var_event_interruptible(&busy->folio->page,
++						     dax_folio_wait_done(busy));
++		else
++			wait_var_event_killable(&busy->folio->page,
++						dax_folio_wait_done(busy));
++		fput(fpin);
++		return VM_FAULT_RETRY;
++	}
++
++	if (interruptible)
++		err = wait_var_event_interruptible(&busy->folio->page,
++						   dax_folio_wait_done(busy));
++	else
++		err = wait_var_event_killable(&busy->folio->page,
++					      dax_folio_wait_done(busy));
++
++	if (err) {
++		if (flags & FAULT_FLAG_KILLABLE) {
++			release_fault_lock(vmf);
++			return VM_FAULT_RETRY;
++		}
++		return VM_FAULT_SIGBUS;
++	}
++
++	{
++		bool alive;
++		int id = dax_read_lock();
++
++		alive = dax_alive(busy->dax_dev);
++		dax_read_unlock(id);
++		if (!alive)
++			return VM_FAULT_SIGBUS;
++	}
++	return VM_FAULT_NOPAGE;
++}
++EXPORT_SYMBOL_GPL(dax_wait_busy_folio);
++
++/**
++ * dax_iomap_fault_wait - handle a page fault on a DAX file, deferring any
++ *                        busy-folio wait to the caller after lock release
++ * @vmf: The description of the fault
++ * @order: Order of the page to fault in
++ * @pfnp: PFN to insert for synchronous faults if fsync is required
++ * @iomap_errp: Storage for detailed error code in case of error
++ * @ops: Iomap ops passed from the file system
++ * @busy: Output populated if the caller must drop fs locks and call
++ *        dax_wait_busy_folio()
++ */
++vm_fault_t dax_iomap_fault_wait(struct vm_fault *vmf, unsigned int order,
++			unsigned long *pfnp, int *iomap_errp,
++			const struct iomap_ops *ops,
++			struct dax_busy_wait *busy)
++{
++	if (order == 0)
++		return dax_iomap_pte_fault(vmf, pfnp, iomap_errp, ops, busy);
++	else if (order == PMD_ORDER)
++		return dax_iomap_pmd_fault(vmf, pfnp, ops, busy);
++	else
++		return VM_FAULT_FALLBACK;
++}
++EXPORT_SYMBOL_GPL(dax_iomap_fault_wait);
++
+ /**
+  * dax_iomap_fault - handle a page fault on a DAX file
+  * @vmf: The description of the fault
+@@ -2411,12 +2732,25 @@ vm_fault_t dax_iomap_fault(struct vm_fault *vmf, unsigned int order,
+ 			unsigned long *pfnp, int *iomap_errp,
+ 			const struct iomap_ops *ops)
+ {
+-	if (order == 0)
+-		return dax_iomap_pte_fault(vmf, pfnp, iomap_errp, ops);
+-	else if (order == PMD_ORDER)
+-		return dax_iomap_pmd_fault(vmf, pfnp, ops);
+-	else
+-		return VM_FAULT_FALLBACK;
++	struct dax_busy_wait busy = { };
++	vm_fault_t ret;
++	int err;
++
++	ret = dax_iomap_fault_wait(vmf, order, pfnp, iomap_errp, ops, &busy);
++	if (!busy.folio)
++		return ret;
++
++	/*
++	 * Callers of dax_iomap_fault() still hold filesystem locks such as
++	 * invalidate_lock, so we cannot release mmap_lock here.  The DAX
++	 * entry lock has already been dropped; wait killably for the folio
++	 * to become idle and let the caller retry the fault.
++	 */
++	err = wait_var_event_killable(&busy.folio->page,
++				      dax_folio_wait_done(&busy));
++	if (err && !(vmf->flags & FAULT_FLAG_KILLABLE))
++		return VM_FAULT_SIGBUS;
++	return VM_FAULT_NOPAGE;
+ }
+ EXPORT_SYMBOL_GPL(dax_iomap_fault);
+ 
+diff --git a/fs/xfs/xfs_file.c b/fs/xfs/xfs_file.c
+index 2702fef..314534a 100644
+--- a/fs/xfs/xfs_file.c
++++ b/fs/xfs/xfs_file.c
+@@ -1722,7 +1722,8 @@ static inline vm_fault_t
+ xfs_dax_fault_locked(
+ 	struct vm_fault		*vmf,
+ 	unsigned int		order,
+-	bool			write_fault)
++	bool			write_fault,
++	struct dax_busy_wait	*busy)
+ {
+ 	vm_fault_t		ret;
+ 	unsigned long		pfn;
+@@ -1731,10 +1732,11 @@ xfs_dax_fault_locked(
+ 		ASSERT(0);
+ 		return VM_FAULT_SIGBUS;
+ 	}
+-	ret = dax_iomap_fault(vmf, order, &pfn, NULL,
++	ret = dax_iomap_fault_wait(vmf, order, &pfn, NULL,
+ 			(write_fault && !vmf->cow_page) ?
+ 				&xfs_dax_write_iomap_ops :
+-				&xfs_read_iomap_ops);
++				&xfs_read_iomap_ops,
++			busy);
+ 	if (ret & VM_FAULT_NEEDDSYNC)
+ 		ret = dax_finish_sync_fault(vmf, order, pfn);
+ 	return ret;
+@@ -1746,14 +1748,17 @@ xfs_dax_read_fault(
+ 	unsigned int		order)
+ {
+ 	struct xfs_inode	*ip = XFS_I(file_inode(vmf->vma->vm_file));
++	struct dax_busy_wait	busy = { };
+ 	vm_fault_t		ret;
+ 
+ 	trace_xfs_read_fault(ip, order);
+ 
+ 	xfs_ilock(ip, XFS_MMAPLOCK_SHARED);
+-	ret = xfs_dax_fault_locked(vmf, order, false);
++	ret = xfs_dax_fault_locked(vmf, order, false, &busy);
+ 	xfs_iunlock(ip, XFS_MMAPLOCK_SHARED);
+ 
++	if (IS_ENABLED(CONFIG_FS_DAX) && busy.folio)
++		return dax_wait_busy_folio(vmf, &busy);
+ 	return ret;
+ }
+ 
+@@ -1775,6 +1780,7 @@ __xfs_write_fault(
+ {
+ 	struct inode		*inode = file_inode(vmf->vma->vm_file);
+ 	struct xfs_inode	*ip = XFS_I(inode);
++	struct dax_busy_wait	busy = { };
+ 	unsigned int		lock_mode = XFS_MMAPLOCK_SHARED;
+ 	vm_fault_t		ret;
+ 
+@@ -1796,13 +1802,15 @@ __xfs_write_fault(
+ 	}
+ 
+ 	if (IS_DAX(inode))
+-		ret = xfs_dax_fault_locked(vmf, order, true);
++		ret = xfs_dax_fault_locked(vmf, order, true, &busy);
+ 	else
+ 		ret = iomap_page_mkwrite(vmf, &xfs_buffered_write_iomap_ops,
+ 				ac);
+ 	xfs_iunlock(ip, lock_mode);
+ 
+ 	sb_end_pagefault(inode->i_sb);
++	if (IS_ENABLED(CONFIG_FS_DAX) && busy.folio)
++		return dax_wait_busy_folio(vmf, &busy);
+ 	return ret;
+ }
+ 
+diff --git a/include/linux/dax.h b/include/linux/dax.h
+index 1d07f11..2624cef 100644
+--- a/include/linux/dax.h
++++ b/include/linux/dax.h
+@@ -259,11 +259,23 @@ int dax_holder_notify_failure(struct dax_device *dax_dev, u64 off, u64 len,
+ 		int mf_flags);
+ void dax_flush(struct dax_device *dax_dev, void *addr, size_t size);
+ 
++struct dax_busy_wait {
++	struct folio *folio;
++	struct dax_device *dax_dev;
++	struct address_space *mapping;
++};
++
+ ssize_t dax_iomap_rw(struct kiocb *iocb, struct iov_iter *iter,
+ 		const struct iomap_ops *ops);
+ vm_fault_t dax_iomap_fault(struct vm_fault *vmf, unsigned int order,
+ 			unsigned long *pfnp, int *errp,
+ 			const struct iomap_ops *ops);
++vm_fault_t dax_iomap_fault_wait(struct vm_fault *vmf, unsigned int order,
++			unsigned long *pfnp, int *errp,
++			const struct iomap_ops *ops,
++			struct dax_busy_wait *busy);
++vm_fault_t dax_wait_busy_folio(struct vm_fault *vmf,
++			const struct dax_busy_wait *busy);
+ vm_fault_t dax_finish_sync_fault(struct vm_fault *vmf,
+ 		unsigned int order, unsigned long pfn);
+ int dax_delete_mapping_entry(struct address_space *mapping, pgoff_t index);
+diff --git a/mm/memory.c b/mm/memory.c
+index 72793ec..1288840 100644
+--- a/mm/memory.c
++++ b/mm/memory.c
+@@ -3875,7 +3875,7 @@ static vm_fault_t wp_pfn_shared(struct vm_fault *vmf)
+ 
+ 		vmf->flags |= FAULT_FLAG_MKWRITE;
+ 		ret = vma->vm_ops->pfn_mkwrite(vmf);
+-		if (ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE))
++		if (ret & (VM_FAULT_ERROR | VM_FAULT_NOPAGE | VM_FAULT_RETRY))
+ 			return ret;
+ 		return finish_mkwrite_fault(vmf, NULL);
+ 	}

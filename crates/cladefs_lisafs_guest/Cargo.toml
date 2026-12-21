@@ -10,9 +10,6 @@ edition.workspace = true
 license.workspace = true
 publish = false
 
-[[bin]]
-name = "cladefs-lisafsd"
-path = "src/main.rs"
 
 [dependencies]
 libc.workspace = true

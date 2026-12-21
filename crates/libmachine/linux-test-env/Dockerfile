@@ -26,7 +26,7 @@ RUN cd /work && cargo fetch --locked \
     && cargo fetch --locked --manifest-path guest/tests/Cargo.toml \
     && scripts/firecracker-cargo.sh fetch --locked
 
-# libmachine's init and guest agent (crates/libmachine/guest/init.c, crates/libmachine-agent), as
+# libmachine's init and guest agent (crates/libmachine/guest/init.c, crates/libmachine_agent), as
 # the machine's init: `init=/sbin/libmachine-init libmachine_action=agent`; and cladefs's guest
 # kernel, which the guest tests boot their Firecracker VMs with (CLADEFS_GUEST_KERNEL).
 COPY libmachine-init /sbin/libmachine-init

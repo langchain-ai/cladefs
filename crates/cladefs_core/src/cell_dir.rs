@@ -100,10 +100,8 @@ fn mark_on(
     dir.sync_dir("")
 }
 
-/// The record `name` in `dir`: none if it isn't there; `EIO`, logged, saying what it is (`what`),
-/// if it can't be read.
-fn read(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
-    match host_fs::read_to_string(dir.join(name)) {
+fn finish_read(dir: &Path, what: &str, result: io::Result<String>) -> Result<Option<String>> {
+    match result {
         Ok(text) => Ok(Some(text)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => {
@@ -111,6 +109,31 @@ fn read(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
             Err(Errno::EIO)
         }
     }
+}
+
+/// The record `name` in `dir`: none if it isn't there; `EIO`, logged, saying what it is (`what`),
+/// if it can't be read.
+fn read(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
+    // sync host_fs: synchronous helper for `ancestry`; async callers use `ancestry_async`.
+    finish_read(dir, what, host_fs::read_to_string(dir.join(name)))
+}
+
+/// Async counterpart to [`read`] using `host_fs::aio`.
+async fn read_async(dir: &Path, name: &str, what: &str) -> Result<Option<String>> {
+    finish_read(dir, what, host_fs::aio::read_to_string(dir.join(name)).await)
+}
+
+fn parse_record_lines<T>(
+    dir: &Path,
+    what: &str,
+    text: Option<String>,
+    parse: impl Fn(&str) -> Option<T>,
+) -> Result<Vec<T>> {
+    let Some(text) = text else { return Ok(Vec::new()) };
+    parse_lines(&text, parse).map_err(|said| {
+        log::error!("cladefs: {} says {said} of {what}", dir.display());
+        Errno::EIO
+    })
 }
 
 /// The lines of the record `name` in `dir`, each as `parse` reads it: `EIO`, logged, for one it
@@ -121,11 +144,7 @@ fn lines<T>(
     what: &str,
     parse: impl Fn(&str) -> Option<T>,
 ) -> Result<Vec<T>> {
-    let Some(text) = read(dir, name, what)? else { return Ok(Vec::new()) };
-    parse_lines(&text, parse).map_err(|said| {
-        log::error!("cladefs: {} says {said} of {what}", dir.display());
-        Errno::EIO
-    })
+    parse_record_lines(dir, what, read(dir, name, what)?, parse)
 }
 
 /// `EIO`, logged, for `err`, doing `what` to the cell in `dir`.
@@ -139,6 +158,16 @@ pub fn ancestry(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
     lines(dir, ANCESTRY, "what it was forked from", ancestry_line)
 }
 
+/// Async counterpart to [`ancestry`] using `host_fs::aio`.
+pub async fn ancestry_async(dir: &Path) -> Result<Vec<(u64, PathBuf)>> {
+    let text = read_async(dir, ANCESTRY, "what it was forked from").await?;
+    parse_record_lines(dir, "what it was forked from", text, ancestry_line)
+}
+
+fn parse_public_cell_name(name: &std::ffi::OsStr) -> Option<u64> {
+    name.to_str().and_then(|name| name.strip_prefix(PUBLIC)).and_then(base32_id::parse_padded)
+}
+
 /// The cells of the cell in `dir` marked public; `EIO`, logged, if its directory can't be
 /// listed, as with as many files open as the process may: read as none, a public base would open
 /// private, its writer's (TASK-160.10).
@@ -148,16 +177,35 @@ pub fn public_cells(dir: &Path) -> Result<BTreeSet<u64>> {
             Err(io::Error::from_raw_os_error(libc::EMFILE))
         });
         let mut public = BTreeSet::new();
+        // sync host_fs: synchronous helper for `inherit` inside `Making`; async callers use
+        // `public_cells_async`.
         for entry in host_fs::read_dir(dir)? {
-            let name = entry?.file_name();
-            let marked = name.to_str().and_then(|name| name.strip_prefix(PUBLIC));
-            if let Some(cell) = marked.and_then(base32_id::parse_padded) {
+            if let Some(cell) = parse_public_cell_name(&entry?.file_name()) {
                 public.insert(cell);
             }
         }
         Ok(public)
     };
     listed().map_err(|err| failed(dir, "listing the public cells", err))
+}
+
+/// Async counterpart to [`public_cells`] using `host_fs::aio`.
+pub async fn public_cells_async(dir: &Path) -> Result<BTreeSet<u64>> {
+    let listed = async {
+        fail::fail_point!("extents::public_cells", |_| {
+            Err(io::Error::from_raw_os_error(libc::EMFILE))
+        });
+        let mut public = BTreeSet::new();
+        let mut entries = host_fs::aio::read_dir(dir).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            if let Some(cell) = parse_public_cell_name(&entry.file_name()) {
+                public.insert(cell);
+            }
+        }
+        Ok(public)
+    }
+    .await;
+    listed.map_err(|err| failed(dir, "listing the public cells", err))
 }
 
 /// Marks `cells` public in the cell in `dir` on `local`, durably.
@@ -202,6 +250,7 @@ pub fn inherit(
     for public_cell in public_cells(from)? {
         write(&public(public_cell), "", "marking cells public")?;
     }
+    // sync host_fs: `inherit` runs inside synchronous `Making` callbacks during cell fork.
     let from = host_fs::canonicalize(&from)
         .map_err(|err| failed(from, "finding the cell directory", err))?;
     let ancestry: Vec<_> = [(cell, from)].into_iter().chain(forked_from.iter().cloned()).collect();

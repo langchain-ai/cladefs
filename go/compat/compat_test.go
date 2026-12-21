@@ -4,7 +4,7 @@
 
 // Tests of go/compat.sh, which fails a change of the control and mount APIs that breaks a caller
 // of the last build's (doc-28, board 10056): in a repository of their own holding this tree's
-// .proto, which go/compat.sh checks (crates/cladefs/proto, crates/machined/proto), a commit before
+// .proto, which go/compat.sh checks (crates/cladefs_proto/proto, crates/machined/proto), a commit before
 // and one after.
 package compat_test
 
@@ -18,7 +18,7 @@ import (
 
 // The directories of .proto go/compat.sh checks, relative to the repository's root: each is in
 // the tests' repositories as in this tree, so that none is new since their base (board 13744).
-var protos = []string{"crates/cladefs/proto", "crates/machined/proto"}
+var protos = []string{"crates/cladefs_proto/proto", "crates/machined/proto"}
 
 // repo is a repository whose first commit, base, holds this tree's .proto (protos).
 type repo struct {
@@ -54,10 +54,10 @@ func (r *repo) git(args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// edit replaces old, which must be there, by new in the .proto at path, under crates/cladefs/proto.
+// edit replaces old, which must be there, by new in the .proto at path, under crates/cladefs_proto/proto.
 func (r *repo) edit(path, old, new string) {
 	r.t.Helper()
-	file := filepath.Join(r.dir, "crates/cladefs/proto", path)
+	file := filepath.Join(r.dir, "crates/cladefs_proto/proto", path)
 	text, err := os.ReadFile(file)
 	if err != nil {
 		r.t.Fatal(err)
@@ -139,7 +139,7 @@ func TestAFieldAddedBreaksNoCaller(t *testing.T) {
 	r.edit(cladefsd, "  string peer = 2;\n", "  string peer = 2;\n  uint64 deadline = 6;\n")
 	r.commit("MigrateCell takes a deadline")
 	status, said := r.check()
-	if status != 0 || strings.Contains(said, "crates/cladefs/proto") {
+	if status != 0 || strings.Contains(said, "crates/cladefs_proto/proto") {
 		t.Fatalf("status %d: %s", status, said)
 	}
 }
@@ -155,7 +155,7 @@ func TestARenamedOrRenumberedFieldIsRefused(t *testing.T) {
 	for _, flagged := range []string{
 		`cladefs/cladefsd/v1/cladefsd.proto:`,
 		`Field "2" with name "target_peer" on message "MigrateEphemeralCellRequest" changed option "json_name" from "peer" to "targetPeer".`,
-		"crates/cladefs/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
+		"crates/cladefs_proto/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
 	} {
 		if !strings.Contains(said, flagged) {
 			t.Errorf("%q not in:\n%s", flagged, said)
@@ -172,7 +172,7 @@ func TestTheUsersAgreementLetsABreakThrough(t *testing.T) {
 	if status != 0 {
 		t.Fatalf("status %d: %s", status, said)
 	}
-	agreed := "crates/cladefs/proto: breaks a caller of " + r.base +
+	agreed := "crates/cladefs_proto/proto: breaks a caller of " + r.base +
 		"'s, as the user agreed: Breaks-format:  hotbed question 512\n"
 	if !strings.HasSuffix(said, agreed) {
 		t.Fatalf("%q not the end of:\n%s", agreed, said)
@@ -207,7 +207,7 @@ func TestAPeerFieldRenumberedIsRefused(t *testing.T) {
 	for _, flagged := range []string{
 		`cladefs/peer/v1/peer.proto:`,
 		`Previously present field "1" with name "migration" on message "MigratePrepareRequest" was deleted.`,
-		"crates/cladefs/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
+		"crates/cladefs_proto/proto: breaks a caller of " + r.base + "'s, and no commit since changing it names the user's agreement",
 	} {
 		if !strings.Contains(said, flagged) {
 			t.Errorf("%q not in:\n%s", flagged, said)

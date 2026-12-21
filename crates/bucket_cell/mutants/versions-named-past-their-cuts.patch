@@ -5,7 +5,7 @@
 --- a/crates/bucket_cell/src/writer.rs
 +++ b/crates/bucket_cell/src/writer.rs
 @@ -537,7 +537,7 @@
-         // this swap doesn't name among them.
+         // this acknowledgement doesn't name among them.
          let cut = |(&seq, pending): (&u64, &Pending)| {
              let cuts = pending.footer.contents.versions.iter();
 -            cuts.map(move |cut| (seq, *cut)).collect::<Vec<_>>()

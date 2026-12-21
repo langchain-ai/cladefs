@@ -218,7 +218,7 @@ pub(super) struct Files {
 impl Files {
     pub(super) async fn new_on(host: &crate::Host, dir: PathBuf) -> io::Result<Self> {
         bypassed(&dir).await?;
-        let disk = host_fs::blocking_async(|| HostDisk::of_on(host, &dir)).await?;
+        let disk = HostDisk::of_on_async(host, &dir).await?;
         Ok(Self {
             disk: Mutex::new(disk),
             dir,

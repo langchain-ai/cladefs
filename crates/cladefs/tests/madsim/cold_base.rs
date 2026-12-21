@@ -39,7 +39,7 @@
 
 use crate::{Kept, connect, current_daemon, daemon_on, guest, hosts_keeping, manager};
 use bucket_cell::fetch::FetchCounts;
-use bucket_cell::object_bucket::{ObjectBucket, RoutedBucket};
+use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::trace::Source;
 use cladefs::cladefsd::control::proto::{ForkCellRequest, SyncCellRequest};
 use cladefs::{CellId, Commit, ExtentId};
@@ -325,12 +325,12 @@ impl ObjectStore for WanBucket {
 }
 
 /// Creates a clean, deterministic simulation bucket backed by [`WanBucket`] (no random buggify
-/// faults) wrapped in [`RoutedBucket`].
-fn wan_world() -> (Arc<RoutedBucket>, Arc<WanBucket>) {
+/// faults) wrapped in [`ObjectBucket`].
+fn wan_world() -> (Arc<ObjectBucket>, Arc<WanBucket>) {
     let _ = cladefs::cladefsd::logging::to_stderr();
     let wan = WanBucket::new();
     let bucket = ObjectBucket::new(wan.clone(), "");
-    (Arc::new(bucket.unrouted()), wan)
+    (Arc::new(bucket), wan)
 }
 
 /// Configures realistic intra-cluster LAN latency (1–2 ms one-way, zero packet loss) on madsim's
@@ -692,7 +692,7 @@ async fn cold_fork_peerless_sequential_and_scattered_wan_stalls() {
 /// in it), recovered on `node` (board 16186).
 async fn part_owners(
     node: &madsim::runtime::NodeHandle,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     parent: u64,
     version: u64,
     reads: Vec<(u64, u64)>,
@@ -2029,68 +2029,17 @@ async fn named_reader_survives_remote_drop_and_collection() {
     madsim::time::sleep(Duration::from_secs(11 * 60)).await;
     assert!(wan.stalled.load(Ordering::Relaxed) >= 600);
     bucket_cell::collector::collect_cell(&*bucket, cell, 77).await.unwrap();
-    assert_eq!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().len(), 1);
+    assert_eq!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.len(), 1);
     wan.reset_metrics();
     *wan.blocked.lock().unwrap() = None;
     reading.await.unwrap();
     assert!(wan.get_bytes.load(Ordering::Relaxed) >= 4096);
     for _ in 0..100 {
-        if bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty() {
+        if bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty() {
             break;
         }
         madsim::time::sleep(Duration::from_millis(100)).await;
     }
-    assert!(bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty());
+    assert!(bucket_cell::cleanup::list_refs(&*bucket, cell).await.unwrap().ats.is_empty());
     bucket_cell::collector::collect_cell(&*bucket, cell, 78).await.unwrap();
-}
-
-/// Boot degraded on disk 1, lose a live reader there, then recover with
-/// disk 0 healthy again. No further open should be needed to retire it.
-#[madsim::test]
-async fn named_reader_recovers_after_disk_order_changes() {
-    let (bucket, _) = wan_world();
-    let (nodes, roots) =
-        hosts_keeping(2, &bucket, Kept { extra_rw_disks: 1, ..Kept::part_cache() });
-    let mgr = manager();
-    wait_cluster_ready(&nodes).await;
-    let base = create_multi_segment_base(&nodes[0], &mgr, 2, 1).await;
-    let cell = CellId { tenant: 0, id: base.parent };
-    let host = nodes[1].id();
-    let first = roots[1].join("disk0");
-    host_fs::faults::kill_disk(host, &first);
-    crate::restart_host(host).await;
-    wait_cluster_ready(&nodes).await;
-    let (ready, opened) = futures::channel::oneshot::channel();
-    let node = madsim::runtime::Handle::current().get_node(host).unwrap();
-    let reading = node.spawn(async move {
-        let reader =
-            current_daemon().unwrap().open_version_reader(cell, base.version).await.unwrap();
-        ready.send(()).unwrap();
-        std::future::pending::<()>().await;
-        drop(reader);
-    });
-    opened.await.unwrap();
-    let members = bucket.ephemeral_buckets().await.unwrap();
-    let inventory = || bucket_cell::lifecycle::ephemeral_hosts(&*bucket, &members);
-    let (old, _) =
-        inventory().await.unwrap().into_iter().find(|(_, info)| info.references == 1).unwrap();
-    host_fs::faults::revive_disk(host, &first);
-    crate::restart_host(host).await;
-    drop(reading);
-    wait_cluster_ready(&nodes).await;
-    for _ in 0..100 {
-        if inventory()
-            .await
-            .unwrap()
-            .get(&old)
-            .is_some_and(|h| h.decommissioned && h.references == 0)
-        {
-            assert!(
-                bucket_cell::lifecycle::referenced_at(&*bucket, cell).await.unwrap().is_empty()
-            );
-            return;
-        }
-        madsim::time::sleep(Duration::from_millis(250)).await;
-    }
-    panic!("old reader on the second disk survived restart: {:?}", inventory().await.unwrap());
 }

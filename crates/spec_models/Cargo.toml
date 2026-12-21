@@ -1,0 +1,14 @@
+# Explicit-state Stateright protocol models for cladefs.
+[package]
+name = "spec_models"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+smallvec.workspace = true
+stateright.workspace = true
+
+[lints]
+workspace = true

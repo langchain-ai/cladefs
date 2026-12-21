@@ -172,7 +172,7 @@ pub async fn import_memory_keeping_on(
     .await?;
     if host_fs::blocking_async(|| Storage::is_unmade_on(host, path)).await? {
         Storage::delete_on(host, path).await?;
-    } else if host_fs::blocking_async(|| host_fs::exists(path)).await.map_err(Error::new)? {
+    } else if host_fs::aio::exists(path).await.map_err(Error::new)? {
         return Err(Error::new(Errno::EEXIST));
     }
     let capacity = memory_capacity(size);
@@ -226,13 +226,15 @@ pub async fn import_memory_keeping_on(
         blocks.flush().map_err(Error::new)?;
         Ok(())
     };
+    // sync host_fs: non-madsim blocking-pool offload of synchronous `BlockDevice` writes; madsim
+    // uses `blocking_async` below.
     #[cfg(not(madsim))]
     let written = tokio::task::spawn_blocking(move || host_fs::may_block(write_all))
         .await
         .map_err(Error::new)
         .and_then(|res| res);
     #[cfg(madsim)]
-    let written = host_fs::may_block(write_all);
+    let written = host_fs::blocking_async(write_all).await;
     if let Err(err) = written {
         cladefs_core::open_cell::release(open_cell).await;
         unfinished.delete().await;
@@ -360,6 +362,12 @@ fn refused(what: impl std::fmt::Display + Send + Sync + 'static) -> anyhow::Erro
 /// Maximum Linux extended attribute name length (`XATTR_NAME_MAX`).
 const XATTR_NAME_MAX: usize = 255;
 
+/// Maximum Linux extended attribute value length (`XATTR_SIZE_MAX`).
+const XATTR_VALUE_MAX: usize = 65_536;
+
+/// Maximum number of extended attributes on a single inode.
+const MAX_XATTRS_PER_INODE: usize = 1024;
+
 /// Standard Linux extended attribute namespace prefixes accepted from untrusted archives.
 const VALID_XATTR_NAMESPACES: [&str; 4] = ["user.", "trusted.", "security.", "system."];
 
@@ -396,7 +404,16 @@ fn metadata(entry: &TarEntry) -> anyhow::Result<Metadata> {
     for (key, value) in &entry.pax {
         if let Some(name) = key.strip_prefix(PAX_XATTR) {
             validate_xattr_name(name)?;
+            if value.len() > XATTR_VALUE_MAX {
+                return Err(refused(format!(
+                    "xattr {name:?} value of {} bytes exceeds {XATTR_VALUE_MAX}",
+                    value.len()
+                )));
+            }
             xattrs.insert(name.as_bytes().to_vec(), value.clone());
+            if xattrs.len() > MAX_XATTRS_PER_INODE {
+                return Err(refused(format!("inode xattr count exceeds {MAX_XATTRS_PER_INODE}")));
+            }
             continue;
         }
         let text = || std::str::from_utf8(value);
@@ -421,8 +438,8 @@ fn metadata(entry: &TarEntry) -> anyhow::Result<Metadata> {
     let uid = u32::try_from(uid).map_err(too_large)?;
     let gid = u32::try_from(gid).map_err(too_large)?;
     times.atime = atime.unwrap_or(times.mtime);
-    // BTreeMap keeps the last value per key (so local PAX overrides global PAX) and yields
-    // names in sorted order, however the layer lists them.
+    // BTreeMap keeps the last value per key and yields names in sorted order, however the layer
+    // lists them.
     let xattrs = xattrs.into_iter().collect();
     Ok(Metadata { perm, owner: Owner { uid, gid }, times, xattrs })
 }
@@ -527,6 +544,92 @@ struct TarEntry {
     pax: Vec<(String, Vec<u8>)>,
 }
 
+/// Error wrapped in `std::io::Error` when a decompressed layer stream exceeds its byte budget.
+#[derive(Debug)]
+struct DecompressedLimitExceeded {
+    limit: u64,
+}
+
+impl std::fmt::Display for DecompressedLimitExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "decompressed layer exceeds limit of {} bytes", self.limit)
+    }
+}
+
+impl std::error::Error for DecompressedLimitExceeded {}
+
+/// Reader wrapper that bounds the total bytes yielded from an untrusted decompressed layer stream
+/// (AGENTS.md, Trust boundaries; board 19201).
+pub(crate) struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    pub(crate) fn new(inner: R, limit: u64) -> Self {
+        Self { inner, read: 0, limit }
+    }
+
+    pub(crate) fn bytes_read(&self) -> u64 {
+        self.read
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let remaining = self.limit.saturating_sub(self.read);
+        if remaining == 0 {
+            // Probe one byte so streams of exact length `limit` reach EOF cleanly while
+            // `limit + 1` fails immediately.
+            let mut probe = [0u8; 1];
+            loop {
+                match self.inner.read(&mut probe) {
+                    Ok(0) => return Ok(0),
+                    Ok(_) => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            DecompressedLimitExceeded { limit: self.limit },
+                        ));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+        let cap = usize::try_from(remaining).unwrap_or(usize::MAX).min(buf.len());
+        let Some(slice) = buf.get_mut(..cap) else {
+            return Ok(0);
+        };
+        let n = self.inner.read(slice)?;
+        let added = u64::try_from(n).unwrap_or(u64::MAX);
+        self.read = self.read.checked_add(added).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                DecompressedLimitExceeded { limit: self.limit },
+            )
+        })?;
+        Ok(n)
+    }
+}
+
+/// Reads from a layer stream, mapping [`DecompressedLimitExceeded`] to `EINVAL` (`refused`).
+fn read_layer(layer: &mut impl Read, buf: &mut [u8]) -> anyhow::Result<usize> {
+    read_full(layer, buf).map_err(|err| {
+        if let Some(exceeded) =
+            err.get_ref().and_then(|inner| inner.downcast_ref::<DecompressedLimitExceeded>())
+        {
+            refused(exceeded.to_string())
+        } else {
+            anyhow::Error::new(err).context("reading the layer")
+        }
+    })
+}
+
 /// cladefs: streaming `Send` tar archive reader built directly on `tar::Header` (board 10238).
 /// Replaces `astral-tokio-tar` (unmaintained, RUSTSEC-2026-0440) without `tar::Archive`'s `!Send`
 /// `RefCell`.
@@ -543,40 +646,50 @@ impl<R: Read> TarReader<R> {
         Self { layer, global_pax: BTreeMap::new(), global_pax_bytes: 0, remaining: 0, padding: 0 }
     }
 
+    fn into_inner(self) -> R {
+        self.layer
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn read_entry_data(&mut self, buf: &mut [u8]) -> anyhow::Result<usize> {
         let cap = usize::try_from(self.remaining).unwrap_or(usize::MAX).min(buf.len());
-        if cap == 0 {
+        let Some(slice) = buf.get_mut(..cap) else {
+            return Ok(0);
+        };
+        if slice.is_empty() {
             return Ok(0);
         }
-        let read = read_full(&mut self.layer, &mut buf[..cap]).context("reading the layer")?;
-        self.remaining -= read as u64;
+        let read = read_layer(&mut self.layer, slice)?;
+        self.remaining = self.remaining.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
         Ok(read)
     }
 
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn skip_remaining(&mut self) -> anyhow::Result<()> {
         let mut scratch = [0u8; 4096];
         while self.remaining > 0 {
             let want = usize::try_from(self.remaining).unwrap_or(scratch.len()).min(scratch.len());
-            let read =
-                read_full(&mut self.layer, &mut scratch[..want]).context("reading the layer")?;
+            let slice = scratch.get_mut(..want).ok_or_else(|| refused("tar skip range"))?;
+            let read = read_layer(&mut self.layer, slice)?;
             if read == 0 {
                 return Err(refused("the layer ends in the entry"));
             }
-            self.remaining -= read as u64;
+            self.remaining = self.remaining.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
         }
         while self.padding > 0 {
             let want = usize::try_from(self.padding).unwrap_or(scratch.len()).min(scratch.len());
-            let read =
-                read_full(&mut self.layer, &mut scratch[..want]).context("reading the layer")?;
+            let slice = scratch.get_mut(..want).ok_or_else(|| refused("tar padding range"))?;
+            let read = read_layer(&mut self.layer, slice)?;
             if read == 0 {
                 self.padding = 0;
                 break;
             }
-            self.padding -= read as u64;
+            self.padding = self.padding.saturating_sub(u64::try_from(read).unwrap_or(u64::MAX));
         }
         Ok(())
     }
 
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn read_extension_payload(&mut self, size: u64) -> anyhow::Result<Vec<u8>> {
         if size > MAX_EXTENSION {
             return Err(refused(format!(
@@ -585,7 +698,7 @@ impl<R: Read> TarReader<R> {
         }
         let len = usize::try_from(size).map_err(|_| refused("tar extension header too large"))?;
         let mut buf = vec![0u8; len];
-        let read = read_full(&mut self.layer, &mut buf).context("reading the layer")?;
+        let read = read_layer(&mut self.layer, &mut buf)?;
         if read != len {
             return Err(refused("truncated tar extension header"));
         }
@@ -594,6 +707,7 @@ impl<R: Read> TarReader<R> {
         Ok(buf)
     }
 
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn next_entry(&mut self) -> anyhow::Result<Option<TarEntry>> {
         self.skip_remaining()?;
         let mut gnu_longname: Option<Vec<u8>> = None;
@@ -603,7 +717,7 @@ impl<R: Read> TarReader<R> {
         let mut extensions: usize = 0;
         loop {
             let mut raw = [0u8; 512];
-            let read = read_full(&mut self.layer, &mut raw).context("reading the layer")?;
+            let read = read_layer(&mut self.layer, &mut raw)?;
             let at_end = if read == 0 {
                 true
             } else if read < raw.len() {
@@ -622,7 +736,7 @@ impl<R: Read> TarReader<R> {
             let header_size = header.entry_size().map_err(refused)?;
             match header.entry_type() {
                 tar::EntryType::GNULongName => {
-                    extensions += 1;
+                    extensions = extensions.saturating_add(1);
                     if extensions > MAX_EXTENSIONS {
                         return Err(refused("too many consecutive tar extension headers"));
                     }
@@ -633,7 +747,7 @@ impl<R: Read> TarReader<R> {
                     gnu_longname = Some(bytes);
                 }
                 tar::EntryType::GNULongLink => {
-                    extensions += 1;
+                    extensions = extensions.saturating_add(1);
                     if extensions > MAX_EXTENSIONS {
                         return Err(refused("too many consecutive tar extension headers"));
                     }
@@ -644,7 +758,7 @@ impl<R: Read> TarReader<R> {
                     gnu_longlink = Some(bytes);
                 }
                 tar::EntryType::XHeader => {
-                    extensions += 1;
+                    extensions = extensions.saturating_add(1);
                     if extensions > MAX_EXTENSIONS {
                         return Err(refused("too many consecutive tar extension headers"));
                     }
@@ -665,24 +779,30 @@ impl<R: Read> TarReader<R> {
                     }
                 }
                 tar::EntryType::XGlobalHeader => {
-                    extensions += 1;
+                    extensions = extensions.saturating_add(1);
                     if extensions > MAX_EXTENSIONS {
                         return Err(refused("too many consecutive tar extension headers"));
                     }
                     let bytes = self.read_extension_payload(header_size)?;
                     for (key, value) in parse_pax(&bytes)? {
+                        if key.starts_with(PAX_XATTR) {
+                            return Err(refused("global PAX xattrs are not supported"));
+                        }
                         if !relevant_pax_key(&key) {
                             continue;
                         }
                         if value.is_empty() {
                             if let Some(prev) = self.global_pax.remove(&key) {
+                                let prev_bytes = key.len().saturating_add(prev.len());
                                 self.global_pax_bytes =
-                                    self.global_pax_bytes.saturating_sub(key.len() + prev.len());
+                                    self.global_pax_bytes.saturating_sub(prev_bytes);
                             }
                             continue;
                         }
-                        let prev_bytes =
-                            self.global_pax.get(&key).map_or(0, |prev| key.len() + prev.len());
+                        let prev_bytes = self
+                            .global_pax
+                            .get(&key)
+                            .map_or(0, |prev| key.len().saturating_add(prev.len()));
                         let new_bytes = key
                             .len()
                             .checked_add(value.len())
@@ -697,8 +817,8 @@ impl<R: Read> TarReader<R> {
                         self.global_pax.insert(key, value);
                     }
                 }
-                _ => {
-                    if header.entry_type() == tar::EntryType::GNUSparse
+                entry_type => {
+                    if entry_type == tar::EntryType::GNUSparse
                         || local_pax.iter().any(|(k, _)| k.starts_with("GNU.sparse."))
                         || self.global_pax.keys().any(|k| k.starts_with("GNU.sparse."))
                     {
@@ -725,6 +845,16 @@ impl<R: Read> TarReader<R> {
                             .map_err(|_| refused("failed to parse pax size"))?,
                         None => header_size,
                     };
+                    if size != 0
+                        && !matches!(
+                            entry_type,
+                            tar::EntryType::Regular | tar::EntryType::Continuous
+                        )
+                    {
+                        return Err(refused(format!(
+                            "non-regular tar entry of type {entry_type:?} has non-zero size {size}"
+                        )));
+                    }
                     let mut pax: Vec<(String, Vec<u8>)> =
                         self.global_pax.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                     pax.extend(local_pax);
@@ -1126,6 +1256,7 @@ pub mod fuzz_hooks {
             }
             _ => Box::new(reader),
         };
+        let layer = BoundedReader::new(layer, 16 << 20);
         let mut archive = TarReader::new(layer);
         let mut count = 0usize;
         while let Some(entry) = archive.next_entry()? {

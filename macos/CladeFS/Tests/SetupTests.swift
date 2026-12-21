@@ -29,9 +29,6 @@ struct SetupTests {
         let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try fm.createDirectory(at: root, withIntermediateDirectories: false)
         defer { try! fm.removeItem(at: root) }
-        if CommandLine.arguments.contains("--packages") || CommandLine.arguments.contains("--images") {
-            try checkPackages(in: root.appendingPathComponent("packages"))
-        }
         if CommandLine.arguments.contains("--images") {
             try checkImages(in: root)
         }
@@ -50,7 +47,7 @@ struct SetupTests {
     @MainActor
     static func checkLiveMount(in root: URL) async throws {
         let image = root.appendingPathComponent("GuestTest-\(UUID()).img")
-        try DiskImageFormat.ntfs.create(at: image, sizeMiB: 64)
+        try XfsImage.create(at: image, sizeMiB: XfsImage.minimumMiB)
         let payload = Data("Written through FSKit".utf8)
         for readOnly in [false, true] {
             print("Mounting through FSClient (readOnly=\(readOnly))")
@@ -76,70 +73,34 @@ struct SetupTests {
             }
             try NSWorkspace.shared.unmountAndEjectDevice(at: volume)
         }
-        print("Verified live FSKit NTFS write and read-only remount")
+        print("Verified live FSKit XFS write and read-only remount")
     }
 
-    static func checkPackages(in cache: URL) throws {
-        let tools = try GuestTools(cache: cache)
-        let offline = try GuestTools(cache: cache) { _ in throw SetupError("Unexpected network access") }
-        let guest = try locateBundledUnkernelArtifacts().lisafsd
-        for tool in GuestTools.Tool.allCases {
-            for source in [tools, offline] {
-                try source.withTree(tool: tool, guest: guest) { tree in
-                    let executable = try Data(contentsOf: URL(fileURLWithPath: tree + "/tools/" + tool.rawValue))
-                    precondition(executable.starts(with: [0x7f, 69, 76, 70]))
-                }
-            }
-        }
-        let package = GuestTools.catalog.first!
-        let url = cache.appendingPathComponent(package.sha256)
-        var bytes = try Data(contentsOf: url)
-        bytes[0] ^= 1
-        try bytes.write(to: url)
-        do {
-            _ = try offline.load(package)
-            preconditionFailure("Accepted corrupted package")
-        } catch is GuestTools.Failure {
-            precondition(!FileManager.default.fileExists(atPath: url.path))
-        }
-        let badSource = try GuestTools(cache: cache) { _ in bytes }
-        do {
-            _ = try badSource.load(package)
-            preconditionFailure("Published corrupted download")
-        } catch is GuestTools.Failure {
-            precondition(!FileManager.default.fileExists(atPath: url.path))
-        }
-        _ = try tools.load(package)
-        print("Verified cold downloads, offline reuse and corrupt cache recovery")
-    }
-
+    /// New XFS images, the seed alone and grown in the guest, each mounted read-write, written,
+    /// and remounted read-only; and the sizes and destinations `XfsImage` refuses.
     static func checkImages(in root: URL) throws {
         let fm = FileManager.default
-        let artifacts = try locateBundledUnkernelArtifacts()
-        let kernel = artifacts.kernel
-        let guest = artifacts.lisafsd
-        let packages = root.appendingPathComponent("packages")
-        for format in DiskImageFormat.allCases {
-            let image = root.appendingPathComponent("test \(format.rawValue).img")
-            try format.create(at: image, sizeMiB: format.minimumMiB, cache: packages)
+        let kernel = try locateBundledFusedGuest()
+        for sizeMiB in [XfsImage.minimumMiB, XfsImage.minimumMiB + 128] {
+            let image = root.appendingPathComponent("test \(sizeMiB) MiB.img")
+            try XfsImage.create(at: image, sizeMiB: sizeMiB)
             let bytes = try fm.attributesOfItem(atPath: image.path)[.size] as! NSNumber
-            precondition(bytes.uint64Value == format.minimumMiB << 20)
+            precondition(bytes.uint64Value == sizeMiB << 20)
             func mount(readOnly: Bool) throws -> OpaquePointer {
                 var error = [CChar](repeating: 0, count: 4096)
-                let volume = try GuestTools.withMountGuest(image: image, guest: guest, cache: packages) { path in
-                    kernel.withCString { k in
-                        path.withCString { g in
-                            var cfg = CladefsMountConfig(kernel_path: k, lisafsd_path: g, memory_mib: 256, read_only: readOnly)
-                            return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
-                        }
-                    }
+                let volume = kernel.withCString { k in
+                    var cfg = CladefsMountConfig(kernel_path: k, memory_mib: 256, read_only: readOnly)
+                    return cladefs_fskit_mount_target(image.path, &cfg, &error, error.count)
                 }
-                guard let volume else { throw SetupError("\(format): \(String(cString: error))") }
+                guard let volume else { throw SetupError("\(sizeMiB) MiB: \(String(cString: error))") }
                 return volume
             }
             let volume = try mount(readOnly: false)
             var info = CladefsStatFs()
             let status = cladefs_fskit_statfs(volume, &info)
+            // The guest grew the XFS to fill the image: past the seed's size when the image is.
+            let total = info.total_blocks * info.block_size
+            precondition(sizeMiB == XfsImage.minimumMiB || total > XfsImage.minimumMiB << 20)
             let name = Array("test.txt".utf8)
             let payload = Array("Saved in the guest".utf8)
             var item = CladefsStat()
@@ -156,13 +117,22 @@ struct SetupTests {
             precondition(count == payload.count && buffer == payload)
             precondition(cladefs_fskit_write(reopened, item.item_id, 0, payload, payload.count, &count) == EROFS)
             precondition(cladefs_fskit_unmount(reopened) == 0)
-            print("Mounted \(format.rawValue)")
+            print("Mounted a new \(sizeMiB) MiB XFS")
+        }
+        for sizeMiB in [0, 1, XfsImage.minimumMiB - 1, XfsImage.maximumMiB + 1] {
+            let image = root.appendingPathComponent("refused \(sizeMiB).img")
+            do {
+                try XfsImage.create(at: image, sizeMiB: sizeMiB)
+                preconditionFailure("made a \(sizeMiB) MiB XFS")
+            } catch is SetupError {
+                precondition(!fm.fileExists(atPath: image.path))
+            }
         }
         let existing = root.appendingPathComponent("existing.img")
         let original = Data("keep this".utf8)
         try original.write(to: existing)
         do {
-            try DiskImageFormat.ext4.create(at: existing, sizeMiB: 512)
+            try XfsImage.create(at: existing, sizeMiB: 512)
             preconditionFailure("replaced an existing file")
         } catch is SetupError {
             let contents = try Data(contentsOf: existing)

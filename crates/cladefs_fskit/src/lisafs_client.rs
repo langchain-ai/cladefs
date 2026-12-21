@@ -79,7 +79,7 @@ impl<S: Read + Write> LisafsClient<S> {
         self.shm.is_some()
     }
 
-    /// Negotiates a pinned `/dev/kwshm` bulk-slot pool with the guest `cladefs-lisafsd`.
+    /// Negotiates a pinned `/dev/kwshm` bulk-slot pool with the fused guest's `lisafsd`.
     ///
     /// Fails hard on any error (no silent fallback to inline vsock).
     pub fn init_shm(

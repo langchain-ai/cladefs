@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@cladefs_crate_deps//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load("//tools/bazel:rust.bzl", "MADSIM_TOKIO_ALIAS", "cladefs_rust_binary", "cladefs_rust_fuzz_test", "cladefs_rust_library", "cladefs_rust_test", "with_madsim_tokio")
 
@@ -17,10 +17,7 @@ filegroup(
 
 cargo_build_script(
     name = "bucket_cell_build_script",
-    srcs = [
-        "build.rs",
-        "//crates/cladefs:build/release_link.rs",
-    ],
+    srcs = ["build.rs"],
     crate_root = "build.rs",
     edition = "2024",
 )
@@ -160,7 +157,7 @@ cladefs_rust_test(
     data = [
         "//:Cargo.lock",
         "//formats:all",
-    ],
+    ] + glob(["tests/legacy_corpus/**"]),
     isolated = True,
     proc_macro_deps = all_crate_deps(proc_macro_dev = True),
     shard_count = 4,
@@ -186,6 +183,7 @@ cladefs_rust_test(
     name = "madsim_test",
     srcs = ["tests/madsim.rs"],
     aliases = _ALIASES,
+    args = ["--test-threads=1"],
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     tags = ["madsim"],
     target_compatible_with = select({

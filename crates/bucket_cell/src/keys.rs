@@ -378,6 +378,18 @@ impl Ring {
         })
     }
 
+    /// Copies every active unwrapped DEK held by this ring (own and inherited) into `out` for
+    /// in-place format upgrade restamping.
+    pub(crate) fn export_deks(&self, out: &mut HashMap<KeyId, Arc<Secret>>) {
+        let state = self.state.read().unwrap();
+        if state.revocation != Revocation::Active {
+            return;
+        }
+        for (&id, dek) in &state.deks {
+            out.entry(id).or_insert_with(|| Arc::clone(dek));
+        }
+    }
+
     /// A writer's ring for tests that hold no KMS: of `cell`'s DEK of `generation`, `dek`, which
     /// it encrypts under, and of the others `deks` give, by which they are.
     #[cfg(any(test, feature = "testing"))]
@@ -738,7 +750,7 @@ type Tenancy = (KmsKey, u64);
 /// so that a refill going as its pool is dropped adds nothing to the next.
 #[derive(Default)]
 struct Pools {
-    pools: HashMap<Tenancy, Pool>,
+    pools: BTreeMap<Tenancy, Pool>,
     eras: HashMap<Tenancy, u64>,
 }
 
@@ -1877,7 +1889,10 @@ pub async fn shred(bucket: &impl Bucket, cell: CellId) -> Result<usize, Error> {
         Some(found) if found.shredded => Ok(Step::Stop(0)),
         Some(found) => {
             let removed = found.keks.len();
-            Ok(Step::Write(Head { keks: Vec::new(), shredded: true, wal: None, ..found }, removed))
+            Ok(Step::Write(
+                Head { keks: Vec::new(), shredded: true, wal: None, wal_peer: None, ..found },
+                removed,
+            ))
         }
     })
     .await

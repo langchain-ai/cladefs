@@ -303,7 +303,7 @@ pub trait Urge: Send + Sync {
 /// How a disk is sampled: a host's filesystem through a descriptor of a directory of it, or a
 /// disk in memory, by what its owner says of it.
 enum Sampler {
-    Fs { dev: u64, dir: host_fs::File },
+    Fs { dev: u64, dir: host_fs::aio::File },
     Memory(Box<dyn Fn() -> Sample + Send + Sync>),
 }
 
@@ -382,32 +382,58 @@ impl HostDisk {
         Self::of_disks(&host.disks, path)
     }
 
-    /// The disk of the filesystem `path` is on, registered in `disks`.
-    pub(crate) fn of_disks(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
-        use host_fs::MetadataExt as _;
-        let dev = host_fs::metadata(path)?.dev();
-        {
-            let mut live = disks.disks.lock().unwrap();
-            live.retain(|disk| disk.strong_count() > 0);
-            if let Some(disk) =
-                live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
-            {
-                return Ok(disk);
-            }
-        }
-        // Open outside `disks.disks` so a stalled filesystem registration never blocks
-        // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
-        let dir = host_fs::File::open(path)?;
+    /// Async counterpart to [`Self::of_on`] using `host_fs::aio`.
+    pub async fn of_on_async(host: &crate::Host, path: &Path) -> io::Result<Arc<Self>> {
+        Self::of_disks_async(&host.disks, path).await
+    }
+
+    fn find_live_disk(disks: &Disks, dev: u64) -> Option<Arc<Self>> {
+        let mut live = disks.disks.lock().unwrap();
+        live.retain(|disk| disk.strong_count() > 0);
+        live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
+    }
+
+    fn insert_or_get_disk(disks: &Disks, dev: u64, dir: host_fs::aio::File) -> Arc<Self> {
         let mut live = disks.disks.lock().unwrap();
         live.retain(|disk| disk.strong_count() > 0);
         if let Some(disk) =
             live.iter().filter_map(Weak::upgrade).find(|disk| disk.dev() == Some(dev))
         {
-            return Ok(disk);
+            return disk;
         }
         let disk = Arc::new(Self::with(Sampler::Fs { dev, dir }, Some(Arc::clone(&disks.woken))));
         live.push(Arc::downgrade(&disk));
-        Ok(disk)
+        disk
+    }
+
+    /// The disk of the filesystem `path` is on, registered in `disks`.
+    pub(crate) fn of_disks(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
+        use host_fs::MetadataExt as _;
+        // sync host_fs: synchronous disk lookup for `HostDir` and `footprint`; async callers use
+        // `of_disks_async`.
+        let dev = host_fs::metadata(path)?.dev();
+        if let Some(disk) = Self::find_live_disk(disks, dev) {
+            return Ok(disk);
+        }
+        // Open outside `disks.disks` so a stalled filesystem registration never blocks
+        // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
+        // sync host_fs: synchronous disk descriptor open for `of_disks`; async callers use
+        // `of_disks_async`.
+        let dir = host_fs::aio::File::from_inner(host_fs::File::open(path)?);
+        Ok(Self::insert_or_get_disk(disks, dev, dir))
+    }
+
+    /// Async counterpart to [`Self::of_disks`] using per-syscall `host_fs::aio`.
+    pub(crate) async fn of_disks_async(disks: &Disks, path: &Path) -> io::Result<Arc<Self>> {
+        use host_fs::MetadataExt as _;
+        let dev = host_fs::aio::metadata(path).await?.dev();
+        if let Some(disk) = Self::find_live_disk(disks, dev) {
+            return Ok(disk);
+        }
+        // Open outside `disks.disks` so a stalled filesystem registration never blocks
+        // `HostDisk::all_on` during `/metrics` scrapes (review 494 #3108).
+        let dir = host_fs::aio::File::open(path).await?;
+        Ok(Self::insert_or_get_disk(disks, dev, dir))
     }
 
     /// The disk of the filesystem `path` is on for the process's default host outside `madsim`.
@@ -736,18 +762,18 @@ impl std::fmt::Debug for HostDisk {
 /// cladefs: the space of a simulated host's disk in memory, a terabyte, holding nothing as the
 /// governor counts it (doc-24): what its cells hold is counted as they write it.
 #[cfg(madsim)]
-fn fs_sample(_: &host_fs::File) -> io::Result<Sample> {
+fn fs_sample(_: &host_fs::aio::File) -> io::Result<Sample> {
     Ok(Sample { size: 1 << 40, free: 1 << 40, used: 0 })
 }
 
 /// The space of the filesystem `dir`, a descriptor of a directory of it, is on.
 #[cfg(not(madsim))]
-fn fs_sample(dir: &host_fs::File) -> io::Result<Sample> {
+fn fs_sample(dir: &host_fs::aio::File) -> io::Result<Sample> {
     use std::os::fd::AsRawFd as _;
     // SAFETY: statvfs is plain data, valid all zeros.
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
     // SAFETY: `dir` is an open descriptor and `stat` a statvfs, which the call fills.
-    if unsafe { libc::fstatvfs(dir.as_raw_fd(), &mut stat) } != 0 {
+    if unsafe { libc::fstatvfs(dir.as_inner().as_raw_fd(), &mut stat) } != 0 {
         return Err(io::Error::last_os_error());
     }
     #[allow(clippy::unnecessary_cast, reason = "the fields' types differ by platform")]
@@ -758,7 +784,7 @@ fn fs_sample(dir: &host_fs::File) -> io::Result<Sample> {
 
 /// Samples total, free, and used bytes for an open directory descriptor (`fstatvfs` on real OSes,
 /// 1 TiB synthetic free space under `madsim`).
-pub fn sample_dir(dir: &host_fs::File) -> io::Result<Sample> {
+pub fn sample_dir(dir: &host_fs::aio::File) -> io::Result<Sample> {
     fs_sample(dir)
 }
 

@@ -21,4 +21,5 @@ pub mod scm;
 pub mod wire;
 
 pub use client::{CellClient, CustomStage, DaemonConnection, Unmapped, spawn_on_replies};
+pub use codec::{BlockAttached, BlockRun};
 pub use device::DaemonDevice;

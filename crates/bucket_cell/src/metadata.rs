@@ -70,6 +70,15 @@ impl Metadata {
         moved
     }
 
+    /// It, with `storage_versions` replaced by `versions` (always retaining `self.storage` and
+    /// preserving `unknown` fields).
+    pub fn with_storage_versions(&self, mut versions: BTreeSet<u32>) -> Self {
+        versions.insert(self.storage);
+        let mut next = self.clone();
+        next.storage_versions = versions;
+        next
+    }
+
     /// It as `metadata.json` holds it: JSON, indented, as an operator reads it in the bucket.
     pub fn encode(&self) -> Vec<u8> {
         let mut bytes = serde_json::to_vec_pretty(self)

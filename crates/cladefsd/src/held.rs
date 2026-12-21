@@ -37,6 +37,10 @@ pub struct Held {
     pub open: BTreeSet<PathBuf>,
     /// What its part cache keeps, if it has one.
     pub part_cache: Option<bucket_cell::cache::Holdings>,
+    /// What its part cache kept as it opened, if it has one: what it found on the disk after
+    /// dropping corrupt/superseded entries and before initial budget eviction or daemon boot work
+    /// ([`bucket_cell::cache::Cache::opened_holdings`]).
+    pub part_cache_opened: Option<bucket_cell::cache::Holdings>,
     /// The cells' KEKs its KMS keeps, by cell and generation, in order: each its cell's head's.
     pub keks: Vec<(CellId, u32, Arc<Secret>)>,
 }
@@ -55,10 +59,8 @@ pub struct Cell {
     /// The bytes of its own extents, and of those it inherits.
     pub own: u64,
     pub inherited: u64,
-    /// The IDs of its versions, uploaded or not, together with whether lazy open has finished
-    /// settling (`true` = exact set, `false` = already-counted subset); none if its writer's head
-    /// was busy (review 1031 #5659).
-    pub versions: Option<(BTreeSet<u64>, bool)>,
+    /// The IDs of its versions, uploaded or not; none if its writer's head was busy.
+    pub versions: Option<BTreeSet<u64>>,
     /// If the open cell's uploader has stopped permanently, the errno it refuses further mutations
     /// with (e.g. `EROFS` for a fenced or given-up local fork, board 16816).
     pub upload_failed: Option<Errno>,
@@ -78,12 +80,14 @@ impl Daemon {
         // A cell is keyed by its directory; one kept is no instance of the table's.
         let instances = self.table.instances().into_iter().map(|(key, _)| key);
         let open = instances.chain(self.table.kept_keys()).collect();
-        let part_cache = crate::storage::opened_cache(self).map(|cache| cache.holdings());
+        let cache = crate::storage::opened_cache(self);
+        let part_cache = cache.as_ref().map(|cache| cache.holdings());
+        let part_cache_opened = cache.as_ref().map(|cache| cache.opened_holdings().clone());
         let mut keks =
             cladefs_core::bucket::made_kms_on(&self.host).map_or_else(Vec::new, |kms| kms.keks());
         // In order, as a test reads them: the simulation's runs the same, whatever a map's hasher.
         keks.sort_by_key(|&(cell, generation, _)| (cell, generation));
-        Held { cells, failed, open, part_cache, keks }
+        Held { cells, failed, open, part_cache, part_cache_opened, keks }
     }
 
     /// What it holds of `open`, the cell at `path`: why not, if the cell failed.

@@ -1292,19 +1292,40 @@ impl<B: Bucket> Fetcher<B> {
     /// block is read by the parts it is in, as extents' data is, within the budget, and kept in the
     /// cache. One whose parts fail the CRCs its tail gives is corrupt. A checkpoint gone is lost.
     pub async fn lookup(&self, key: &str, extent: ExtentId) -> Result<Option<Location>, Error> {
-        let tail = land(self.shared.tail(key)).await?.ok_or_else(|| Error::Lost(key.to_owned()))?;
-        let Some(table) = &tail.table else {
-            return Err(Error::Corrupt(format!("{key} holds no checkpoint")));
-        };
-        let Some(block) = table.block(extent) else { return Ok(None) };
-        let range = block.offset..block.offset + u64::from(block.len);
-        match self.data_sourced_chunks(key, &tail, range, Priority::Demand).await? {
-            FoundSourced::Chunks(read) => match read.chunks.slices() {
-                [single] => table.find(single, block, extent),
-                _ => table.find(&read.chunks.to_vec(), block, extent),
-            },
-            FoundSourced::Gone => Err(Error::Lost(key.to_owned())),
+        for attempt in 0..2 {
+            let tail =
+                land(self.shared.tail(key)).await?.ok_or_else(|| Error::Lost(key.to_owned()))?;
+            let Some(table) = &tail.table else {
+                return Err(Error::Corrupt(format!("{key} holds no checkpoint")));
+            };
+            let Some(block) = table.block(extent) else { return Ok(None) };
+            let range = block.offset..block.offset + u64::from(block.len);
+            let res = match self.data_sourced_chunks(key, &tail, range, Priority::Demand).await {
+                Ok(FoundSourced::Chunks(read)) => match read.chunks.slices() {
+                    [single] => table.find(single, block, extent),
+                    _ => table.find(&read.chunks.to_vec(), block, extent),
+                },
+                Ok(FoundSourced::Gone) => Err(Error::Lost(key.to_owned())),
+                Err(err) => Err(err),
+            };
+            match res {
+                // An in-place format upgrade sweep re-encodes checkpoint parts/salt while keeping
+                // the same key, and the re-encoded object can differ in length (causing a range
+                // computed from a stale cached tail to return `Gone` / `Error::Lost` or fail CRC /
+                // AEAD as `Error::Corrupt`). Evict the stale cached tail and retry once with a
+                // freshly fetched DEK-authenticated tail; genuine corruption or absence still
+                // fails on the second attempt.
+                Err(Error::Corrupt(_) | Error::Lost(_)) if attempt == 0 => {
+                    self.shared.memory.tails.lock().unwrap().remove(key, None);
+                    if let Some(cache) = &self.shared.cache {
+                        cache.invalidate_object(key).await;
+                    }
+                    continue;
+                }
+                other => return other,
+            }
         }
+        unreachable!("loop returns on attempt 1")
     }
 
     async fn data_sourced_chunks(

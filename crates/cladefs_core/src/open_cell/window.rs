@@ -91,6 +91,7 @@ impl OpenCell {
         size: u64,
         second_stage: Option<Arc<dyn SecondStage>>,
     ) -> Result<DaxWindow, Error> {
+        self.check_live()?;
         self.window.install_with(&self.halt, || {
             Ok(Dax::new_on(
                 &self.host,
@@ -169,13 +170,23 @@ impl OpenCell {
         let (cached, within) = self.mapped_of(extent, offset, len, window_offset).await?;
         let mut dax = self.window.dax.lock(&self.halt)?;
         let dax = dax.as_mut().ok_or(Errno::ENOSYS)?;
+        // Recheck reader-pin liveness under the DAX lock after async cache lookup so an expired
+        // or reaped pin never publishes a new mapping (review 1478 #6351).
+        self.check_live()?;
         // Held still, as of the window's lock, which a free takes after its cell lets the extent
         // go: one freed since it was looked up maps not (board 14723).
         self.held_sealed(extent)?;
-        if within > 0 {
+        if within > 0 && len > within {
             let cached = cached.current();
             let source: Arc<dyn Source> = cached.clone();
-            dax.map(window_offset, &source, offset, within);
+            dax.map_many_atomic(&[
+                DaxMapping {
+                    offset: window_offset,
+                    len: within,
+                    source: Some((source.clone(), offset)),
+                },
+                DaxMapping { offset: window_offset + within, len: len - within, source: None },
+            ])?;
             // If `cached` was promoted to the default arena concurrently after `current()` and
             // after the promoter snapshotted `from.windows()`, rebind immediately so no stale
             // tenant source stays installed past promotion (hotbed review 408 #2496).
@@ -183,9 +194,16 @@ impl OpenCell {
                 let promoted_source: Arc<dyn Source> = promoted;
                 dax.rebind(&source, promoted_source);
             }
-        }
-        if len > within {
-            dax.map_zeros(window_offset + within, len - within);
+        } else if within > 0 {
+            let cached = cached.current();
+            let source: Arc<dyn Source> = cached.clone();
+            dax.map(window_offset, &source, offset, within)?;
+            if let Some(promoted) = cached.promoted_to() {
+                let promoted_source: Arc<dyn Source> = promoted;
+                dax.rebind(&source, promoted_source);
+            }
+        } else if len > within {
+            dax.map_zeros(window_offset + within, len - within)?;
         }
         Ok(())
     }
@@ -224,7 +242,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<(Arc<CachedExtent>, u64)> {
-        self.halt.check()?;
+        self.check_live()?;
         // cladefs: an open extent maps nowhere: a guest's bug, counted, as a tripwire
         // (`open_maps_refused`).
         let extent_len = match self.local.extent(extent).map_err(errno)? {
@@ -238,6 +256,7 @@ impl OpenCell {
             return Err(Errno::EINVAL);
         }
         let cached = self.cached(extent, extent_len).await?;
+        self.check_live()?;
         let within = end.min(extent_len.next_multiple_of(unit)).max(offset);
         Ok((cached, within - offset))
     }
@@ -252,7 +271,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
-        self.halt.check()?;
+        self.check_live()?;
         let extent_len = match self.local.extent(extent).map_err(errno)? {
             Some((_, true)) => return Err(refuse_open_map(extent)),
             Some((len, false)) => len,
@@ -282,7 +301,7 @@ impl OpenCell {
         offset: u64,
         len: u64,
     ) -> Result<Option<(Arc<CachedExtent>, u64)>> {
-        self.halt.check()?;
+        self.check_live()?;
         let extent_len = match self.local.extent(extent).map_err(errno)? {
             Some((_, true)) => return Err(refuse_open_map(extent)),
             Some((len, false)) => len,
@@ -331,6 +350,13 @@ impl OpenCell {
         self.map_many_with(mappings, true, crate::dax::Private::End, false).await
     }
 
+    /// Maps and warms `mappings` atomically while keeping existing private pages in the stage
+    /// (`Private::Keep`): used by daemon-managed `BlockImage` fault resolution so warming cold
+    /// shared pages never discards neighboring dirty or clean-private pages.
+    pub async fn map_many_warm_keeping_private(&self, mappings: &[WindowMapping]) -> Result<()> {
+        self.map_many_with(mappings, true, crate::dax::Private::Keep, true).await
+    }
+
     pub(super) async fn map_many_with(
         &self,
         mappings: &[WindowMapping],
@@ -338,6 +364,7 @@ impl OpenCell {
         private: crate::dax::Private,
         atomic: bool,
     ) -> Result<()> {
+        self.check_live()?;
         let start = std::time::Instant::now();
         // What each maps, as far as the first that fails. Pre-size to `mappings.len()` so a large
         // `MAP_MANY` avoids 2x Vec growth overhead above `MAP_MANY_HELD` (TASK-614, board 2624).
@@ -448,22 +475,28 @@ impl OpenCell {
             let post_warm: Option<Vec<(Arc<CachedExtent>, u64, u64)>> = {
                 let mut dax_guard = self.window.dax.lock(&self.halt)?;
                 let dax = dax_guard.as_mut().ok_or(Errno::ENOSYS)?;
+                // Recheck reader-pin liveness under the DAX lock after async lookup/warming
+                // before publishing any mappings (review 1478 #6351).
+                self.check_live()?;
                 // Each extent held still, as of the window's lock, as `MAP`'s is (board 14723):
                 // the first freed since it was looked up fails there, as its lookup would have.
-                let looked_up = failed.map_or(mappings.len(), |(at, _)| at);
+                let mut kept_mappings = failed.map_or(mappings.len(), |(at, _)| at);
                 let mut kept = pieces.len();
-                for (at, mapping) in mappings[..looked_up].iter().enumerate() {
+                for (at, mapping) in mappings[..kept_mappings].iter().enumerate() {
                     if let MappingContents::Extent { extent, .. } = mapping.contents
                         && let Err(errno) = self.held_sealed(extent)
                     {
                         failed = Some((at, errno));
+                        kept_mappings = if atomic { 0 } else { at };
                         kept = if atomic { 0 } else { starts[at] };
                         break;
                     }
                 }
                 if atomic && failed.is_some() {
+                    kept_mappings = 0;
                     kept = 0;
                 }
+                starts.truncate(kept_mappings);
                 pieces.truncate(kept);
                 piece_extents.retain(|(idx, _, _, _, _)| *idx < kept);
                 // If `warm` is requested and any kept piece was promoted right before acquiring
@@ -490,12 +523,30 @@ impl OpenCell {
                             }
                         }
                     }
-                    if !pieces.is_empty() {
+                    let applied_mappings = if !pieces.is_empty() {
                         match private {
-                            crate::dax::Private::End => dax.map_many(&pieces),
-                            crate::dax::Private::Keep => dax.map_many_keeping_private(&pieces),
+                            crate::dax::Private::End => {
+                                match dax.map_many_grouped(&pieces, &starts) {
+                                    Ok(()) => kept_mappings,
+                                    Err((fail_at, errno)) => {
+                                        failed = Some((fail_at, errno));
+                                        fail_at
+                                    }
+                                }
+                            }
+                            crate::dax::Private::Keep => {
+                                match dax.map_many_keeping_private(&pieces) {
+                                    Ok(()) => kept_mappings,
+                                    Err(errno) => {
+                                        failed = Some((0, errno));
+                                        0
+                                    }
+                                }
+                            }
                         }
-                    }
+                    } else {
+                        kept_mappings
+                    };
                     // If any kept piece's source was promoted concurrently after `promoted_to()`
                     // above and after the promoter snapshotted `from.windows()`, rebind
                     // immediately under the window lock so no stale tenant source stays installed
@@ -504,7 +555,10 @@ impl OpenCell {
                     // before returning (hotbed review 414 #2554).
                     let mut rebound: Option<std::collections::BTreeSet<usize>> = None;
                     let mut post_warm: Vec<(Arc<CachedExtent>, u64, u64)> = Vec::new();
-                    for (_, _, cached, offset, within) in &piece_extents {
+                    for (_, at, cached, offset, within) in &piece_extents {
+                        if *at >= applied_mappings {
+                            continue;
+                        }
                         if let Some(promoted) = cached.promoted_to() {
                             if rebound
                                 .get_or_insert_with(std::collections::BTreeSet::new)
@@ -573,6 +627,7 @@ impl OpenCell {
     /// Maps zeros, read-only, at `len` bytes of the DAX window at `window_offset`, as a mapping a
     /// snapshot recorded did ([`MappingContents::Zeros`]).
     pub fn map_zeros_at(&self, window_offset: u64, len: u64) -> Result<()> {
+        self.check_live()?;
         self.window.map_zeros_at(&self.halt, window_offset, len)
     }
 
@@ -595,6 +650,7 @@ impl OpenCell {
     /// window, none. cladefs: a VM process with private pages, which no mapping names the bytes
     /// of, asks for none, as it refuses its snapshot then (TASK-203, doc-26).
     pub fn window_mappings(&self) -> Result<Vec<WindowMapping>> {
+        self.check_live()?;
         self.window.mappings(&self.halt)
     }
 

@@ -1,0 +1,4 @@
+BlockTaker {
+    format: 42,
+    taker: 136,
+}

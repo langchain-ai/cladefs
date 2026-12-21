@@ -48,11 +48,11 @@ macro_rules! failpoint {
 // are not (the dev and sim profiles have them). Here, as this is the lowest of the crates with
 // failpoints, which every other with them depends on. A package's examples build with its
 // dev-dependencies, and cladefs's own turn its failpoints on: cladefs's examples were measured with
-// them, until they were cladefs-examples' (TASK-320; local_cell's audit is TASK-303).
+// them, until they were cladefs_examples' (TASK-320; local_cell's audit is TASK-303).
 const _: () = assert!(
     cfg!(debug_assertions) || !fail::has_failpoints(),
     "the fail crate's failpoints in a release build, which measures with them: build cladefs's \
-     examples as cladefs-examples' (`-p cladefs-examples`), a package alone (`-p PACKAGE`), not across \
+     examples as cladefs_examples' (`-p cladefs_examples`), a package alone (`-p PACKAGE`), not across \
      the workspace, and a daemon with failpoints in the sim profile (`--profile sim`) (TASK-320)"
 );
 #[cfg(all(feature = "testing", not(debug_assertions)))]
@@ -74,6 +74,8 @@ pub mod buggify;
 pub mod cache;
 pub mod cell;
 pub mod checkpoint;
+#[cfg(feature = "full")]
+pub mod cleanup;
 #[cfg(feature = "full")]
 pub mod client;
 #[cfg(feature = "full")]
@@ -110,7 +112,10 @@ pub mod host;
 pub mod host_disk;
 pub mod metadata;
 pub mod reader_pin;
+pub mod refs;
 pub mod states;
+#[cfg(feature = "full")]
+pub mod upgrade;
 #[cfg(feature = "full")]
 pub mod wal_loss;
 #[cfg(target_arch = "wasm32")]
@@ -175,27 +180,6 @@ pub mod lifecycle;
 pub mod local;
 #[cfg(feature = "full")]
 pub mod lru;
-#[cfg(feature = "full")]
-pub mod migrate;
-#[cfg(feature = "full")]
-pub mod mirror;
-#[cfg(not(feature = "full"))]
-pub mod mirror {
-    //! Minimal mirror trait for `Bucket::mirrors` in keyless single-bucket GC builds.
-    use crate::Error;
-    use crate::bucket::{BucketFuture, BucketSend, BucketSync, Refused};
-    use crate::layout::CellId;
-
-    pub trait Here: BucketSend + BucketSync {
-        fn marked(&self, parent: CellId, at: u64) -> BucketFuture<'_, Result<bool, Error>>;
-        fn create<'a>(
-            &'a self,
-            key: &'a str,
-            bytes: Vec<u8>,
-        ) -> BucketFuture<'a, Result<(), Refused>>;
-        fn retire<'a>(&'a self, keys: &'a [&'a str]) -> BucketFuture<'a, Result<usize, Refused>>;
-    }
-}
 pub mod object;
 #[cfg(feature = "full")]
 pub mod object_bucket;
@@ -205,8 +189,6 @@ pub mod passed;
 pub mod peer;
 pub mod record;
 pub mod recovery;
-#[cfg(feature = "full")]
-pub mod routed;
 #[cfg(all(feature = "full", any(test, feature = "testing")))]
 #[cfg(not(madsim))]
 pub mod s3_server;
@@ -214,8 +196,6 @@ pub mod s3_server;
 pub mod sweep;
 #[cfg(feature = "full")]
 pub mod trace;
-#[cfg(feature = "full")]
-pub mod waits;
 #[cfg(feature = "full")]
 pub mod wal;
 #[cfg(feature = "full")]
@@ -359,31 +339,6 @@ pub enum Error {
     /// rejected a requested ratchet update (doc-28).
     #[error(transparent)]
     Gates(#[from] formats::GateError),
-    /// cladefs: a bucket to add is a bucket already, of this number ([`identity::add`],
-    /// TASK-633.9).
-    #[error("the bucket is bucket {0} already")]
-    Formatted(u16),
-    /// cladefs: buckets are added to the root bucket alone, not to this one, of this number
-    /// ([`identity::add`]).
-    #[error("bucket {0} is not the root bucket, which adds buckets")]
-    NotRoot(u16),
-    /// cladefs: every bucket number is given ([`identity::add`]).
-    #[error("every bucket number is given")]
-    NoNumbers,
-    /// cladefs: a bucket to add whose format gates are ahead of the root's ([`identity::add`],
-    /// board 16149): a daemon of a newer build booted on it before its addition, writing its own.
-    #[error(
-        "the bucket's format gates (storage {}, fxfs {}) are ahead of the root bucket's (storage \
-         {}, fxfs {}): a daemon of a newer build used it before its addition; raise the root's \
-         with `cladefsctl ratchet ROOT_URL` once every host runs that build, or add a bucket no \
-         daemon used",
-        ours.storage, ours.removed_fxfs, root.storage, root.removed_fxfs
-    )]
-    AheadOfRoot { ours: formats::Gates, root: formats::Gates },
-    /// cladefs: no registry of buckets this host reads records the bucket of this number
-    /// (TASK-633.3).
-    #[error("no bucket {0} is recorded")]
-    NoBucket(u16),
     /// cladefs: the bucket the registry records as this number's is another: of the number found
     /// in its identity, or none (TASK-633.3).
     #[error("the bucket recorded as bucket {number} is {}", match found {
@@ -428,7 +383,7 @@ impl From<extent_frame::Error> for Error {
 macro_rules! rules {
     ($($(#[$doc:meta])* $name:ident,)*) => {
         /// The rules doc-7's protocol relies on. The simulation turns each off by name,
-        /// and the corresponding TLA+ mutation removes it (doc-7, Testing).
+        /// and the corresponding Stateright mutation in `crates/spec_models` removes it (doc-7, Testing).
         #[derive(Clone, Copy, Debug)]
         pub struct Rules {
             $($(#[$doc])* pub $name: bool,)*
@@ -455,80 +410,80 @@ rules! {
     /// the condition that the head is its own taking still ([`head::swap`]): written whatever is
     /// there, a writer taken over writes the head over its successor's, whose acknowledged commits
     /// it then names not (TASK-407).
-    /// TLA+: `specs/bucket/mutations/NoHeadSwap.cfg`.
+    /// Spec: `bucket/NoHeadSwap` (`crates/spec_models/src/bucket.rs`).
     head_swap,
     /// A segment's and a checkpoint's key names its writer's epoch ([`layout::segment`],
     /// [`layout::checkpoint`]): without it, two writers' segments of one number land at one key,
     /// the later over the earlier, which a head may name (TASK-407).
-    /// TLA+: `specs/bucket/mutations/NoEpochKeys.cfg`.
+    /// Spec: `bucket/NoEpochKeys` (`crates/spec_models/src/bucket.rs`).
     epoch_keys,
     /// The collector keeps, of a live cell's objects its head does not name, those of the head's
     /// epoch it may yet name: segments and extents of their own at or past its end, checkpoints
     /// newer than its own; it deletes the rest, of epochs no swap of whose can succeed (TASK-407).
-    /// TLA+: `specs/bucket/mutations/NoCollectorEpochs.cfg`.
+    /// Spec: `bucket/NoCollectorEpochs` (`crates/spec_models/src/bucket.rs`).
     collector_epochs,
     /// A writer mints extents from its epoch's range of sequence numbers, having checked, after
     /// recovering the cell, that the head is still its taking.
-    /// TLA+: `specs/bucket/mutations/NoEpochSequences.cfg`.
+    /// Spec: `bucket/NoEpochSequences` (`crates/spec_models/src/bucket.rs`).
     epoch_sequences,
     /// The collector lists objects before it reads what cells need.
-    /// TLA+: `specs/bucket/mutations/NoCandidatesFirst.cfg`.
+    /// Spec: `bucket/NoCandidatesFirst` (`crates/spec_models/src/bucket.rs`).
     candidates_first,
     /// A writer takes a cell's head only with a fencing token as high as the head's.
-    /// TLA+: `specs/bucket/mutations/NoTokens.cfg`.
+    /// Spec: `bucket/NoTokens` (`crates/spec_models/src/bucket.rs`).
     tokens,
     /// A cell is deleted only with a fencing token as high as its head's (TASK-45.1).
-    /// TLA+: `specs/bucket/mutations/NoDeleteTokens.cfg`.
+    /// Spec: `bucket/NoDeleteTokens` (`crates/spec_models/src/bucket.rs`).
     delete_tokens,
     /// A fork of a version reads its cell's head after it creates its own record: a version
     /// dropped before that fails it, its pass of the collector not having seen the child.
-    /// TLA+: `specs/bucket/mutations/NoForksCheckVersions.cfg`.
+    /// Spec: `bucket/NoForksCheckVersions` (`crates/spec_models/src/bucket.rs`).
     forks_check_versions,
     /// A fork of a version's record says it is being made until that read found the version named,
     /// so that what never was made holds up no pass of the collector, whatever it names.
-    /// TLA+: `specs/bucket/mutations/NoForksPending.cfg`.
+    /// Spec: `bucket/NoForksPending` (`crates/spec_models/src/bucket.rs`).
     forks_pending,
     /// The collector gives up on the forks being made of versions dropped.
-    /// TLA+: `specs/bucket/mutations/NoCollectorAbandons.cfg`.
+    /// Spec: `bucket/NoCollectorAbandons` (`crates/spec_models/src/bucket.rs`).
     collector_abandons,
     /// A host's write-ahead log is put after the cell's end only if the cell's last commit is
     /// one of the log's or the one it started from: otherwise another writer's commits came after
     /// what the log holds, and it diverged (doc-14, Opening a cell).
-    /// TLA+: `specs/bucket/mutations/NoWalFollows.cfg`.
+    /// Spec: `bucket/NoWalFollows` (`crates/spec_models/src/bucket.rs`).
     wal_follows,
     /// cladefs: a fork of a cell to a child in another cell, a writable fork or a version's clone,
     /// has a reference under the parent's cell ([`layout::reference`]), for which that cell's
     /// passes keep the parent's state at the origin: a pass lists nothing of the child's cell, and,
-    /// the parent deleted, would delete what the child inherits (TASK-395.3). TLA+:
-    /// `specs/bucket/mutations/NoReferences.cfg`.
+    /// the parent deleted, would delete what the child inherits (TASK-395.3). Spec:
+    /// `bucket/NoReferences` (`crates/spec_models/src/bucket.rs`).
     references,
     /// A version's clone writes its reference before it reads its cell's head (and after its own
     /// record, [`Rules::clones_record_first`]), whatever its cell, its origin's own too
     /// ([`lifecycle::fork_version`]): one that read the version named then wrote it before the
     /// version's drop, which a pass reading the version dropped read after.
-    /// TLA+: `specs/bucket/mutations/NoForksReferFirst.cfg`.
+    /// Spec: `bucket/NoForksReferFirst` (`crates/spec_models/src/bucket.rs`).
     clones_refer_first,
     /// A reference is retired, by a pass over its child's cell, only once that cell holds no live
     /// cell and no reference of its own: the child's forks inherit what it inherited, kept by its
     /// reference (TASK-395.4).
-    /// TLA+: `specs/bucket/mutations/NoReferencesHeld.cfg`.
+    /// Spec: `bucket/NoReferencesHeld` (`crates/spec_models/src/bucket.rs`).
     references_held,
     /// A pass lists its cell's references after it read the states, as it lists the records
     /// again, not with its candidates: listed then, it misses a clone's of a version a checkpoint
     /// of the version's cell dropped since (TASK-395.4).
-    /// TLA+: `specs/bucket/mutations/NoReferencesRelisted.cfg`.
+    /// Spec: `bucket/NoReferencesRelisted` (`crates/spec_models/src/bucket.rs`).
     references_relisted,
     /// A pass keeps, of the parent's state at a referenced origin, what recovering it reads,
     /// not only the objects holding its extents: a child with no checkpoint of its own recovers
     /// through it (TASK-395.4).
-    /// TLA+: `specs/bucket/mutations/NoForkPointsKept.cfg`.
+    /// Spec: `bucket/NoForkPointsKept` (`crates/spec_models/src/bucket.rs`).
     origins_kept,
     /// A version's clone creates its record, saying it is being made, before its reference
     /// ([`lifecycle::fork_version`]): a reference then always has a record naming its origin, by
     /// which its child's cell's pass retires it, the clone's host dying or not; and a clone refused
     /// by a record there writes none. The other way round, a host dying between the two leaves a
-    /// reference no record names, which no pass retires (TASK-395.10). TLA+:
-    /// `specs/bucket/mutations/NoForksRecordFirst.cfg`.
+    /// reference no record names, which no pass retires (TASK-395.10). Spec:
+    /// `bucket/NoForksRecordFirst` (`crates/spec_models/src/bucket.rs`).
     clones_record_first,
     /// A reference retired, or taken back, is marked first ([`layout::retired`]), the mark kept for
     /// good under the parent's cell, and a pass over that cell deletes the references it lists
@@ -536,70 +491,70 @@ rules! {
     /// after, which no record names and no recorder looks at again (TASK-395.13), or which the
     /// child's cell's passes, skipping that cell, dead and unchanged, never retire again
     /// (TASK-395.14). Its write changes the parent's cell's listing, whose next pass finds it.
-    /// TLA+: `specs/bucket/mutations/NoRetirementsMarked.cfg`.
+    /// Spec: `bucket/NoRetirementsMarked` (`crates/spec_models/src/bucket.rs`).
     retirements_marked,
     /// cladefs: a pass keeps, for each version a live cell's head names, the cell's whole state
     /// at it and what recovering it reads, as for an origin (doc-18, TASK-476). Without it, as a
     /// test shows it needed, a checkpoint since covers the version's segments, which the pass
     /// deletes, and the version recovers not.
-    /// TLA+: `specs/bucket/mutations/NoVersionsKept.cfg`.
+    /// Spec: `bucket/NoVersionsKept` (`crates/spec_models/src/bucket.rs`).
     versions_kept,
     /// cladefs: a takeover's swap of a cell's head names the versions it named
     /// ([`head::take_from`]), as it names its segments. Without it, as a test shows it needed, they
     /// are gone though no writer dropped them.
-    /// TLA+: `specs/bucket/mutations/NoVersionsCarried.cfg`.
+    /// Spec: `bucket/NoVersionsCarried` (`crates/spec_models/src/bucket.rs`).
     versions_carried,
     /// cladefs: a writer's head names a version only with the segment cutting it, as its
     /// acknowledgement names that segment ([`writer::Writer::acknowledge`]). Without it, as a test
     /// shows it needed, an acknowledgement names every version taken, those of segments it doesn't
     /// name among them, at a segment the head does not hold.
-    /// TLA+: `specs/bucket/mutations/NoVersionsAcked.cfg`.
+    /// Spec: `bucket/NoVersionsAcked` (`crates/spec_models/src/bucket.rs`).
     versions_acked,
     /// cladefs: the segments an acknowledgement names are fixed before its GET of the record is
     /// sent ([`writer::Writer::acknowledge`], doc-33): without it, a segment landing between the
     /// GET and its answer, after a take froze the cell, is told uploaded, and lost.
-    /// TLA+: `specs/bucket/mutations/NoPrefixBeforeGet.cfg`.
+    /// Spec: `bucket/NoPrefixBeforeGet` (`crates/spec_models/src/bucket.rs`).
     prefix_before_get,
     /// cladefs: a reader acting on a cell's states (a fork authorising a child, a pass deleting)
     /// does so only with no take mid-way, the record's epoch the newest state's
     /// ([`layout::Head::trusted`], [`states::trusted`], doc-33): without it, a late state of the
     /// epoch taken over (a share never counted) is acted on, newer than what its taker carries.
-    /// TLA+: `specs/bucket/mutations/NoStatesTrusted.cfg`.
+    /// Spec: `bucket/NoStatesTrusted` (`crates/spec_models/src/bucket.rs`).
     states_trusted,
     /// cladefs: a trusted read reads the record again after the states, and starts again if it
     /// changed ([`states::trusted`], doc-33): without it, a take landing between the record and the
     /// states, then a late state of the epoch taken over, is read as the cell's. A pass that read
     /// a cell's head of 38 gives up on it if the head it recovers from, read again, is a record of
     /// 39 (`recovery::recover_keys`, review 909 #5328): the conversion is such a take.
-    /// TLA+: `specs/bucket/mutations/NoCollectorReread.cfg`.
+    /// Spec: `bucket/NoCollectorReread` (`crates/spec_models/src/bucket.rs`).
     collector_reread,
     /// cladefs: a trusted read's second read of the record is sent once the listing that placed
     /// the newest state returned, beside that state's read ([`states::trusted`], doc-33, board
     /// 16633): without it, the record read again before the listing, a take landing between the
     /// two, then a late state of the epoch taken over, is read as the cell's.
-    /// TLA+: `specs/bucket/mutations/NoRereadAfterListing.cfg`.
+    /// Spec: `bucket/NoRereadAfterListing` (`crates/spec_models/src/bucket.rs`).
     reread_after_listing,
     /// cladefs: a take's walk of the epoch it goes on from stops at its first segment missing
     /// ([`states::freeze`], doc-33): a segment past a gap was never acknowledged, its GET needing
     /// the gap's segment returned first. Without it, the take counts what lies past the gap.
-    /// TLA+: `specs/bucket/mutations/NoContiguousPrefix.cfg`.
+    /// Spec: `bucket/NoContiguousPrefix` (`crates/spec_models/src/bucket.rs`).
     contiguous_prefix,
     /// cladefs: a state names the versions dropped whose cutting segments its `end` does not cover
     /// ([`layout::EpochState::dropped`], doc-33): without it, a taker counting those segments past
     /// `end` brings a version dropped, and told so, back from their footers.
-    /// TLA+: `specs/bucket/mutations/NoDroppedNamed.cfg`.
+    /// Spec: `bucket/NoDroppedNamed` (`crates/spec_models/src/bucket.rs`).
     dropped_named,
     /// cladefs: a trusted reader takes a live cell's progress to its newest state's end, never
     /// through segments landed past it ([`states::trusted`], doc-33): one landed there, not
     /// acknowledged, relocating an extent, would otherwise make a pass delete what the writer's
     /// state still reads.
-    /// TLA+: `specs/bucket/mutations/NoCollectorToStateEnd.cfg`.
+    /// Spec: `bucket/NoCollectorToStateEnd` (`crates/spec_models/src/bucket.rs`).
     collector_to_state_end,
     /// cladefs: a cell made off the bucket path uploads nothing before its record is made
     /// (doc-33, Cells made off the bucket path; board 16305): without it, a host lost before the
     /// record leaves objects no record names, which a pass deletes from under a later maker.
     /// Nothing makes a cell off the bucket path yet: board 16305's local makes read it.
-    /// TLA+: `specs/bucket/mutations/NoRecordBeforeUpload.cfg`.
+    /// Spec: `bucket/NoRecordBeforeUpload` (`crates/spec_models/src/bucket.rs`).
     record_before_upload,
     /// cladefs: nothing of a cell's is cleaned up while a take of it is mid-way, the record's epoch
     /// past the newest state's (doc-33, `statesTrusted` for cold GC): a superseded taker's state,
@@ -607,43 +562,42 @@ rules! {
     /// The collector's pass, which `states_trusted` stops whole mid-take, keeps the cell's extents
     /// of their own by this rule alone where that one is off.
     trusted_cleanup,
-    /// cladefs: a writer that opened lazily acknowledges nothing before its first state counts:
-    /// its first acknowledgement's GET is sent only once that state's PUT returned, and counts it
-    /// with the prefix ([`writer::Open::Lazy`], doc-33 Take step 5): without it, a lazy writer
-    /// acknowledges with no state of its epoch, and a taker after it goes on from the epoch before,
-    /// past the end this one froze and built on.
-    /// TLA+: `specs/bucket/mutations/NoStateBeforeAck.cfg`.
-    state_before_ack,
-    /// cladefs: only a taker whose host's WAL holds nothing of the cell opens lazily; one holding
-    /// some (it wrote the cell before) opens eagerly, as its open acknowledges and trims that WAL's
-    /// prefix the cell holds (doc-33 Take step 5): without it, a late state of the epoch before is
-    /// the newest, and a taker going on from it lacks those commits, told uploaded.
-    /// TLA+: `specs/bucket/mutations/NoWalAcksAfterState.cfg`.
-    wal_acks_after_state,
     /// cladefs (board 16717): `head::take` refuses takeover from a host not holding `<C>head.wal`
     /// unless `force_drop_wal` is set.
-    /// TLA+: `specs/wal/mutations/NoRefuseForeignWal.cfg`.
+    /// Spec: `wal/NoRefuseForeignWal` (`crates/spec_models/src/wal.rs`).
     wal_refuse_foreign,
     /// cladefs (board 16717): same-WAL `head::take` preserves `<C>head.wal` until replayed commits
     /// are acknowledged in cold storage.
-    /// TLA+: `specs/wal/mutations/NoPreserveWalOnTake.cfg`.
+    /// Spec: `wal/NoPreserveWalOnTake` (`crates/spec_models/src/wal.rs`).
     wal_preserve_on_take,
     /// cladefs (board 16717): `Fsync::Wal` CAS-attaches `<C>head.wal = Some(wal_id)` before
     /// acknowledging the commit to the guest.
-    /// TLA+: `specs/wal/mutations/NoCasBeforeAck.cfg`.
+    /// Spec: `wal/NoCasBeforeAck` (`crates/spec_models/src/wal.rs`).
     wal_cas_before_ack,
     /// cladefs (board 16717): `VolumeHeadAttachment::detach_if_caught_up` never clears `<C>head.wal`
     /// while an `Fsync::Wal` commit barrier is in flight.
-    /// TLA+: `specs/wal/mutations/NoDetachWaitsInFlight.cfg`.
+    /// Spec: `wal/NoDetachWaitsInFlight` (`crates/spec_models/src/wal.rs`).
     wal_detach_waits_in_flight,
     /// cladefs (board 17310): pre-upload coalescing never uploads a segment with punched dead runs
     /// (`local-punch`) without covering its freeing commit `punched_through_commit`.
-    /// TLA+: `specs/wal/mutations/NoCoalesceCoversPunched.cfg`.
+    /// Spec: `wal/NoCoalesceCoversPunched` (`crates/spec_models/src/wal.rs`).
     wal_coalesce_covers_punched,
     /// cladefs (board 17308): `DropCell` refuses to remove a local cell directory while
     /// `wal-attached` indicates un-uploaded durable WAL commits on this volume.
-    /// TLA+: `specs/wal/mutations/NoKeepDirWhileAttached.cfg`.
+    /// Spec: `wal/NoKeepDirWhileAttached` (`crates/spec_models/src/wal.rs`).
     wal_drop_refuses_attached,
+    /// cladefs (board 18874): inline writer cleanup decides only from a state that has been both
+    /// written and counted by a `states::count` GET of the taking record.
+    /// Spec: `bucket/NoWriterCounts` (`crates/spec_models/src/bucket.rs`).
+    writer_counts,
+    /// cladefs (board 18874): inline writer cleanup lists `<C>refs/` after the state it decides by
+    /// is written and counted, never before.
+    /// Spec: `bucket/NoWriterListsAfter` (`crates/spec_models/src/bucket.rs`).
+    writer_lists_after,
+    /// cladefs (board 18874): inline writer cleanup keeps what recovering the head and each kept
+    /// origin reads (`touched`), not only the objects holding their extents (`named`).
+    /// Spec: `bucket/NoWriterKeepsRecovery` (`crates/spec_models/src/bucket.rs`).
+    writer_keeps_recovery,
 }
 
 /// The rules the protocol keeps: all of them (cladefs: public, as `local_cell` keeps one too).

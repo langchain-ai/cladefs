@@ -244,14 +244,26 @@ unsafe fn grant_with(
     say_on_stderr();
     // SAFETY: as the caller promises.
     let (socket, cell) = unsafe { (text(socket), text(cell)) };
-    let (Some(socket), Some(cell)) = (socket, cell) else { return libc::EINVAL };
-    let Ok(cell) = cell.parse::<cladefs::CellId>() else { return libc::EINVAL };
+    let (Some(socket), Some(cell_str)) = (socket, cell) else { return libc::EINVAL };
     if name.is_null() || len < NAME_BYTES {
         return libc::ERANGE;
     }
     let granted = match read_only {
-        true => CELLS.grant_read_only(std::path::Path::new(socket), cell),
-        false => CELLS.grant(std::path::Path::new(socket), cell),
+        true => {
+            let Some((cell_part, ver_part)) = cell_str.rsplit_once('@') else {
+                return libc::EINVAL;
+            };
+            let Ok(cell) = cell_part.parse::<cladefs::CellId>() else { return libc::EINVAL };
+            let Ok(version) = ver_part.parse::<u64>() else { return libc::EINVAL };
+            if version == 0 {
+                return libc::EINVAL;
+            }
+            CELLS.grant_read_only(std::path::Path::new(socket), cell, version)
+        }
+        false => {
+            let Ok(cell) = cell_str.parse::<cladefs::CellId>() else { return libc::EINVAL };
+            CELLS.grant(std::path::Path::new(socket), cell)
+        }
     };
     match granted {
         Ok(granted) => {
@@ -263,7 +275,7 @@ unsafe fn grant_with(
             0
         }
         Err(error) => {
-            log::error!("sqlite_cladefs: granting cell {cell}: {error:#}");
+            log::error!("sqlite_cladefs: granting cell {cell_str}: {error:#}");
             libc::EIO
         }
     }

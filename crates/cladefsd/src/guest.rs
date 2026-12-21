@@ -14,13 +14,13 @@ use crate::codec::{Data, Forked, Opened, Opening, ReadInto, Request, Told};
 use crate::wire::{AsyncReceiver, AsyncSender, Header, Message, REPLY};
 use bucket_cell::cell::Kind;
 use cladefs_core::{Commit, Errno, ExtentId, WriteBarriers};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// The replies a guest waits for, by the IDs of their requests; none once its connection went.
-type Waiting = Arc<Mutex<Option<HashMap<u64, futures::channel::oneshot::Sender<Message>>>>>;
+type Waiting = Arc<Mutex<Option<BTreeMap<u64, futures::channel::oneshot::Sender<Message>>>>>;
 
 /// A simulated guest's connection to its host's daemon (see the module's docs).
 pub struct Guest {
@@ -37,10 +37,10 @@ impl Guest {
 
     /// The simulated counterpart of a granted VM socket. Use the real
     /// tenant, including its disk allotment and its own arena.
-    pub fn connect_tenant(daemon: &Arc<Daemon>, id: u64) -> Result<Self, Errno> {
+    pub async fn connect_tenant(daemon: &Arc<Daemon>, id: u64) -> Result<Self, Errno> {
         crate::grants::check_tenant(id)?;
         let pool = daemon.disk_pool().ok_or(Errno::EINVAL)?;
-        let mut dirs = pool.ensure_tenant_dirs(id)?;
+        let mut dirs = pool.ensure_tenant_dirs(id).await?;
         dirs.sort();
         let tenant = match crate::memory::alive_on(daemon, id, &dirs) {
             Some(tenant) => tenant,
@@ -59,7 +59,7 @@ impl Guest {
         let sender =
             Arc::new(AsyncSender::new(stream.try_clone().map_err(failed)?).map_err(failed)?);
         let receiver = AsyncReceiver::new(stream).map_err(failed)?;
-        let waiting: Waiting = Arc::new(Mutex::new(Some(HashMap::new())));
+        let waiting: Waiting = Arc::new(Mutex::new(Some(BTreeMap::new())));
         drop(tokio::spawn(receive(receiver, sender.clone(), waiting.clone())));
         Ok(Self { sender, next: AtomicU64::new(1), waiting })
     }
@@ -141,13 +141,14 @@ impl Guest {
         self.opening(Path::new(&cell.to_string()), Opening::ExistingSqlite).await
     }
 
-    /// Opens an existing SQLite cell `cell` strictly read-only at its latest uploaded bucket state
-    /// without placing it or modifying its head (`Opening::ReadOnlySqlite`, board 16957).
-    pub async fn open_sqlite_cell_read_only(
+    /// Opens an uploaded immutable SQLite version strictly read-only without placing its cell
+    /// (`Opening::SqliteVersion`).
+    pub async fn open_sqlite_version(
         &self,
         cell: cladefs_core::CellId,
+        version: u64,
     ) -> Result<u64, Errno> {
-        self.opening(Path::new(&cell.to_string()), Opening::ReadOnlySqlite).await
+        self.opening(Path::new(&cell.to_string()), Opening::SqliteVersion(version)).await
     }
 
     /// Creates and opens a new managed cell for `tenant` with `capacity` bytes on a daemon-chosen

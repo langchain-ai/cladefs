@@ -412,41 +412,38 @@ fn fuzz_small_objects() {
         let Some((&which, bytes)) = input.split_first() else { return };
         let cell = CellId { tenant: 1, id: (2 << 48) | 5 };
         // Fuzz target: malformed metadata objects are expected to return Err cleanly.
-        match which % 13 {
+        match which % 12 {
             0 => {
-                let _ = layout::Head::decode(cell, bytes);
-            }
-            1 => {
                 let _ = layout::Reference::decode(bytes);
             }
-            2 => {
+            1 => {
                 let _ = layout::Mirror::decode(bytes);
             }
-            3 => {
+            2 => {
                 let _ = layout::Retired::decode(bytes);
             }
-            4 => {
+            3 => {
                 let _ = bucket_cell::passed::CollectorLease::decode(cell, bytes);
             }
-            5 => {
+            4 => {
                 let _ = bucket_cell::identity::parse(bytes);
             }
-            6 => {
+            5 => {
                 let _ = bucket_cell::events::decode(bytes);
             }
-            7 => {
+            6 => {
                 let _ = layout::Record::decode(cell, bytes);
             }
-            8 => {
+            7 => {
                 let _ = layout::EpochState::decode(cell, 5, 0, bytes);
             }
-            9 => {
+            8 => {
                 let _ = bucket_cell::identity::parse_registry(bytes);
             }
-            10 => {
+            9 => {
                 let _ = layout::decode_segment_footer(bytes);
             }
-            11 => {
+            10 => {
                 let _ = layout::decode_own_extent_footer(bytes);
             }
             _ => {

@@ -2,14 +2,14 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! Compiles cladefs's `.proto` files (`crates/cladefs/proto`) with `protox` + `madsim-tonic-build`
+//! Compiles cladefs's `.proto` files (`crates/cladefs_proto/proto`) with `protox` + `madsim-tonic-build`
 //! and emits `grpc_services.rs` for `cladefsd::grpc`.
 
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR")?);
-    let proto_root = manifest_dir.join("../cladefs/proto");
+    let proto_root = manifest_dir.join("proto");
     let rel_protos = [
         "cladefs/cladefsd/v1/cladefsd.proto",
         "cladefs/peer/v1/peer.proto",

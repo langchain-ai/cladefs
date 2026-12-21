@@ -106,6 +106,29 @@ pub enum Request<'a> {
         dax_window_size: u64,
         listener: Area<'a>,
     },
+    /// [`BLOCK_ATTACH`]: attaches the connection's cell as a daemon-managed block image.
+    BlockAttach,
+    /// [`BLOCK_FAULT`]: maps and warms `offset..offset + len` into the DAX window (returning a
+    /// per-unit zero bitmask), or reads raw bytes into the reply when `read` (`BLOCK_FAULT_READ`).
+    BlockFault { offset: u64, len: u64, read: bool },
+    /// [`BLOCK_COMMIT`]: commits dirty byte runs and optional resize to the attached block image.
+    BlockCommit {
+        runs: Cow<'a, [BlockRun]>,
+        data: Data<'a>,
+        size: Option<u64>,
+        sync: bool,
+        uploaded: bool,
+        more: bool,
+    },
+    /// [`BLOCK_DISCARD`]: discards whole blocks `offset..offset + len` on the attached block image.
+    BlockDiscard { offset: u64, len: u64 },
+}
+
+/// One dirty byte range carried by [`Request::BlockCommit`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockRun {
+    pub offset: u64,
+    pub len: u64,
 }
 
 /// How an [`OPEN`] opens its cell.
@@ -116,13 +139,11 @@ pub enum Opening {
     /// To write, if it exists and is a SQLite cell ([`OPEN_SQLITE`] alone, board 16904): `EINVAL`
     /// if it is of another kind, which a SQLite VFS would read as a database.
     ExistingSqlite,
-    /// Strictly read-only at the cell's latest uploaded bucket state ([`OPEN_SQLITE`] |
-    /// [`OPEN_READ_ONLY`], board 16957): requires no placement or fencing token, writes nothing to
-    /// the cell's head, and refuses non-SQLite cells (`EINVAL`).
-    ReadOnlySqlite,
-    /// An existing disk for reading, including any locally committed data.
-    ReadOnlyDisk,
-    /// An uploaded disk version, strictly read-only.
+    /// An uploaded SQLite version, strictly read-only (`OPEN_SQLITE | OPEN_READ_ONLY` with a
+    /// non-zero `cell_version`).
+    SqliteVersion(u64),
+    /// An uploaded disk version, strictly read-only (`OPEN_DISK | OPEN_READ_ONLY` with a non-zero
+    /// `cell_version`).
     DiskVersion(u64),
     /// To write, created with this many bytes of capacity if it doesn't exist ([`OPEN_CREATE`]),
     /// a new cell of this kind ([`OPEN_SQLITE`], TASK-364).
@@ -251,7 +272,16 @@ fn known_flags(kind: u32) -> Result<u32, Errno> {
         GUEST_STREAM => {
             GUEST_STREAM_UNSAFE | GUEST_STREAM_DISK | GUEST_STREAM_FROZEN | GUEST_STREAM_NO_RESTORE
         }
-        FREE | UNMAP | ROOT | INFO | LIVE_SINCE | RESIZED | TRANSFER => 0,
+        BLOCK_FAULT => BLOCK_FAULT_READ,
+        BLOCK_COMMIT => {
+            BLOCK_COMMIT_SYNC
+                | BLOCK_COMMIT_UPLOADED
+                | BLOCK_COMMIT_RESIZE
+                | BLOCK_COMMIT_TRANSFER
+                | BLOCK_COMMIT_MORE
+        }
+        FREE | UNMAP | ROOT | INFO | LIVE_SINCE | RESIZED | TRANSFER | BLOCK_ATTACH
+        | BLOCK_DISCARD => 0,
         _ => return Err(Errno::EINVAL),
     })
 }
@@ -292,7 +322,49 @@ impl<'a> Request<'a> {
             Request::Transfer { .. } => TRANSFER,
             Request::Stats { .. } => STATS,
             Request::GuestStream { .. } => GUEST_STREAM,
+            Request::BlockAttach => BLOCK_ATTACH,
+            Request::BlockFault { .. } => BLOCK_FAULT,
+            Request::BlockCommit { .. } => BLOCK_COMMIT,
+            Request::BlockDiscard { .. } => BLOCK_DISCARD,
         }
+    }
+
+    /// Whether this request mutates persistent or bucket state and must still be served after the
+    /// peer process exits (board 18707, review 1511 #6408). Kept exhaustive over [`Request`] so
+    /// new variants must be classified explicitly.
+    pub fn is_mutating(&self) -> bool {
+        match self {
+            Request::Write { .. }
+            | Request::Free { .. }
+            | Request::Commit { .. }
+            | Request::DropVersion { .. }
+            | Request::BlockCommit { .. }
+            | Request::BlockDiscard { .. } => true,
+            Request::Open { .. }
+            | Request::Read { .. }
+            | Request::Map { .. }
+            | Request::Unmap { .. }
+            | Request::Root
+            | Request::Info
+            | Request::LiveSince { .. }
+            | Request::Window { .. }
+            | Request::Fault(_)
+            | Request::Version { .. }
+            | Request::Resized { .. }
+            | Request::Mappings { .. }
+            | Request::Transfer { .. }
+            | Request::Stats { .. }
+            | Request::GuestStream { .. }
+            | Request::BlockAttach
+            | Request::BlockFault { .. } => false,
+        }
+    }
+
+    /// Header-only prefilter matching [`Request::is_mutating`], used to prune queued non-mutating
+    /// messages before decoding once the VM process is gone (board 18707, review 1511 #6408).
+    pub fn header_might_mutate(header: &Header) -> bool {
+        matches!(header.kind, WRITE | FREE | COMMIT | BLOCK_COMMIT | BLOCK_DISCARD)
+            || (header.kind == FORK && (header.flags & FORK_DROP) != 0)
     }
 
     /// The paths it names, of cells: which the daemon authorizes, all of them, before it serves
@@ -340,9 +412,6 @@ impl<'a> Request<'a> {
                     Opening::ExistingSqlite => {
                         (OPEN_SQLITE, OpenBody { version: VERSION, ..Default::default() })
                     }
-                    Opening::ReadOnlyDisk => {
-                        (OPEN_DISK, OpenBody { version: VERSION, ..Default::default() })
-                    }
                     Opening::DiskVersion(cell_version) => (
                         OPEN_DISK | OPEN_READ_ONLY,
                         OpenBody {
@@ -351,9 +420,13 @@ impl<'a> Request<'a> {
                             ..Default::default()
                         },
                     ),
-                    Opening::ReadOnlySqlite => (
+                    Opening::SqliteVersion(cell_version) => (
                         OPEN_SQLITE | OPEN_READ_ONLY,
-                        OpenBody { version: VERSION, ..Default::default() },
+                        OpenBody {
+                            version: VERSION,
+                            cell_version: *cell_version,
+                            ..Default::default()
+                        },
                     ),
                     Opening::Create(capacity, kind) => {
                         let flags = OPEN_CREATE
@@ -528,7 +601,74 @@ impl<'a> Request<'a> {
             }
             .carrying(&token[..])
             .followed_by(window.unwrap_or_default().as_bytes()),
+            Request::BlockAttach => Encoded::empty(BLOCK_ATTACH, 0),
+            Request::BlockFault { offset, len, read } => Encoded::with_body(
+                BLOCK_FAULT,
+                flag(*read, BLOCK_FAULT_READ),
+                &RangeBody { offset: *offset, len: *len },
+            ),
+            Request::BlockCommit { runs, data, size, sync, uploaded, more } => {
+                let mut flags = flag(*sync, BLOCK_COMMIT_SYNC)
+                    | flag(*uploaded, BLOCK_COMMIT_UPLOADED)
+                    | flag(size.is_some(), BLOCK_COMMIT_RESIZE)
+                    | flag(*more, BLOCK_COMMIT_MORE);
+                let run_bytes = block_runs_payload(runs);
+                match *data {
+                    Data::Inline(bytes) => {
+                        let body = BlockCommitBody {
+                            size: size.unwrap_or(0),
+                            runs: runs.len() as u32,
+                            reserved: 0,
+                            transfer_at: 0,
+                            data_len: bytes.len() as u64,
+                        };
+                        Encoded::with_body(BLOCK_COMMIT, flags, &body)
+                            .carrying(run_bytes)
+                            .followed_by(bytes)
+                    }
+                    Data::Transfer { at, len } => {
+                        flags |= BLOCK_COMMIT_TRANSFER;
+                        let body = BlockCommitBody {
+                            size: size.unwrap_or(0),
+                            runs: runs.len() as u32,
+                            reserved: 0,
+                            transfer_at: at,
+                            data_len: len,
+                        };
+                        Encoded::with_body(BLOCK_COMMIT, flags, &body).carrying(run_bytes)
+                    }
+                }
+            }
+            Request::BlockDiscard { offset, len } => {
+                Encoded::with_body(BLOCK_DISCARD, 0, &RangeBody { offset: *offset, len: *len })
+            }
         }
+    }
+
+    /// Header and run-table prefix for a streaming inline [`BLOCK_COMMIT`] whose dirty bytes are
+    /// streamed from caller buffers without gathering them into a `Vec`.
+    pub fn block_commit_inline_header(
+        runs: &[BlockRun],
+        data_len: u64,
+        size: Option<u64>,
+        sync: bool,
+        uploaded: bool,
+        more: bool,
+    ) -> (Header, Vec<u8>) {
+        let flag = |set: bool, bit: u32| if set { bit } else { 0 };
+        let flags = flag(sync, BLOCK_COMMIT_SYNC)
+            | flag(uploaded, BLOCK_COMMIT_UPLOADED)
+            | flag(size.is_some(), BLOCK_COMMIT_RESIZE)
+            | flag(more, BLOCK_COMMIT_MORE);
+        let body = BlockCommitBody {
+            size: size.unwrap_or(0),
+            runs: runs.len() as u32,
+            reserved: 0,
+            transfer_at: 0,
+            data_len,
+        };
+        let header = Header::new(BLOCK_COMMIT, 0).with_flags(flags).with_body(&body);
+        (header, block_runs_payload(runs))
     }
 
     /// The request `message` is: `EINVAL` unless it is one its kind allows; cladefs:
@@ -575,17 +715,13 @@ impl<'a> Request<'a> {
                         unused(&[capacity, cell, cell_version, tenant])?;
                         Opening::ExistingSqlite
                     }
-                    OPEN_DISK => {
-                        unused(&[capacity, cell, cell_version, tenant])?;
-                        Opening::ReadOnlyDisk
-                    }
                     flags if flags == OPEN_DISK | OPEN_READ_ONLY && cell_version != 0 => {
                         unused(&[capacity, cell, tenant])?;
                         Opening::DiskVersion(cell_version)
                     }
-                    flags if flags == OPEN_SQLITE | OPEN_READ_ONLY => {
-                        unused(&[capacity, cell, cell_version, tenant])?;
-                        Opening::ReadOnlySqlite
+                    flags if flags == OPEN_SQLITE | OPEN_READ_ONLY && cell_version != 0 => {
+                        unused(&[capacity, cell, tenant])?;
+                        Opening::SqliteVersion(cell_version)
                     }
                     OPEN_CREATE => {
                         unused(&[cell, cell_version, tenant])?;
@@ -832,6 +968,96 @@ impl<'a> Request<'a> {
                     listener,
                 }
             }
+            BLOCK_ATTACH => {
+                nothing()?;
+                header.decode_empty()?;
+                Request::BlockAttach
+            }
+            BLOCK_FAULT => {
+                nothing()?;
+                let body: RangeBody = header.decode_body()?;
+                let read = has(BLOCK_FAULT_READ);
+                if body.len == 0 {
+                    return Err(Errno::EINVAL);
+                }
+                if read {
+                    if body.len > MAX_PAYLOAD {
+                        return Err(Errno::EINVAL);
+                    }
+                    check_range_ends(body.offset, body.len)?;
+                } else {
+                    if body.len > MAX_BLOCK_FAULT_LEN {
+                        return Err(Errno::EINVAL);
+                    }
+                    check_window_range(body.offset, body.len)?;
+                }
+                Request::BlockFault { offset: body.offset, len: body.len, read }
+            }
+            BLOCK_COMMIT => {
+                let body: BlockCommitBody = header.decode_body()?;
+                let sync = has(BLOCK_COMMIT_SYNC);
+                let uploaded = has(BLOCK_COMMIT_UPLOADED);
+                let resize = has(BLOCK_COMMIT_RESIZE);
+                let transfer = has(BLOCK_COMMIT_TRANSFER);
+                let more = has(BLOCK_COMMIT_MORE);
+                if body.reserved != 0
+                    || body.runs > MAX_BLOCK_COMMIT_RUNS
+                    || (more && sync)
+                    || (uploaded && !sync)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let size = if resize {
+                    if body.size > MAX_WINDOW {
+                        return Err(Errno::EINVAL);
+                    }
+                    Some(body.size)
+                } else {
+                    unused(&[body.size])?;
+                    None
+                };
+                let run_table_len = usize::try_from(body.runs)
+                    .map_err(|_| Errno::EINVAL)?
+                    .checked_mul(BLOCK_RUN_BYTES)
+                    .ok_or(Errno::EINVAL)?;
+                let (run_bytes, rest) =
+                    payload.split_at_checked(run_table_len).ok_or(Errno::EINVAL)?;
+                let (runs, total_len) = decode_block_runs(run_bytes)?;
+                if total_len != body.data_len {
+                    return Err(Errno::EINVAL);
+                }
+                let data = if transfer {
+                    if !rest.is_empty() || body.data_len == 0 {
+                        return Err(Errno::EINVAL);
+                    }
+                    check_range_ends(body.transfer_at, body.data_len)?;
+                    Data::Transfer { at: body.transfer_at, len: body.data_len }
+                } else {
+                    unused(&[body.transfer_at])?;
+                    let expected = usize::try_from(body.data_len).map_err(|_| Errno::EINVAL)?;
+                    if rest.len() != expected || body.data_len > MAX_PAYLOAD {
+                        return Err(Errno::EINVAL);
+                    }
+                    Data::Inline(rest)
+                };
+                Request::BlockCommit { runs: Cow::Owned(runs), data, size, sync, uploaded, more }
+            }
+            BLOCK_DISCARD => {
+                nothing()?;
+                let body: RangeBody = header.decode_body()?;
+                let unit = u64::from(cladefs_core::OpenCell::BLOCK_SIZE);
+                if body.len == 0
+                    || body.offset.checked_rem(unit) != Some(0)
+                    || body.len.checked_rem(unit) != Some(0)
+                {
+                    return Err(Errno::EINVAL);
+                }
+                let end = body.offset.checked_add(body.len).ok_or(Errno::EINVAL)?;
+                if end > MAX_WINDOW {
+                    return Err(Errno::EINVAL);
+                }
+                Request::BlockDiscard { offset: body.offset, len: body.len }
+            }
             _ => return Err(Errno::EINVAL),
         })
     }
@@ -860,6 +1086,14 @@ pub fn stream_bytes(header: &Header) -> u64 {
             u64::from(header.read_body::<LiveSinceBody>().limit.min(MAX_LIVE_SINCE))
                 .saturating_mul(8),
         ),
+        BLOCK_FAULT if header.flags & BLOCK_FAULT_READ != 0 => {
+            header.len.saturating_add(header.read_body::<RangeBody>().len.min(MAX_PAYLOAD))
+        }
+        BLOCK_FAULT => {
+            const MAX_BLOCK_FAULT_MASK_BYTES: u64 =
+                (MAX_BLOCK_FAULT_LEN / (cladefs_core::OpenCell::BLOCK_SIZE as u64)).div_ceil(8);
+            header.len.saturating_add(MAX_BLOCK_FAULT_MASK_BYTES)
+        }
         _ => header.len,
     }
 }
@@ -894,6 +1128,12 @@ pub fn most_payload(header: &Header) -> u64 {
         // cladefs: its streams' token (hotbed review 210), and its window's pmem device's ID
         // (board 14804).
         GUEST_STREAM => (STREAM_TOKEN_LEN + GUEST_STREAM_WINDOW_MAX) as u64,
+        BLOCK_COMMIT if has(BLOCK_COMMIT_TRANSFER) => {
+            u64::from(MAX_BLOCK_COMMIT_RUNS).saturating_mul(BLOCK_RUN_BYTES as u64)
+        }
+        BLOCK_COMMIT => MAX_PAYLOAD.saturating_add(
+            u64::from(MAX_BLOCK_COMMIT_RUNS).saturating_mul(BLOCK_RUN_BYTES as u64),
+        ),
         _ => 0,
     };
     match has(REQUEST) && known_flags(header.kind).is_ok() {
@@ -1704,6 +1944,63 @@ impl Forked {
     }
 }
 
+/// A [`BLOCK_ATTACH`] reply: the attached block image's current byte length and block size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlockAttached {
+    pub size: u64,
+    pub block_size: u32,
+}
+
+impl BlockAttached {
+    pub fn to_body(self) -> BlockAttachedBody {
+        BlockAttachedBody { size: self.size, block_size: self.block_size, reserved: 0 }
+    }
+
+    #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+    pub fn decode(header: &Header) -> Result<Self, Errno> {
+        let BlockAttachedBody { size, block_size, reserved } = header.decode_body()?;
+        if reserved != 0 || block_size == 0 || !block_size.is_power_of_two() || size > MAX_WINDOW {
+            return Err(Errno::EINVAL);
+        }
+        Ok(Self { size, block_size })
+    }
+}
+
+/// Encodes `runs` as the run-table prefix of a [`BLOCK_COMMIT`] payload.
+pub fn block_runs_payload(runs: &[BlockRun]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(runs.len() * BLOCK_RUN_BYTES);
+    for run in runs {
+        let wire = BlockRunWire { offset: run.offset.into(), len: run.len.into() };
+        bytes.extend_from_slice(wire.as_bytes());
+    }
+    bytes
+}
+
+/// Decodes a [`BLOCK_COMMIT`] run-table prefix into [`BlockRun`]s and their checked total byte
+/// length, refusing zero-length, overflowing, or out-of-window runs (`EINVAL`).
+#[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
+fn decode_block_runs(bytes: &[u8]) -> Result<(Vec<BlockRun>, u64), Errno> {
+    let entries = <[BlockRunWire]>::ref_from_bytes(bytes).map_err(|_| Errno::EINVAL)?;
+    let mut runs = Vec::with_capacity(entries.len());
+    let mut total = 0u64;
+    let mut prev_end = 0u64;
+    for entry in entries {
+        let offset = entry.offset.get();
+        let len = entry.len.get();
+        if len == 0 || offset < prev_end {
+            return Err(Errno::EINVAL);
+        }
+        let end = offset.checked_add(len).ok_or(Errno::EINVAL)?;
+        if end > MAX_WINDOW {
+            return Err(Errno::EINVAL);
+        }
+        prev_end = end;
+        total = total.checked_add(len).ok_or(Errno::EINVAL)?;
+        runs.push(BlockRun { offset, len });
+    }
+    Ok((runs, total))
+}
+
 /// `mappings`, as a reply to [`MAPPINGS`], or a [`MAP`], carries them: each
 /// [`MAPPING_BYTES`].
 pub fn mappings_payload(mappings: &[WindowMapping]) -> Vec<u8> {
@@ -1880,8 +2177,7 @@ mod tests {
         vec![
             open(Opening::Existing),
             open(Opening::ExistingSqlite),
-            open(Opening::ReadOnlySqlite),
-            open(Opening::ReadOnlyDisk),
+            open(Opening::SqliteVersion(a.max(1))),
             open(Opening::DiskVersion(a.max(1))),
             open(Opening::Create(a, Kind::RemovedFxfs)),
             open(Opening::Create(a, Kind::Sqlite)),
@@ -1970,6 +2266,30 @@ mod tests {
                 dax_window_size: c,
                 listener: Area(area),
             },
+            Request::BlockAttach,
+            Request::BlockFault {
+                offset: unmapped,
+                len: unmapped_len.min(MAX_BLOCK_FAULT_LEN),
+                read: false,
+            },
+            Request::BlockFault { offset: a % MAX_WINDOW, len: 4096, read: true },
+            Request::BlockCommit {
+                runs: Cow::Borrowed(&[BlockRun { offset: 0, len: 4 }]),
+                data: Data::Inline(&[1, 2, 3, 4]),
+                size: one.then_some(4096),
+                sync: false,
+                uploaded: false,
+                more: false,
+            },
+            Request::BlockCommit {
+                runs: Cow::Borrowed(&[BlockRun { offset: 4096, len: 8192 }]),
+                data: Data::Transfer { at: 0, len: 8192 },
+                size: None,
+                sync: true,
+                uploaded: one,
+                more: false,
+            },
+            Request::BlockDiscard { offset: unmapped, len: unmapped_len },
         ]
     }
 
@@ -2115,7 +2435,7 @@ mod tests {
     }
 
     /// Every kind of request.
-    const KINDS: [u32; 18] = [
+    const KINDS: [u32; 22] = [
         OPEN,
         READ,
         WRITE,
@@ -2134,6 +2454,10 @@ mod tests {
         TRANSFER,
         STATS,
         GUEST_STREAM,
+        BLOCK_ATTACH,
+        BLOCK_FAULT,
+        BLOCK_COMMIT,
+        BLOCK_DISCARD,
     ];
 
     /// `request`, as its receiver receives it: of ID `id`.
@@ -2170,6 +2494,8 @@ mod tests {
                 GUEST_STREAM => 0b111,
                 MAPPINGS => 0b1,
                 MAP => 0b1,
+                BLOCK_FAULT => 0b1,
+                BLOCK_COMMIT => 0b1_1111,
                 _ => 0,
             }
         };
@@ -2210,10 +2536,12 @@ mod tests {
         refused(OPEN, OPEN_CREATE | OPEN_FORK, b"store\0abc");
         // cladefs: a follower's `OPEN_READ_ONLY`, gone (board 8237).
         refused(OPEN, 1 << 2, b"store\0abc");
-        // OPEN_DISK alone reads the current disk. Adding OPEN_READ_ONLY selects a named version.
+        // OPEN_READ_ONLY selects a named immutable version (non-zero cell_version) on disk or
+        // SQLite cells; version 0 is refused.
         refused(OPEN, OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_CREATE | OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(OPEN, OPEN_DISK | OPEN_READ_ONLY, b"store\0abc");
+        refused(OPEN, OPEN_SQLITE | OPEN_READ_ONLY, b"store\0abc");
         refused(WRITE, WRITE_UPLOADED, b"data");
         // Retired `WRITE_LOCAL` (wire version 31).
         refused(WRITE, 1 << 5, b"data");
@@ -2700,6 +3028,169 @@ mod tests {
             let body = OpenedBody { flags: u32::MAX, version: other, ..opened.to_body() };
             let header = Header::new(REPLY, 1).with_body(&body);
             assert_eq!(Opened::decode(&header, &[]).err(), Some(Errno::EPROTONOSUPPORT), "{other}");
+        }
+    }
+
+    /// Hostile bounds and illegal flag/body combinations for `BLOCK_ATTACH`, `BLOCK_FAULT`,
+    /// `BLOCK_COMMIT`, `BLOCK_DISCARD`, and `BlockAttached` reply decoding.
+    #[test]
+    fn block_image_requests_malformed_are_refused() {
+        let msg = |header: Header, payload: Vec<u8>| Message { header, payload, fds: Vec::new() };
+        let unit = u64::from(cladefs_core::OpenCell::BLOCK_SIZE);
+
+        // BLOCK_ATTACH: any flag, body byte, or payload byte is refused.
+        assert_eq!(Request::decode(&msg(Header::new(BLOCK_ATTACH, 1), vec![])).err(), None);
+        assert_eq!(
+            Request::decode(&msg(Header::new(BLOCK_ATTACH, 1).with_flags(1), vec![])).err(),
+            Some(Errno::EINVAL)
+        );
+        let mut dirty_attach = Header::new(BLOCK_ATTACH, 1);
+        dirty_attach.body.0[0] = 1;
+        assert_eq!(Request::decode(&msg(dirty_attach, vec![])).err(), Some(Errno::EINVAL));
+        assert_eq!(
+            Request::decode(&msg(Header::new(BLOCK_ATTACH, 1), vec![0])).err(),
+            Some(Errno::EINVAL)
+        );
+
+        // BlockAttached reply: reserved != 0, block_size == 0, trailing body bytes.
+        let good_attached = BlockAttached { size: unit * 4, block_size: unit as u32 };
+        let good_reply = Header::new(REPLY, 1).with_body(&good_attached.to_body());
+        assert_eq!(BlockAttached::decode(&good_reply), Ok(good_attached));
+        assert_eq!(
+            BlockAttached::decode(&Header::new(REPLY, 1).with_body(&BlockAttachedBody {
+                size: unit,
+                block_size: 0,
+                reserved: 0,
+            })),
+            Err(Errno::EINVAL)
+        );
+        assert_eq!(
+            BlockAttached::decode(&Header::new(REPLY, 1).with_body(&BlockAttachedBody {
+                size: unit,
+                block_size: unit as u32,
+                reserved: 1,
+            })),
+            Err(Errno::EINVAL)
+        );
+        let mut dirty_reply = good_reply;
+        dirty_reply.body.0[size_of::<BlockAttachedBody>()] = 1;
+        assert_eq!(BlockAttached::decode(&dirty_reply), Err(Errno::EINVAL));
+
+        // BLOCK_FAULT: window-map mode bounds & alignment, and read mode bounds & overflow.
+        for (flags, offset, len) in [
+            (1 << 1, 0, unit),                      // unknown flag
+            (0, 1, unit),                           // unaligned offset
+            (0, 0, unit + 1),                       // unaligned len
+            (0, 0, 0),                              // zero len
+            (0, 0, MAX_BLOCK_FAULT_LEN + unit),     // exceeds MAX_BLOCK_FAULT_LEN
+            (0, MAX_WINDOW, unit),                  // past MAX_WINDOW
+            (0, u64::MAX - unit + 1, unit),         // overflow
+            (BLOCK_FAULT_READ, 0, MAX_PAYLOAD + 1), // read exceeds MAX_PAYLOAD
+            (BLOCK_FAULT_READ, u64::MAX, 1),        // read overflow
+        ] {
+            let h =
+                Header::new(BLOCK_FAULT, 1).with_flags(flags).with_body(&RangeBody { offset, len });
+            assert_eq!(
+                Request::decode(&msg(h, vec![])).err(),
+                Some(Errno::EINVAL),
+                "BLOCK_FAULT flags={flags:#x} offset={offset} len={len}"
+            );
+        }
+
+        // BLOCK_COMMIT: illegal flag combinations, reserved, size/runs limits, payload mismatch,
+        // overlapping/unsorted/zero-len runs, transfer invariants.
+        let one_run = |offset: u64, len: u64| {
+            BlockRunWire { offset: offset.into(), len: len.into() }.as_bytes().to_vec()
+        };
+        let mut commit_cases: Vec<(u32, BlockCommitBody, Vec<u8>)> = vec![
+            // more && sync
+            (BLOCK_COMMIT_MORE | BLOCK_COMMIT_SYNC, BlockCommitBody::default(), vec![]),
+            // uploaded && !sync
+            (BLOCK_COMMIT_UPLOADED, BlockCommitBody::default(), vec![]),
+            // reserved != 0
+            (0, BlockCommitBody { reserved: 1, ..Default::default() }, vec![]),
+            // runs > MAX_BLOCK_COMMIT_RUNS
+            (0, BlockCommitBody { runs: MAX_BLOCK_COMMIT_RUNS + 1, ..Default::default() }, vec![]),
+            // resize > MAX_WINDOW
+            (
+                BLOCK_COMMIT_RESIZE,
+                BlockCommitBody { size: MAX_WINDOW + 1, ..Default::default() },
+                vec![],
+            ),
+            // !resize with non-zero size
+            (0, BlockCommitBody { size: unit, ..Default::default() }, vec![]),
+            // transfer with non-empty inline tail
+            (
+                BLOCK_COMMIT_TRANSFER,
+                BlockCommitBody { runs: 1, data_len: 4, ..Default::default() },
+                [one_run(0, 4), vec![0u8; 4]].concat(),
+            ),
+            // transfer with data_len == 0
+            (BLOCK_COMMIT_TRANSFER, BlockCommitBody::default(), vec![]),
+            // !transfer with non-zero transfer_at
+            (0, BlockCommitBody { transfer_at: 4096, ..Default::default() }, vec![]),
+            // data_len != sum(runs.len)
+            (
+                0,
+                BlockCommitBody { runs: 1, data_len: 8, ..Default::default() },
+                [one_run(0, 4), vec![0u8; 8]].concat(),
+            ),
+            // inline payload length != data_len
+            (
+                0,
+                BlockCommitBody { runs: 1, data_len: 4, ..Default::default() },
+                [one_run(0, 4), vec![0u8; 3]].concat(),
+            ),
+            // zero-len run
+            (0, BlockCommitBody { runs: 1, data_len: 0, ..Default::default() }, one_run(0, 0)),
+            // run past MAX_WINDOW
+            (
+                BLOCK_COMMIT_TRANSFER,
+                BlockCommitBody { runs: 1, data_len: 4, ..Default::default() },
+                one_run(MAX_WINDOW, 4),
+            ),
+            // overlapping runs
+            (
+                0,
+                BlockCommitBody { runs: 2, data_len: 8, ..Default::default() },
+                [one_run(0, 4), one_run(2, 4), vec![0u8; 8]].concat(),
+            ),
+            // unsorted runs
+            (
+                0,
+                BlockCommitBody { runs: 2, data_len: 8, ..Default::default() },
+                [one_run(8, 4), one_run(0, 4), vec![0u8; 8]].concat(),
+            ),
+            // truncated run table
+            (0, BlockCommitBody { runs: 1, data_len: 4, ..Default::default() }, vec![0u8; 8]),
+        ];
+        for (idx, (flags, body, payload)) in commit_cases.drain(..).enumerate() {
+            let mut h = Header::new(BLOCK_COMMIT, 1).with_flags(flags).with_body(&body);
+            h.len = payload.len() as u64;
+            assert_eq!(
+                Request::decode(&msg(h, payload)).err(),
+                Some(Errno::EINVAL),
+                "BLOCK_COMMIT malformed case {idx}"
+            );
+        }
+
+        // BLOCK_DISCARD: flags, zero len, unaligned offset/len, past MAX_WINDOW, overflow.
+        for (flags, offset, len) in [
+            (1, 0, unit),
+            (0, 0, 0),
+            (0, 1, unit),
+            (0, 0, unit + 1),
+            (0, MAX_WINDOW, unit),
+            (0, u64::MAX - unit + 1, unit),
+        ] {
+            let h = Header::new(BLOCK_DISCARD, 1)
+                .with_flags(flags)
+                .with_body(&RangeBody { offset, len });
+            assert_eq!(
+                Request::decode(&msg(h, vec![])).err(),
+                Some(Errno::EINVAL),
+                "BLOCK_DISCARD flags={flags:#x} offset={offset} len={len}"
+            );
         }
     }
 }

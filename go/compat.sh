@@ -3,7 +3,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-# Fails if the daemon's control, mount, or peer APIs (crates/cladefs/proto), or machined's
+# Fails if the daemon's control or peer APIs (crates/cladefs_proto/proto), or machined's
 # (crates/machined/proto, board 13467), break a caller built from BASE's (doc-28, boards 10056,
 # 10054): a VM manager is upgraded apart from the daemons it calls, and peer daemons upgrade
 # rolling, so v1 only grows. `buf breaking` holds the working tree's .proto to BASE's by its FILE
@@ -23,7 +23,7 @@ root=$(git rev-parse --show-toplevel)
 scratch=$(mktemp -d)
 trap 'rm -r "$scratch"' EXIT
 status=0
-for protos in crates/cladefs/proto crates/machined/proto; do
+for protos in crates/cladefs_proto/proto crates/machined/proto; do
     if ! git -C "$root" cat-file -e "$base:$protos" 2> /dev/null; then
         echo "$protos: new since $base, held to nothing yet"
         continue

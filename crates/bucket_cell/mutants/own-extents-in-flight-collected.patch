@@ -5,12 +5,12 @@
 # Killer: sim::everything
 --- a/crates/bucket_cell/src/collector.rs
 +++ b/crates/bucket_cell/src/collector.rs
-@@ -2648,7 +2648,7 @@ impl Pass {
-                 // not the one whose extents the live taker replays.
-                 Role::CellData(CellData::Extent { .. }) => {
-                     let trusted = !self.mid_take || !rules().trusted_cleanup;
--                    goes(trusted && !named && !self.ahead(kind))
-+                    goes(trusted && !named)
-                 }
-                 // cladefs: a writer's per-epoch state (doc-33), as [`Pass::state_goes`] says.
-                 Role::CellData(CellData::State { epoch, n, .. }) => goes(self.state_goes(epoch, n)),
+@@ -2477,7 +2477,7 @@ impl CellDataKeep<'_> {
+             // not the one whose extents the live taker replays.
+             CellData::Extent { .. } => {
+                 let trusted = !self.mid_take || !rules().trusted_cleanup;
+-                trusted && !self.named.contains(key) && !self.ahead(data)
++                trusted && !self.named.contains(key)
+             }
+             // cladefs: a writer's per-epoch state (doc-33), as [`Self::state_goes`] says.
+             CellData::State { epoch, n, .. } => self.state_goes(epoch, n),

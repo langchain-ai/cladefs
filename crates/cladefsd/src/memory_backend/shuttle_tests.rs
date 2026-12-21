@@ -31,6 +31,7 @@ fn vq_fast_path_commit_races_revoke_pause_and_reclaim_protect() {
             bell: Arc::new(Bell::new().unwrap()),
             wake_pool: OnceLock::new(),
             vq_bells: Mutex::new(Vec::new()),
+            memory: DiskCommitMemory::new(Arc::new(block_device::MemoryTracker::new())),
         });
         let mk_state = move || VqDiskState::<()> {
             disk_id: 42,

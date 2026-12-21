@@ -31,9 +31,9 @@ use bucket_cell::batch::{Commit, SegmentBuilder};
 use bucket_cell::cell::Kind;
 use bucket_cell::fetch::Priority;
 use bucket_cell::keys::RingHold;
-use bucket_cell::layout::{CellId, Chain, Origin};
+use bucket_cell::layout::{CellId, Chain, Keys as _, Origin};
 use bucket_cell::lifecycle::{self, PromoteKeys, Promoted};
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::Errno;
 use cladefs_core::ephemeral_host;
 use extent_device::ExtentId;
@@ -77,11 +77,6 @@ impl State {
     pub(super) fn new() -> Self {
         Self { entries: Mutex::new(HashMap::new()) }
     }
-
-    /// Whether `path` currently has a promotion preparing, pre-copying, cutting over, or deleting.
-    pub(super) fn is_busy(&self, path: &Path) -> bool {
-        self.entries.lock().unwrap().contains_key(path)
-    }
 }
 
 enum Entry {
@@ -97,7 +92,7 @@ struct ActivePromotion {
     /// a subsequent default-token `PromoteEphemeralCell` publishes it (board 15005, review 236
     /// finding 1224).
     requested_token: u64,
-    writer: Mutex<Option<Arc<Writer<RoutedBucket>>>>,
+    writer: Mutex<Option<Arc<Writer<ObjectBucket>>>>,
     _ring_hold: RingHold,
     commit_tag: u64,
     chain: tokio::sync::Mutex<Chain>,
@@ -282,9 +277,6 @@ struct EphemeralMeta {
 }
 
 async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, Status> {
-    if crate::cells::exists(&path.join(crate::migration::MARKER)).await.map_err(control_errno)? {
-        return Err(control_errno(Errno::EBUSY));
-    }
     let promoting = crate::cells::exists(&path.join(local_cell::PROMOTING_MARKER))
         .await
         .map_err(control_errno)?;
@@ -293,48 +285,9 @@ async fn read_meta(daemon: &Arc<Daemon>, path: &Path) -> Result<EphemeralMeta, S
         .map_err(control_errno)?;
     let d = Arc::clone(daemon);
     let p = path.to_path_buf();
-    let meta = crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
+    crate::cells::blocking(move || Ok(read_meta_local(&d, &p, promoting, promoted)))
         .await
-        .map_err(control_errno)??;
-    if !meta.ephemeral {
-        return Ok(meta);
-    }
-    // Refuse promoting an ephemeral cell whose journal entry still records an incoming
-    // (`Receiving`, renamed into place before `host.accept()`) or outgoing (`HandedOver`) peer
-    // migration, or a forked ephemeral cell whose ownership entry is missing from the host journal
-    // (board 15005, review 236 finding 1216, review 323 finding 1894). Forked cells require
-    // `CLADEFSD_EPHEMERAL`; standalone disk cells may be created and promoted even when
-    // `CLADEFSD_EPHEMERAL` is unset (board 15048, review 241 finding 1247).
-    let host_res = ephemeral_host::host_on(&daemon.host);
-    match host_res {
-        Ok(host) => {
-            let entry = host.entry(meta.cell).await.map_err(|err| {
-                log::warn!("cladefsd: reading ephemeral journal for {}: {err:#}", meta.cell);
-                control_errno(Errno::EIO)
-            })?;
-            match entry {
-                Some(e)
-                    if crate::cells::same_dir_checked(&e.path, path)
-                        .await
-                        .map_err(control_errno)? =>
-                {
-                    if e.migrating.is_some() {
-                        return Err(control_errno(Errno::EBUSY));
-                    }
-                }
-                Some(_) => {
-                    return Err(control_errno(Errno::EBUSY));
-                }
-                None if meta.origin.is_some() => {
-                    return Err(control_errno(Errno::EBUSY));
-                }
-                None => {}
-            }
-        }
-        Err(Errno::ENOTSUP) if meta.origin.is_none() => {}
-        Err(err) => return Err(control_errno(err)),
-    }
-    Ok(meta)
+        .map_err(control_errno)?
 }
 
 fn read_meta_local(
@@ -399,7 +352,7 @@ fn read_meta_local(
     })
 }
 
-async fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<RoutedBucket>, Status> {
+async fn open_bucket(daemon: &Daemon, url: &str) -> Result<Arc<ObjectBucket>, Status> {
     cladefs_core::host_cell::bucket_loaded_on(&daemon.host, url).await.map_err(|err| {
         log::warn!("cladefsd: opening bucket {url}: {err:#}");
         let errno = cladefs_core::Error::new(err).errno().unwrap_or(Errno::EIO);
@@ -411,32 +364,68 @@ fn ephemeral_incarnation(daemon: &Daemon, origin: Option<Origin>) -> Result<u64,
     match ephemeral_host::host_on(&daemon.host) {
         Ok(host) => Ok(host.incarnation()),
         // Standalone ephemeral disk cells can be created and promoted on daemons without
-        // `CLADEFSD_EPHEMERAL` (board 15048, review 241 finding 1247).
-        Err(Errno::ENOTSUP) if origin.is_none() => Ok(0),
+        // `CLADEFSD_EPHEMERAL` (board 15048, review 241 finding 1247), using the host's lazy
+        // incarnation matching `create_ephemeral`.
+        Err(Errno::ENOTSUP) if origin.is_none() => Ok(ephemeral_host::incarnation_on(&daemon.host)),
         Err(err) => Err(control_errno(err)),
     }
 }
 
-/// Checks that `cell`'s owning bucket storage format ratchet supports v36 `Head::promoting`
-/// BEFORE writing any local prepare markers or tokens (board 15048, review 241 finding 1248,
-/// board 15200).
+/// Refuses a promotion of `cell` BEFORE any local prepare marker or token is written, if
+/// `cell`'s owning bucket is below this build's write floor (`GateError::BelowWriteFloor`) or
+/// below `STORAGE_EPHEMERAL_HEAD` (`Error::FormatGated`; board 15048, review 241 finding 1248,
+/// board 15200, storage v11, review 1488).
 async fn check_storage_gate(
-    bucket: &RoutedBucket,
-    cell: bucket_cell::layout::CellId,
+    bucket: &ObjectBucket,
+    _cell: CellId,
+    _origin: Option<Origin>,
     context: &str,
 ) -> Result<(), Status> {
-    let storage = bucket.storage_for(cell).await.map_err(|err| bucket_err_status(context, err))?;
-    if storage < bucket_cell::layout::STORAGE_PROMOTING_HEAD {
+    let storage = bucket.ratchet().storage();
+    bucket_cell::layout::format_for_storage(storage)
+        .map_err(|err| bucket_err_status(context, bucket_cell::Error::from(err)))?;
+    if storage < bucket_cell::layout::STORAGE_EPHEMERAL_HEAD {
         return Err(bucket_err_status(
             context,
             bucket_cell::Error::FormatGated {
                 family: "storage",
-                needed: bucket_cell::layout::STORAGE_PROMOTING_HEAD,
+                needed: bucket_cell::layout::STORAGE_EPHEMERAL_HEAD,
                 gated: storage,
             },
         ));
     }
     Ok(())
+}
+
+/// Wraps `objects.segment` so that when `Writer::upload_pregranted` reads the framed segment body
+/// (under its pregranted upload budget slot, and off async workers via `read_body_for_upload`), it
+/// best-effort seeds `cache` at the exact bucket segment key (`writer.paths().segment(...)`).
+/// Matches `local_cell::upload::gather` so `DropCell` + `ForkVersion` on the same host hits
+/// `PartCache` instead of re-fetching promoted segments from object storage.
+fn seed_segment_in_cache(
+    mut objects: bucket_cell::writer::Objects,
+    writer: &Writer<ObjectBucket>,
+    cache: Option<Arc<bucket_cell::cache::Cache>>,
+) -> bucket_cell::writer::Objects {
+    let Some(cache) = cache else {
+        return objects;
+    };
+    let seg_key = writer.paths().segment(writer.cell(), objects.footer.segment, writer.epoch());
+    let inner = objects.segment;
+    objects.segment = bucket_cell::writer::Body::new_async(inner.len(), move || {
+        let inner = inner.clone();
+        let cache = Arc::clone(&cache);
+        let seg_key = seg_key.clone();
+        async move {
+            let bytes = inner.read().await?;
+            // Best-effort PartCache warm-up: cache disk errors must never fail cell promotion.
+            if let Err(err) = cache.keep_framed_object(&seg_key, &bytes).await {
+                log::debug!("cladefsd: seeding part-cache for promoted segment {seg_key}: {err}");
+            }
+            Ok(bytes)
+        }
+    });
+    objects
 }
 
 /// Conservative upload-budget reservation for one staged promotion segment: accounts for raw
@@ -457,27 +446,6 @@ fn segment_budget_bytes(
         .saturating_add(root_len as u64)
         .saturating_add(4096);
     raw_extent_bytes.saturating_add(footer_est).saturating_mul(3).max(1)
-}
-
-fn spawn_mirror_if_needed(
-    daemon: &Arc<Daemon>,
-    bucket: &Arc<RoutedBucket>,
-    cell: CellId,
-    origin: Option<Origin>,
-) {
-    let Some(origin) = origin else { return };
-    let bucket = Arc::clone(bucket);
-    let _task = daemon.spawn(async move {
-        match bucket.mirror_wanted(cell, origin).await {
-            Ok(Some(mirrored)) => {
-                log::info!("cladefsd: promoted {cell} mirror of {}: {mirrored:?}", origin.parent);
-            }
-            Ok(None) => {}
-            Err(err) => {
-                log::warn!("cladefsd: mirroring promoted {cell}'s origin {}: {err}", origin.parent);
-            }
-        }
-    });
 }
 
 /// Begins background pre-copy promotion of the ephemeral disk cell at `path` into its home bucket
@@ -527,8 +495,8 @@ async fn prepare_inner(
     }
 
     let bucket = open_bucket(daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("preparing promotion of {}", meta.cell))
-        .await?;
+    let context = format!("preparing promotion of {}", meta.cell);
+    check_storage_gate(&bucket, meta.cell, meta.origin, &context).await?;
     let incarnation = ephemeral_incarnation(daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -570,8 +538,6 @@ async fn prepare_inner(
             ),
         ));
     }
-
-    spawn_mirror_if_needed(daemon, &bucket, meta.cell, meta.origin);
 
     let (writer, ring_hold) = upload::promote_take_writer(bucket, &runtime, meta.cell, meta.kind)
         .await
@@ -623,6 +589,7 @@ async fn precopy_loop(
             break;
         }
         tokio::select! {
+            biased;
             _ = stop.changed() => break,
             _ = crate::drain::started(&daemon) => break,
             _ = tokio::time::sleep(PRECOPY_INTERVAL) => {}
@@ -719,15 +686,16 @@ async fn precopy_round(
             }
         }
         if !batch.is_empty() && !*active.stop.borrow() {
-            upload_continued_batch(active, &writer, batch, slot).await?;
+            upload_continued_batch(daemon, active, &writer, batch, slot).await?;
         }
     }
     Ok(())
 }
 
 async fn upload_continued_batch(
+    daemon: &Daemon,
     active: &ActivePromotion,
-    writer: &Writer<RoutedBucket>,
+    writer: &Writer<ObjectBucket>,
     batch: Vec<(ExtentId, Vec<u8>)>,
     slot: bucket_cell::fetch::Slot,
 ) -> Result<(), String> {
@@ -741,6 +709,7 @@ async fn upload_continued_batch(
         let unframed = SegmentBuilder::continued(active.commit_tag, batch, &mut chain);
         unframed.frame_as(encrypting, framing)
     };
+    let objects = seed_segment_in_cache(objects, writer, crate::storage::opened_cache(daemon));
     let segment =
         writer.add_segment(objects).map_err(|err| format!("staging pre-copy segment: {err}"))?;
     if bucket_cell::buggify_fault!("promote::precopy_upload_err", 0.10) {
@@ -786,7 +755,7 @@ pub async fn promote_on(
 }
 
 struct StagedWriter {
-    writer: Arc<Writer<RoutedBucket>>,
+    writer: Arc<Writer<ObjectBucket>>,
     _ring_hold: Option<RingHold>,
     chain: Chain,
     commit_tag: u64,
@@ -829,7 +798,7 @@ async fn resolve_effective_token(
 
 async fn take_or_reuse_writer(
     active: Option<&Arc<ActivePromotion>>,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     meta: &EphemeralMeta,
 ) -> Result<StagedWriter, Status> {
@@ -929,6 +898,7 @@ async fn precopy_live_pass(
         .try_encrypting()
         .map_err(|err| bucket_err_status("getting encrypting key", err))?;
     let framing = staged.writer.framing();
+    let cache = crate::storage::opened_cache(daemon);
 
     for chunk in chunks {
         let est_bytes: u64 = chunk.iter().map(|(_, len)| *len).sum();
@@ -969,6 +939,7 @@ async fn precopy_live_pass(
         let batch_bytes: u64 = batch.iter().map(|(_, b)| b.len() as u64).sum();
         let objects = SegmentBuilder::continued(staged.commit_tag, batch, &mut staged.chain)
             .frame_as(&encrypting, framing);
+        let objects = seed_segment_in_cache(objects, &staged.writer, cache.clone());
         let seg = staged
             .writer
             .add_segment(objects)
@@ -995,7 +966,7 @@ async fn finish_cutover(
     daemon: &Arc<Daemon>,
     path: &Path,
     meta: &EphemeralMeta,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     token: u64,
     promoted: Promoted,
@@ -1079,6 +1050,7 @@ async fn finish_cutover(
                     .try_encrypting()
                     .map_err(|err| bucket_err_status("getting encrypting key", err))?;
                 let framing = writer.framing();
+                let cache = crate::storage::opened_cache(daemon);
 
                 // Partition `remaining` into budget-bounded segment chunks. Every chunk except the
                 // last is an intermediate `Continued` segment; the last chunk (even if empty) ends
@@ -1122,6 +1094,7 @@ async fn finish_cutover(
                     let chunk_bytes: u64 = extents.iter().map(|(_, b)| b.len() as u64).sum();
                     let objects = SegmentBuilder::continued(commit_tag, extents, &mut chain)
                         .frame_as(&encrypting, framing);
+                    let objects = seed_segment_in_cache(objects, &writer, cache.clone());
                     let seg = match writer.add_segment(objects) {
                         Ok(seg) => seg,
                         Err(err) => {
@@ -1192,6 +1165,7 @@ async fn finish_cutover(
                 let objects = SegmentBuilder::from(final_commit)
                     .close(&mut chain)
                     .frame_as(encrypting, framing);
+                let objects = seed_segment_in_cache(objects, &writer, cache);
                 let last_seg = match writer.add_segment(objects) {
                     Ok(seg) => seg,
                     Err(err) => {
@@ -1326,7 +1300,7 @@ async fn finish_cutover(
 
 async fn recover_already_uploaded(
     daemon: &Daemon,
-    bucket: &Arc<RoutedBucket>,
+    bucket: &Arc<ObjectBucket>,
     runtime: &upload::Runtime,
     meta: &EphemeralMeta,
     head: bucket_cell::layout::Head,
@@ -1368,14 +1342,10 @@ async fn promote_live_memory_inner(
     let meta = read_meta(&daemon, &path).await?;
 
     // Already bucket-backed while live: idempotent retry if previously promoted, else ENOTSUP,
-    // without disturbing the running VM. Hold `taking(meta.cell)` across `retire_if_noted` so
-    // concurrent acceptance retries / releases cannot recreate a retired journal entry (review 357
-    // #2108).
+    // without disturbing the running VM.
     if !meta.ephemeral {
         cladefs_core::halt::clear_ephemeral_on(&daemon.host, meta.cell);
-        let _taking = crate::migration::target::taking(&daemon, meta.cell).await;
-        let retired = retire_if_noted(&daemon, meta.cell).await?;
-        if meta.promoted || retired {
+        if meta.promoted {
             return Ok(PromoteResult::empty(meta.cell));
         }
         return Err(bucket_backed_refusal("PromoteEphemeralCell"));
@@ -1390,7 +1360,8 @@ async fn promote_live_memory_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
+    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1494,7 +1465,7 @@ async fn promote_live_memory_inner(
                         Ok(embedded) => {
                             if let Err(err) = paused.resume(embedded).await {
                                 return Err(saying(
-                                    Errno::EIO,
+                                    err.errno().unwrap_or(Errno::EIO),
                                     format!("reattaching promoted memory cell {}: {err}", meta.cell),
                                 ));
                             }
@@ -1509,10 +1480,6 @@ async fn promote_live_memory_inner(
                 } else {
                     drop(hold);
                 }
-                if meta.origin.is_some() {
-                    retire_if_noted(&daemon, meta.cell).await?;
-                }
-                spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
                 Ok(result)
             }
             Err(status) => {
@@ -1598,9 +1565,6 @@ async fn promote_live_memory_inner(
 /// than returning `None`) so [`hold_for_promote`] NEVER returns without holding
 /// `migration::target::taking(child)` (review 357 #2108, review 358 #2114).
 async fn read_cell_id(daemon: &Daemon, path: &Path) -> Result<CellId, Errno> {
-    if crate::cells::exists(&path.join(crate::migration::MARKER)).await? {
-        return Err(Errno::EBUSY);
-    }
     let peek = path.to_owned();
     let local = Arc::clone(daemon.host.local());
     crate::cells::blocking(move || {
@@ -1695,14 +1659,9 @@ async fn promote_inner(
             })
             .await
             .map_err(control_errno)?;
-            retire_if_noted(&daemon, meta.cell).await?;
             return Ok(PromoteResult::empty(meta.cell));
         }
-        // Always attempt ephemeral reference + journal cleanup before returning `Ok` so a retry
-        // after a transient retirement failure completes cleanup instead of short-circuiting on
-        // `meta.promoted` (review 236 finding 1221).
-        let retired = retire_if_noted(&daemon, meta.cell).await?;
-        if meta.promoted || retired {
+        if meta.promoted {
             return Ok(PromoteResult::empty(meta.cell));
         }
         return Err(bucket_backed_refusal("PromoteEphemeralCell"));
@@ -1715,7 +1674,8 @@ async fn promote_inner(
         .map_err(control_errno)??;
 
     let bucket = open_bucket(&daemon, &meta.bucket_url).await?;
-    check_storage_gate(&bucket, meta.cell, &format!("promoting {}", meta.cell)).await?;
+    check_storage_gate(&bucket, meta.cell, meta.origin, &format!("promoting {}", meta.cell))
+        .await?;
     let incarnation = ephemeral_incarnation(&daemon, meta.origin)?;
     let runtime = cladefs_core::bucket::runtime_on(&daemon.host)
         .map_err(|err| failure_status("opening bucket runtime", err))?;
@@ -1765,12 +1725,7 @@ async fn promote_inner(
         finish_cutover(&daemon, &path, &meta, &bucket, &runtime, token, promoted, staged).await;
     let result = result?;
 
-    // Retire the ephemeral reference & journal entry now that the bucket Head + clone ref + local
-    // bucket-backed directory are all durably in place.
-    if meta.origin.is_some() {
-        retire_if_noted(&daemon, meta.cell).await?;
-    }
-    spawn_mirror_if_needed(&daemon, &bucket, meta.cell, meta.origin);
+    // Permanent `<parent>refs/<at>/<child>` stays untouched across promotion (storage v11).
 
     Ok(result)
 }
@@ -1821,24 +1776,6 @@ async fn drain_uploads(
     while let Some(handle) = uploads.pop_front() {
         collect_upload(handle, first_err).await;
     }
-}
-
-async fn retire_if_noted(daemon: &Daemon, cell: CellId) -> Result<bool, Status> {
-    let Ok(host) = ephemeral_host::host_on(&daemon.host) else {
-        return Ok(false);
-    };
-    let entry = host.entry(cell).await.map_err(|err| {
-        log::warn!("cladefsd: reading ephemeral journal for {cell}: {err:#}");
-        control_errno(Errno::EIO)
-    })?;
-    let Some(entry) = entry else {
-        return Ok(false);
-    };
-    host.retire(&entry).await.map_err(|err| {
-        log::warn!("cladefsd: retiring ephemeral reference of promoted {cell}: {err:#}");
-        control_errno(Errno::EIO)
-    })?;
-    Ok(true)
 }
 
 /// Runs blocking filesystem work while transferring ownership of `guard` into the blocking closure

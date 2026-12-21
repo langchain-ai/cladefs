@@ -12,8 +12,8 @@
 //! ```
 //!
 //! `TENANT` and `CELL` are IDs in base 32 (`base32_id::Short`), as the VM socket's `"TENANT/CELL"`
-//! names them. It is for a host with FUSE and no kernel block devices (no ublk, nbd), such as a
-//! container: its consumer loop-mounts `volume.img` and mounts the filesystem on it, as a VM's
+//! names them. It is for a host with FUSE and no kernel block devices (such as a container): its
+//! consumer loop-mounts `volume.img` and mounts the filesystem on it, as a VM's
 //! guest mounts the same cell's `/dev/vext0`. `[fuse].mountpoint` mounts it (`Daemon::mount_fuse`);
 //! Linux alone serves it (`kernel`, `fuser`), and a daemon asked to mount it elsewhere refuses to
 //! start. It replaces the retired Fxfs mount (`CLADEFSD_MOUNT`, its Mount service): one mount, no
@@ -21,8 +21,8 @@
 //!
 //! - **What it lists.** The root lists the tenants with a directory on the daemon's disks; a
 //!   tenant's directory, its disk cells there, by their descriptions' kind (`local_cell::host_kind`):
-//!   neither its cells of other kinds, nor versions, which no one writes (`crate::mounted` serves
-//!   those read-only). A cell kept on another host's disks isn't here: a host shows what it holds.
+//!   neither its cells of other kinds, nor versions, which no one writes. A cell kept on another
+//!   host's disks isn't here: a host shows what it holds.
 //! - **Opening loads the cell.** `open(2)` of a cell's `volume.img` opens the cell in the daemon's
 //!   process as its writer (an embedded cell, `crate::embedded`), as a VM process's connection
 //!   opens it, and its image with it ([`crate::disk_image`]): `EBUSY` while a VM process, another
@@ -334,14 +334,16 @@ impl Disk {
     /// the mount's images hold [`DIRTY_MOST`], commits those holding most first, until they hold
     /// less (review 634 #4000). Another image's commit failing fails no change of this one's: that
     /// image holds no more than its own bound.
-    fn room(&self, state: &State) -> Result<(), Errno> {
-        if self.changes.unflushed() >= FLUSH_EVERY {
+    fn room(&self, state: &State, dirty_limit: u64) -> Result<(), Errno> {
+        let flush_every = FLUSH_EVERY.min(dirty_limit.max(self.blocks.block_size()));
+        let dirty_most = DIRTY_MOST.min(dirty_limit.max(self.blocks.block_size()));
+        if self.changes.unflushed() >= flush_every {
             commit(self)?;
         }
         let mut images = state.images();
         images.sort_by_key(|image| std::cmp::Reverse(image.changes.unflushed()));
         for image in images {
-            if state.dirty.load(Ordering::Acquire) < DIRTY_MOST || image.changes.unflushed() == 0 {
+            if state.dirty.load(Ordering::Acquire) < dirty_most || image.changes.unflushed() == 0 {
                 break;
             }
             let committed = commit(&image);
@@ -797,7 +799,7 @@ fn is_not_found(err: &anyhow::Error) -> bool {
 
 /// The directory of `cell` on the daemon's disks: `ENOENT` if none keeps it.
 fn cell_dir(daemon: &Daemon, cell: CellId) -> Result<PathBuf, Errno> {
-    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_cell(cell)?.ok_or(Errno::ENOENT)
+    daemon.disk_pool().ok_or(Errno::ENOTSUP)?.find_cell_sync(cell)?.ok_or(Errno::ENOENT)
 }
 
 /// `Ok` if `cell` is a disk cell on the daemon's disks, else `ENOENT`.
@@ -965,8 +967,13 @@ fn open_disk(daemon: &Arc<Daemon>, cell: CellId) -> Result<Arc<Disk>, Errno> {
         // Every read goes through its tree, no window mapping its leaves: `BlockDevice`'s default.
         max_cached_nodes: None,
     };
-    let (blocks, size) = crate::disk_image::open(embedded.open_cell(), device, how)
-        .map_err(|err| crate::disk_image::errno_of(&err, format_args!("{cell}")))?;
+    let (blocks, size) = crate::disk_image::open(
+        embedded.open_cell(),
+        device,
+        how,
+        daemon.memory.block_buffers.clone(),
+    )
+    .map_err(|err| crate::disk_image::errno_of(&err, format_args!("{cell}")))?;
     if !how.fits(size) {
         log::warn!("cladefsd: {cell}'s image of {size} bytes is no whole number of {}", how.unit);
         return Err(Errno::EINVAL);
@@ -1137,7 +1144,7 @@ pub(crate) fn write(
     let _admitted = disk.admit()?;
     let len = u32::try_from(data.len()).map_err(|_| Errno::EINVAL)?;
     within(&disk, offset, u64::from(len))?;
-    disk.room(&daemon.fuse)?;
+    disk.room(&daemon.fuse, daemon.memory.block_buffers.dirty_limit())?;
     disk.changes.add(disk.blocks_of(offset, u64::from(len)));
     disk.blocks
         .write(offset, data)
@@ -1177,7 +1184,7 @@ pub(crate) fn fallocate(
             if offset >= end {
                 return Ok(());
             }
-            disk.room(&daemon.fuse)?;
+            disk.room(&daemon.fuse, daemon.memory.block_buffers.dirty_limit())?;
             // Its whole blocks holes, which hold nothing; its blocks in part, written zeros.
             let block = disk.blocks.block_size();
             let parts = u64::from(offset % block != 0) + u64::from(end % block != 0);

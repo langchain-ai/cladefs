@@ -4,7 +4,7 @@
 
 # Checks of the repo beyond its tests (scripts/test.sh runs those).
 
-.PHONY: check-license-headers fix-license-headers check-tla build-musl
+.PHONY: check-license-headers fix-license-headers check-specs build-musl
 
 # Each source file carries the license header its origin needs: Fuchsia's copyright, and any
 # other its Fuchsia sources carry, on what was copied or adapted from Fuchsia, cladefs's on its own
@@ -17,10 +17,10 @@ check-license-headers:
 fix-license-headers:
 	scripts/license-headers.py --fix
 
-# Model-checks the TLA+ specs (specs/), and that each mutation of them fails (backlog doc-8,
-# TASK-44): builds //vendor:tlx_opt natively in Bazel.
-check-tla:
-	bazel test //specs:all_tla
+# Model-checks the Stateright protocol models (crates/spec_models/), their rule-removal mutations,
+# reachability witnesses, and liveness properties.
+check-specs:
+	bazel test //crates/spec_models:all_specs
 
 # Builds fully static musl release binaries (cladefsd, cladefsctl, cladefs-gc)
 # for the host's Linux architecture (or TARGET=x86_64-unknown-linux-musl / aarch64-unknown-linux-musl).

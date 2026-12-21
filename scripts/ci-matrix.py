@@ -67,7 +67,7 @@ NON_CODE_IN_CRATES = re.compile(
 # falls through to BAZEL_CORE (fail-safe default).
 BAZEL_SCOPED_TOOLS = (
     r"guest_kernel\.bzl|kernel\.bzl|wasm\.bzl|run_worker_check\.sh|"
-    r"firecracker_seccomp_build\.rs|tla\.bzl|run_tla\.sh|run_py_with_rust\.sh|"
+    r"firecracker_seccomp_build\.rs|opt_binary\.bzl|run_spec_model\.sh|run_py_with_rust\.sh|"
     r"unkernel\.bzl|unkernel_kernel\.bzl"
 )
 
@@ -96,16 +96,16 @@ PATTERNS = {
         rf"extent_frame|extent_keys|formats|formats_macros|base32_id|extent_device|block_device)/|{BAZEL_CORE}|{RUST_CORE}|{CI_SELF})"
     ),
     "guest": re.compile(
-        r"^(guest/|crates/(virtio_extent|libmachine|libmachine-agent|"
-        r"libmachine-firecracker|machined)/|tools/bazel/(guest_kernel|kernel)\.bzl$|"
+        r"^(guest/|crates/(virtio_extent|libmachine|libmachine_agent|"
+        r"libmachine_firecracker|machined)/|tools/bazel/(guest_kernel|kernel)\.bzl$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "go": re.compile(
-        rf"^(go/|crates/(cladefs/proto|cladefs_proto)/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
+        rf"^(go/|crates/cladefs_proto/|{BAZEL_CORE}|scripts/test\.sh$|{CI_SELF})"
     ),
     "firecracker": re.compile(
         r"^(vendor/(firecracker|BUILD\.bazel)|crates/(virtio_extent|cladefs_wire)/|"
-        r"tools/bazel/(firecracker_seccomp_build\.rs|tla\.bzl)$|"
+        r"tools/bazel/(firecracker_seccomp_build\.rs|opt_binary\.bzl)$|"
         rf"Cargo\.lock$|{BAZEL_CORE}|scripts/(firecracker-cargo\.sh|test\.sh|lib/bazel-test\.sh)$|{CI_SELF})"
     ),
     "worker": re.compile(
@@ -117,7 +117,7 @@ PATTERNS = {
     ),
     "scripts": re.compile(
         r"^(scripts/|gpl/|crates/.*/mutants|vendor/firecracker\.lock$|"
-        rf"tools/bazel/(run_py_with_rust\.sh|run_tla\.sh)$|{CI_SELF})"
+        rf"tools/bazel/(run_py_with_rust\.sh|run_spec_model\.sh)$|{CI_SELF})"
     ),
     "firecracker_lock": re.compile(
         r"^(Cargo\.(toml|lock)$|crates/[^/]+/Cargo\.toml$|vendor/firecracker($|\.lock$)|"
@@ -129,7 +129,7 @@ PATTERNS = {
         rf"scripts/(audit|firecracker-cargo)\.sh$|{CI_SELF})"
     ),
     "proto_compat": re.compile(
-        rf"^(crates/(cladefs|machined)/proto/|go/(compat|buf)\.sh$|{CI_SELF})"
+        rf"^(crates/(cladefs_proto|machined)/proto/|go/(compat|buf)\.sh$|{CI_SELF})"
     ),
     "ops_examples": re.compile(
         rf"^(docs/examples/|scripts/check-alerts\.sh$|{CI_SELF})"
@@ -237,9 +237,6 @@ def compute(event, files, *, firecracker_moved=False, macos_compile=False):
             cache_key="fuzz",
             fuzz_secs="5" if full else "2",
         ))
-
-    if full:
-        linux.append(linux_entry("sim", "sim"))
 
     if want("madsim"):
         if full:

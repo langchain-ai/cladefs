@@ -88,29 +88,23 @@ const CONNECTIONS_MOST: usize = 1024;
 #[cfg(not(madsim))]
 const PEER_NAME: &str = "cladefs-peer";
 
-/// cladefs: the format family versions (current write version and oldest readable version) this
-/// daemon advertises when talking to peers (doc-28, board 10054): its cell directories'
-/// (`local_cell::FORMAT`), its cell records' (`crate::cell_dir::FORMAT`), its extent frames'
-/// (`extent_frame::FORMAT`), and its bucket's layout's (`bucket_cell::layout::FORMAT`).
-#[cfg(test)]
-pub(crate) fn current_formats() -> proto::Formats {
-    formats_for_ratchet(formats::Ratchet::default_current())
-}
-
 /// cladefs: the format versions advertised for `host`, honoring its loaded bucket storage ratchet
-/// so a storage-1 sender advertises `bucket_layout = 35` to v35 peers (board 15048, review 241
-/// finding 1242).
-pub(crate) fn formats_for_host(host: &cladefs_core::Host) -> proto::Formats {
+/// (board 15048, review 241 finding 1242).
+pub(crate) fn formats_for_host(
+    host: &cladefs_core::Host,
+) -> Result<proto::Formats, formats::gates::GateError> {
     formats_for_ratchet(host.bucket_host().ratchet())
 }
 
-fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {
+fn formats_for_ratchet(
+    ratchet: &formats::Ratchet,
+) -> Result<proto::Formats, formats::gates::GateError> {
     let storage = ratchet.storage();
     let mut versions = proto::Formats {
         cell_directory: local_cell::FORMAT.current,
         cell_records: cladefs_core::cell_dir::FORMAT.current,
         extent_frame: extent_frame::FORMAT.current,
-        bucket_layout: bucket_cell::layout::format_for_storage(storage),
+        bucket_layout: bucket_cell::layout::format_for_storage(storage)?,
         cell_directory_oldest: local_cell::FORMAT.oldest,
         cell_records_oldest: cladefs_core::cell_dir::FORMAT.oldest,
         extent_frame_oldest: extent_frame::FORMAT.oldest,
@@ -121,7 +115,7 @@ fn formats_for_ratchet(ratchet: &formats::Ratchet) -> proto::Formats {
         versions.cell_directory = cell;
         versions.cell_directory_oldest = cell;
     }
-    versions
+    Ok(versions)
 }
 
 /// cladefs: a test failpoint (`peers::formats=return(N)`) overriding this host's cell directory
@@ -215,6 +209,11 @@ impl Default for PeerGeneration {
 /// This daemon's configured peer site (`[peers].site`), empty for the default unscoped site.
 pub(crate) fn site_on(daemon: &Daemon) -> &str {
     daemon.peer_site.get().map_or("", String::as_str)
+}
+
+/// This daemon's peer listener address (`[peers].address`), if peers are served.
+pub(crate) fn address_on(daemon: &Daemon) -> Option<&str> {
+    daemon.peer_address.get().map(String::as_str)
 }
 
 /// Validates a peer site label (`""` for unscoped, else `1..=64` ASCII `[A-Za-z0-9._-]+`).
@@ -340,6 +339,8 @@ pub(super) async fn prepare_on(
     };
     let region = region.map_err(|err| failed(&err.to_string()))?;
     let site = site_on(daemon).to_owned();
+    // OnceLock: peer_address is set once per Daemon when peers are prepared.
+    let _ = daemon.peer_address.set(address.to_owned());
     if !site.is_empty() {
         *daemon.peers_generation.lock().unwrap() = PeerGeneration::Scoped;
     }
@@ -347,14 +348,26 @@ pub(super) async fn prepare_on(
     let linked_site = site.clone();
     let runtime = cladefs_core::bucket::bucket_runtime_on(&daemon.host)
         .map_err(|err| failed(&err.to_string()))?;
-    let linking_daemon = Arc::clone(daemon);
+    // Hold a weak reference to `daemon`: `ask_peers_on` stores `asking` on `daemon.host`, so a
+    // strong `Arc<Daemon>` here would form a permanent `Daemon -> host -> Peers -> Daemon` cycle.
+    let linking_daemon = Arc::downgrade(daemon);
     let asking = Peers::new(address, move |peer| {
-        link(&linking_daemon, peer, (&linked, region, &linked_site))
+        let Some(daemon) = linking_daemon.upgrade() else {
+            return Arc::new(StoppedLink);
+        };
+        link(&daemon, peer, (&linked, region, &linked_site))
     });
     asking.set(peers);
     cladefs_core::bucket::ask_peers_on(&daemon.host, bucket.clone(), asking)?;
     let serving = cladefs_core::bucket::serving_peers_on(&daemon.host, bucket, cache);
     let serving = serving.map_err(|err| failed(&err.to_string()))?;
+    daemon.set_peer_wal_client(crate::peer_wal::GrpcPeerWalClient::new(
+        daemon,
+        url.clone(),
+        region,
+        site.clone(),
+        daemon.peer_zone().map(str::to_owned),
+    ));
     let server = Server { daemon: Arc::clone(daemon), bucket: url, region, site, serving };
     #[cfg(not(madsim))]
     bound.0.set_nonblocking(true).map_err(|err| failed(&err.to_string()))?;
@@ -424,11 +437,12 @@ pub(super) enum ApplyGeneration {
 }
 
 /// Validates and filters a `SetScopedPeers` request into the local daemon's same-site peer
-/// addresses (`EINVAL` on any invalid address or site label, `ENOTSUP` if peering is disabled).
+/// `(address, optional_zone)` pairs (`EINVAL` on any invalid address or site label, `ENOTSUP` if
+/// peering is disabled).
 pub(super) fn resolve_scoped_peers(
     daemon: &Daemon,
     peers: Vec<crate::control::proto::PeerEndpoint>,
-) -> Result<Vec<String>, cladefs_core::Errno> {
+) -> Result<Vec<(String, Option<String>)>, cladefs_core::Errno> {
     let _peers =
         cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let my_site = site_on(daemon);
@@ -443,7 +457,8 @@ pub(super) fn resolve_scoped_peers(
             return Err(cladefs_core::Errno::EINVAL);
         }
         if endpoint.site == my_site {
-            filtered.push(endpoint.address);
+            let zone = (!endpoint.zone.is_empty()).then_some(endpoint.zone);
+            filtered.push((endpoint.address, zone));
         }
     }
     Ok(filtered)
@@ -455,7 +470,7 @@ pub(super) fn is_scoped_governed(daemon: &Daemon) -> bool {
     *daemon.peers_generation.lock().unwrap() == PeerGeneration::Scoped
 }
 
-/// Resolves a `SetPeers` request into `(local_addresses, publish_to_bucket_events)`:
+/// Resolves a `SetPeers` request into `(local_endpoints_with_zones, publish_to_bucket_events)`:
 ///
 /// - When `peers` is non-empty or `scoped` is true (deprecated in favor of `SetScopedPeers`),
 ///   `addresses` must be empty (`EINVAL`), every endpoint's address and site is validated, only
@@ -468,7 +483,7 @@ pub(super) fn resolve_set_peers(
     addresses: Vec<String>,
     peers: Vec<crate::control::proto::PeerEndpoint>,
     scoped: bool,
-) -> Result<(Vec<String>, bool), cladefs_core::Errno> {
+) -> Result<(Vec<(String, Option<String>)>, bool), cladefs_core::Errno> {
     let _peers =
         cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let my_site = site_on(daemon);
@@ -481,20 +496,23 @@ pub(super) fn resolve_set_peers(
         return Ok((filtered, false));
     }
     check_on(daemon, &addresses)?;
-    Ok((addresses, my_site.is_empty()))
+    Ok((addresses.into_iter().map(|a| (a, None)).collect(), my_site.is_empty()))
 }
 
-/// Installs `addresses` directly on `daemon` (marking peer governance [`PeerGeneration::Scoped`]
-/// so subsequent legacy unscoped `events` polls cannot overwrite this daemon's site-scoped ring).
-pub(super) fn set_local_on(
+/// Installs `(address, optional_zone)` endpoints directly on `daemon` (marking peer governance
+/// [`PeerGeneration::Scoped`] so subsequent legacy unscoped `events` polls cannot overwrite this
+/// daemon's site-scoped ring).
+pub(super) fn set_local_with_zones_on(
     daemon: &Daemon,
-    addresses: Vec<String>,
+    endpoints: Vec<(String, Option<String>)>,
 ) -> Result<(), cladefs_core::Errno> {
+    let addresses: Vec<String> = endpoints.iter().map(|(a, _)| a.clone()).collect();
     check_on(daemon, &addresses)?;
     let peers = cladefs_core::bucket::peers_on(&daemon.host).ok_or(cladefs_core::Errno::ENOTSUP)?;
     let mut current = daemon.peers_generation.lock().unwrap();
     log::info!("cladefsd: peers (site {:?}): {}", site_on(daemon), addresses.join(","));
-    peers.set(addresses.clone());
+    peers
+        .set_with_zones(endpoints.into_iter().map(|(addr, zone)| (addr, zone.unwrap_or_default())));
     bucket_cell::buggify::probe("peer_set_peers");
     if let Some(channels) = daemon.peer_channels.get() {
         channels.prune(&addresses);
@@ -654,8 +672,9 @@ async fn serve(
         let res = {
             let serving = router.serve(listening);
             tokio::select! {
-                served = serving => served.map_err(std::io::Error::other),
+                biased;
                 () = crate::drain::started(&daemon) => Ok(()),
+                served = serving => served.map_err(std::io::Error::other),
             }
         };
         drop(accepting);
@@ -717,6 +736,7 @@ struct Limited {
     small: crate::control::Drained<PeerServer<Server>>,
     file: crate::control::Drained<PeerServer<Server>>,
     hand_over: crate::control::Drained<PeerServer<Server>>,
+    peer_wal: crate::control::Drained<PeerServer<Server>>,
 }
 
 #[cfg(not(madsim))]
@@ -728,14 +748,16 @@ impl Limited {
                 .max_decoding_message_size(most)
                 .max_encoding_message_size(MESSAGE_MOST)
         };
-        // Keep `GetPart` and `MigrateFile` cancellable inline: `GetPart` is read-only (review 460
-        // #2922), and `MigrateFile` awaits the per-cell migration turn before `to_the_end`
-        // detaches and tracks the actual write in `peers_work` (review 463 #2952).
+        // Keep `GetPart`, `MigrateFile`, and `PeerWalStream` cancellable inline: `GetPart` is
+        // read-only (review 460 #2922), `MigrateFile` awaits the per-cell migration turn before
+        // `to_the_end` detaches (review 463 #2952), and `PeerWalStream` is a long-lived
+        // bidirectional replication stream carrying up to `MESSAGE_MOST` frames.
         Self {
             get_part: crate::control::Drained::peers_cancellable(daemon, limited(SMALL_MOST)),
             small: crate::control::Drained::peers(daemon, limited(SMALL_MOST)),
             file: crate::control::Drained::peers_cancellable(daemon, limited(FILE_MOST)),
             hand_over: crate::control::Drained::peers(daemon, limited(HAND_OVER_MOST)),
+            peer_wal: crate::control::Drained::peers_cancellable(daemon, limited(HAND_OVER_MOST)),
         }
     }
 }
@@ -772,8 +794,13 @@ where
     fn call(&mut self, request: tonic::codegen::http::Request<B>) -> Self::Future {
         let service = match request.uri().path() {
             "/cladefs.peer.v1.Peer/GetPart" => &mut self.get_part,
-            "/cladefs.peer.v1.Peer/MigrateFile" => &mut self.file,
-            "/cladefs.peer.v1.Peer/MigrateHandOver" => &mut self.hand_over,
+            "/cladefs.peer.v1.Peer/MigrateFile" | "/cladefs.peer.v1.Peer/ReadCellTail" => {
+                &mut self.file
+            }
+            "/cladefs.peer.v1.Peer/MigrateHandOver"
+            | "/cladefs.peer.v1.Peer/PreCopyEphemeralHandover"
+            | "/cladefs.peer.v1.Peer/ReceiveEphemeralHandover" => &mut self.hand_over,
+            "/cladefs.peer.v1.Peer/PeerWalStream" => &mut self.peer_wal,
             _ => &mut self.small,
         };
         service.call(request)
@@ -799,12 +826,40 @@ pub(crate) struct Credentials {
 impl Credentials {
     /// The credentials in `dir`, as [`Credentials`] says.
     pub(crate) fn from_dir(dir: &std::path::Path) -> Result<Self, String> {
-        let read = |name: &str| {
-            let path = dir.join(name);
-            // The host's configuration, read once, outside the simulation as its environment is.
-            std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
-        };
-        Self::of(&read("ca.crt")?, &read("peer.crt")?, &read("peer.key")?)
+        #[cfg(madsim)]
+        {
+            // Immutable host-filesystem cache outside the simulation: `Credentials::of` under
+            // madsim discards the PEM bytes, so cache already-validated dirs to avoid repeating
+            // 3 host OS file opens on every simulated host boot while still failing on missing dirs.
+            static VALIDATED_DIRS: std::sync::OnceLock<
+                std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+            > = std::sync::OnceLock::new();
+            let cache = VALIDATED_DIRS.get_or_init(|| std::sync::Mutex::new(Default::default()));
+            if let Ok(guard) = cache.lock()
+                && guard.contains(dir)
+            {
+                return Ok(Self {});
+            }
+            let read = |name: &str| {
+                let path = dir.join(name);
+                // The host's configuration, read once, outside the simulation as its environment is.
+                std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
+            };
+            let creds = Self::of(&read("ca.crt")?, &read("peer.crt")?, &read("peer.key")?)?;
+            if let Ok(mut guard) = cache.lock() {
+                guard.insert(dir.to_path_buf());
+            }
+            return Ok(creds);
+        }
+        #[cfg(not(madsim))]
+        {
+            let read = |name: &str| {
+                let path = dir.join(name);
+                // The host's configuration, read once, outside the simulation as its environment is.
+                std::fs::read(&path).map_err(|err| format!("{}: {err}", path.display()))
+            };
+            Self::of(&read("ca.crt")?, &read("peer.crt")?, &read("peer.key")?)
+        }
     }
 
     /// The credentials of the CA's certificate `ca`, the host's certificate `cert` and its key
@@ -1601,59 +1656,166 @@ struct Server {
 
 #[tonic::async_trait]
 impl proto::peer_server::Peer for Server {
+    type ReadCellTailStream = crate::migration::handover::Tail;
+    async fn read_cell_tail(
+        &self,
+        request: Request<proto::ReadCellTailRequest>,
+    ) -> Result<Response<Self::ReadCellTailStream>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::read(&self.daemon, req).await.map(Response::new)
+    }
+    async fn check_cell_handover(
+        &self,
+        request: Request<proto::CheckCellHandoverRequest>,
+    ) -> Result<Response<proto::CheckCellHandoverResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        crate::migration::handover::check(&self.daemon, req).await?;
+        Ok(Response::new(proto::CheckCellHandoverResponse {}))
+    }
+
+    async fn read_guest_ram(
+        &self,
+        request: Request<proto::ReadGuestRamRequest>,
+    ) -> Result<Response<proto::ReadGuestRamResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        #[cfg(any(target_os = "linux", madsim))]
+        {
+            self.daemon.ram_exports().read_ram(req).await.map(Response::new)
+        }
+        #[cfg(not(any(target_os = "linux", madsim)))]
+        Err(Status::unimplemented("requires Linux userfaultfd"))
+    }
+
+    async fn peer_incarnation(
+        &self,
+        request: Request<proto::PeerIncarnationRequest>,
+    ) -> Result<Response<proto::PeerIncarnationResponse>, Status> {
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let host = cladefs_core::ephemeral_host::host_on(&self.daemon.host)
+            .map_err(crate::control::status)?;
+        Ok(Response::new(proto::PeerIncarnationResponse {
+            incarnation: host.incarnation(),
+            site: self.site.clone(),
+        }))
+    }
+
+    async fn pre_copy_ephemeral_handover(
+        &self,
+        request: Request<proto::PreCopyEphemeralHandoverRequest>,
+    ) -> Result<Response<proto::PreCopyEphemeralHandoverResponse>, Status> {
+        use prost::Message as _;
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
+        let resp = crate::migration::handover::pre_copy(
+            &self.daemon,
+            crate::control::proto::PreCopyCellHandoverRequest {
+                plan: Some(plan),
+                peer: req.peer,
+                max_rounds: req.max_rounds,
+                stop_below_bytes: req.stop_below_bytes,
+            },
+        )
+        .await?;
+        Ok(Response::new(proto::PreCopyEphemeralHandoverResponse {
+            rounds: resp.rounds,
+            transferred_bytes: resp.transferred_bytes,
+            last_round_bytes: resp.last_round_bytes,
+            reused_bytes: resp.reused_bytes,
+        }))
+    }
+
+    async fn cancel_ephemeral_pre_copy(
+        &self,
+        request: Request<proto::CancelEphemeralPreCopyRequest>,
+    ) -> Result<Response<proto::CancelEphemeralPreCopyResponse>, Status> {
+        use prost::Message as _;
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
+        crate::migration::handover::cancel(&self.daemon, Some(plan)).await?;
+        Ok(Response::new(proto::CancelEphemeralPreCopyResponse {}))
+    }
+
+    async fn receive_ephemeral_handover(
+        &self,
+        request: Request<proto::ReceiveEphemeralHandoverRequest>,
+    ) -> Result<Response<proto::ReceiveEphemeralHandoverResponse>, Status> {
+        use prost::Message as _;
+        let req = request.into_inner();
+        if req.site != self.site {
+            return Err(Status::failed_precondition("different peer sites"));
+        }
+        let plan = crate::control::proto::CellHandover::decode(req.plan.as_slice())
+            .map_err(|_| Status::invalid_argument("invalid cell handover plan"))?;
+        let (receipt, transferred_bytes, reused_bytes) =
+            crate::migration::handover::receive(&self.daemon, Some(plan), req.peer, req.digests)
+                .await?;
+        Ok(Response::new(proto::ReceiveEphemeralHandoverResponse {
+            receipt,
+            transferred_bytes,
+            reused_bytes,
+        }))
+    }
+
     async fn migrate_prepare(
         &self,
-        request: Request<proto::MigratePrepareRequest>,
+        _request: Request<proto::MigratePrepareRequest>,
     ) -> Result<Response<proto::MigratePrepareResponse>, Status> {
-        let (incarnation, token) =
-            crate::migration::target::prepare(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigratePrepareResponse {
-            incarnation,
-            token,
-            site: self.site.clone(),
-            streaming_migrate_file: true,
-        }))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_file(
         &self,
-        request: Request<tonic::Streaming<proto::MigrateFileRequest>>,
+        _request: Request<tonic::Streaming<proto::MigrateFileRequest>>,
     ) -> Result<Response<proto::MigrateFileResponse>, Status> {
-        crate::migration::target::file_stream(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigrateFileResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_hand_over(
         &self,
-        request: Request<proto::MigrateHandOverRequest>,
+        _request: Request<proto::MigrateHandOverRequest>,
     ) -> Result<Response<proto::MigrateHandOverResponse>, Status> {
-        let accepted =
-            crate::migration::target::hand_over(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigrateHandOverResponse { accepted }))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_abort(
         &self,
-        request: Request<proto::MigrateAbortRequest>,
+        _request: Request<proto::MigrateAbortRequest>,
     ) -> Result<Response<proto::MigrateAbortResponse>, Status> {
-        crate::migration::target::abort(&self.daemon, request.into_inner()).await?;
-        Ok(Response::new(proto::MigrateAbortResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_renew(
         &self,
-        request: Request<proto::MigrateRenewRequest>,
+        _request: Request<proto::MigrateRenewRequest>,
     ) -> Result<Response<proto::MigrateRenewResponse>, Status> {
-        crate::migration::target::renew(&self.daemon, request.into_inner().migration)?;
-        Ok(Response::new(proto::MigrateRenewResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn migrate_release(
         &self,
-        request: Request<proto::MigrateReleaseRequest>,
+        _request: Request<proto::MigrateReleaseRequest>,
     ) -> Result<Response<proto::MigrateReleaseResponse>, Status> {
-        crate::migration::target::release(&self.daemon, request.into_inner().migration).await?;
-        Ok(Response::new(proto::MigrateReleaseResponse {}))
+        Err(Status::unimplemented("legacy peer migration removed in storage v11; use CellHandover"))
     }
 
     async fn get_part(
@@ -1719,6 +1881,54 @@ impl proto::peer_server::Peer for Server {
                 Err(Status::unavailable(err.to_string()))
             }
         }
+    }
+
+    type PeerWalStreamStream = crate::peer_wal::PeerWalServerStream;
+
+    async fn peer_wal_stream(
+        &self,
+        request: Request<tonic::Streaming<proto::PeerWalClientMsg>>,
+    ) -> Result<Response<Self::PeerWalStreamStream>, Status> {
+        crate::peer_wal::serve_stream(
+            Arc::clone(&self.daemon),
+            self.bucket.clone(),
+            self.region,
+            self.site.clone(),
+            request,
+        )
+        .await
+    }
+
+    async fn peer_wal_check(
+        &self,
+        request: Request<proto::PeerWalCheckRequest>,
+    ) -> Result<Response<proto::PeerWalCheckResponse>, Status> {
+        crate::peer_wal::serve_check(&self.daemon, &self.bucket, self.region, &self.site, request)
+            .await
+    }
+
+    type PeerWalFenceAndReadStream = crate::peer_wal::PeerWalChunkStream;
+
+    async fn peer_wal_fence_and_read(
+        &self,
+        request: Request<proto::PeerWalFenceAndReadRequest>,
+    ) -> Result<Response<Self::PeerWalFenceAndReadStream>, Status> {
+        crate::peer_wal::serve_fence_and_read(
+            &self.daemon,
+            &self.bucket,
+            self.region,
+            &self.site,
+            request,
+        )
+        .await
+    }
+
+    async fn peer_wal_drop(
+        &self,
+        request: Request<proto::PeerWalDropRequest>,
+    ) -> Result<Response<proto::PeerWalDropResponse>, Status> {
+        crate::peer_wal::serve_drop(&self.daemon, &self.bucket, self.region, &self.site, request)
+            .await
     }
 }
 
@@ -1876,6 +2086,15 @@ struct Grpc {
     bucket: String,
     region: Option<Region>,
     site: String,
+}
+
+/// Peer [`Link`] returned if a `Peers` callback fires after its owning [`Daemon`] has been dropped.
+struct StoppedLink;
+
+impl Link for StoppedLink {
+    fn get(&self, _asked: Asked) -> BoxFuture<'static, Result<Option<Vec<u8>>, Refusal>> {
+        Box::pin(async { Err(Refusal::Failed("daemon stopped".to_owned())) })
+    }
 }
 
 impl Link for Grpc {

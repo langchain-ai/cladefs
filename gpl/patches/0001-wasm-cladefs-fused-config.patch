@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: GPL-2.0
+# Copyright 2026 The cladefs Authors.
+From: cladefs Authors <cladefs@semistrict.com>
+Subject: [PATCH] wasm: configs: cladefs_fused.config, the fused guests' kernel
+
+What cladefs's fused guests need on top of kw_unikernel_smp_defconfig, and what they must not
+have:
+
+- cladefs-nfsd serves its cell through the kernel's NFS server, which it reaches over TCP on
+  loopback: NFSD (v3 and v4).
+- No host network device (KWNET) and no shared pages with the host (KWSHM): a guest talks to its
+  host over vsock alone, and the host gives it neither.
+
+---
+ arch/wasm/configs/cladefs_fused.config | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+ create mode 100644 arch/wasm/configs/cladefs_fused.config
+
+diff --git a/arch/wasm/configs/cladefs_fused.config b/arch/wasm/configs/cladefs_fused.config
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/configs/cladefs_fused.config
+@@ -0,0 +1,9 @@
++# cladefs's fused guests, on top of kw_unikernel_smp_defconfig.
++# cladefs-nfsd: the kernel's NFS server, over TCP on loopback.
++CONFIG_NETWORK_FILESYSTEMS=y
++CONFIG_NFSD=y
++CONFIG_NFSD_V4=y
++CONFIG_NFSD_LEGACY_CLIENT_TRACKING=y
++# A guest's only way to its host is vsock.
++# CONFIG_KWNET is not set
++# CONFIG_KWSHM is not set

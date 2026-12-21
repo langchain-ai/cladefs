@@ -146,13 +146,6 @@
 //!   OK, or none, their stream cut; and how long they took, to their answer's end (a stream's
 //!   whole life). `cladefsd_grpc_client_*`, alike, the calls it made of its peers
 //!   (`super::grpc`).
-//! - `cladefsd_bucket_rewritable_wait_seconds{service,method}`, a histogram (board 16307): the
-//!   time serving a call of each method waited for the bucket's backend to take another write of
-//!   a key (`bucket_cell::waits`: GCS's second, or a file bucket's as `CLADEFS_BUCKET_REWRITE_EVERY`
-//!   says), a wait each, zero for one taken at once, while the call is in flight, on whatever task
-//!   its work runs (`bucket_cell::trace::Parent`), a cell's uploader opened for it among them; and
-//!   `service="none",method="none"`, the waits of no call's. Each 0 while the bucket spaces no
-//!   writes.
 //! - `cladefsd_migrations{state}`: live migrations under way, from this host `preparing` or
 //!   `moving`, to it `taking`; `cladefsd_migrations_total{outcome}`, those from it `prepared`,
 //!   `aborted` (their prepare failed), `accepted`, `refused` and `given_up` by their targets;
@@ -202,7 +195,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// The kinds of request metrics are kept of, and their names.
-const KINDS: [(u32, &str); 16] = [
+const KINDS: [(u32, &str); 20] = [
     (OPEN, "open"),
     (READ, "read"),
     (WRITE, "write"),
@@ -220,6 +213,10 @@ const KINDS: [(u32, &str); 16] = [
     (TRANSFER, "transfer"),
     // cladefs: TASK-111.4.
     (STATS, "stats"),
+    (BLOCK_ATTACH, "block_attach"),
+    (BLOCK_FAULT, "block_fault"),
+    (BLOCK_COMMIT, "block_commit"),
+    (BLOCK_DISCARD, "block_discard"),
 ];
 
 /// The upper bounds of the requests' duration histograms' buckets, in seconds: from what the
@@ -241,14 +238,6 @@ pub(super) struct Timed {
     buckets: Box<[AtomicU64]>,
     nanos: AtomicU64,
     errors: AtomicU64,
-}
-
-/// cladefs: a request path's waits for its bucket's backend, charged to what a `Timed` counts: a
-/// gRPC method's served (`super::grpc`, board 16307).
-impl bucket_cell::waits::Waited for Timed {
-    fn rewritable(&self, took: Duration) {
-        self.record(took, false);
-    }
 }
 
 impl Timed {
@@ -600,45 +589,26 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
     let _ = writeln!(out, "# HELP {name} The daemon's build, by the commit it was built of.");
     let _ = writeln!(out, "# TYPE {name} gauge");
     let _ = writeln!(out, "{name}{{commit=\"{}\"}} 1", label_value(cladefs_core::BUILD_COMMIT));
-    let wals = daemon.wals();
-    if !wals.is_empty() {
-        let name = "cladefsd_wal_info";
+    if let Some(store) = daemon.peer_wal_store() {
+        let name = "cladefsd_peer_wal_info";
         let _ = writeln!(
             out,
-            "# HELP {name} The daemon's open durable volumes, by managed disk and persistent RFC 9562 UUIDv7."
+            "# HELP {name} The daemon's process-scoped Peer WAL backup store incarnation (RFC 9562 UUIDv7)."
         );
         let _ = writeln!(out, "# TYPE {name} gauge");
-        for entry in wals {
-            let disk = label_value(entry.metric_label());
-            let _ = writeln!(
-                out,
-                "{name}{{disk=\"{disk}\",wal_id=\"{}\"}} 1",
-                bucket_cell::layout::format_wal_uuid(entry.wal.id())
-            );
-        }
-        let samples: Vec<(&str, bucket_cell::host_disk::Sample)> = wals
-            .iter()
-            .filter_map(|entry| entry.device_space().map(|sample| (entry.metric_label(), sample)))
-            .collect();
-        if !samples.is_empty() {
-            let size = "cladefsd_wal_device_size_bytes";
-            family(&mut out, size, "gauge", "Total filesystem size of each POSIX WAL device.");
-            for &(disk, sample) in &samples {
-                let disk = label_value(disk);
-                let _ = writeln!(out, "{size}{{disk=\"{disk}\"}} {}", sample.size);
-            }
-            let free = "cladefsd_wal_device_free_bytes";
-            family(
-                &mut out,
-                free,
-                "gauge",
-                "Remaining free space available on each POSIX WAL device.",
-            );
-            for &(disk, sample) in &samples {
-                let disk = label_value(disk);
-                let _ = writeln!(out, "{free}{{disk=\"{disk}\"}} {}", sample.free);
-            }
-        }
+        let _ = writeln!(
+            out,
+            "{name}{{incarnation=\"{}\"}} 1",
+            bucket_cell::layout::format_wal_uuid(store.incarnation())
+        );
+        let active = "cladefsd_peer_wal_active_replicas";
+        family(
+            &mut out,
+            active,
+            "gauge",
+            "Active un-dropped Peer WAL backup replica sessions held on this host.",
+        );
+        let _ = writeln!(out, "{active} {}", store.active_count());
     }
     let name = "cladefsd_vm_build_info";
     let _ = writeln!(
@@ -1295,22 +1265,6 @@ fn render_rest(daemon: &Daemon, mut out: String, mut laps: Laps) -> String {
         let _ = writeln!(out, "# HELP {name} Bytes downloaded from the bucket.");
         let _ = writeln!(out, "# TYPE {name} counter");
         let _ = writeln!(out, "{name} {}", stats.downloaded);
-        // cladefs: by bucket, the daemon's own and those of other buckets' cells (TASK-633.4):
-        // what crosses to another cloud region shows here.
-        let by_bucket = crate::storage::bucket_stats_by_bucket(daemon);
-        let name = "cladefsd_object_storage_bucket_gets_total";
-        let _ = writeln!(out, "# HELP {name} GETs of each bucket, by its number.");
-        let _ = writeln!(out, "# TYPE {name} counter");
-        for (number, stats) in &by_bucket {
-            let gets = stats.requests(Request::Get) + stats.requests(Request::GetRange);
-            let _ = writeln!(out, "{name}{{bucket=\"{number}\"}} {gets}");
-        }
-        let name = "cladefsd_object_storage_bucket_downloaded_bytes_total";
-        let _ = writeln!(out, "# HELP {name} Bytes downloaded from each bucket, by its number.");
-        let _ = writeln!(out, "# TYPE {name} counter");
-        for (number, stats) in &by_bucket {
-            let _ = writeln!(out, "{name}{{bucket=\"{number}\"}} {}", stats.downloaded);
-        }
     }
     laps.lap("replication");
     render_grpc(&mut out);
@@ -1355,20 +1309,6 @@ fn render_grpc(out: &mut String) {
         for (labels, timed, counts) in &series {
             timed.render(out, &name, labels, counts);
         }
-    }
-    let name = "cladefsd_bucket_rewritable_wait_seconds";
-    let help = "How long serving gRPC calls waited for the bucket's backend to take another write \
-                of a key, a wait each, by service and method; service and method none, waits of \
-                no call's.";
-    family(out, name, "histogram", help);
-    let charged = crate::grpc::calls().flat_map(|calls| {
-        calls.rewritable().map(move |(method, timed)| {
-            (format!("service=\"{}\",method=\"{method}\"", calls.service()), timed)
-        })
-    });
-    let uncharged = ("service=\"none\",method=\"none\"".to_owned(), crate::grpc::uncharged());
-    for (labels, timed) in charged.chain([uncharged]) {
-        timed.render(out, name, &labels, &timed.counts());
     }
 }
 
@@ -1503,6 +1443,49 @@ fn render_upload_dispatch(daemon: &Daemon, out: &mut String) {
     );
     let _ = writeln!(out, "{name}{{kind=\"new\"}} {}", local.sealed_bytes_new);
     let _ = writeln!(out, "{name}{{kind=\"copied\"}} {}", local.sealed_bytes_copied);
+
+    single(
+        out,
+        "cladefsd_writer_cleanup_rounds_total",
+        "counter",
+        "Inline writer cleanup rounds that evaluated deletion on this host.",
+        local.cleanup_rounds,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_deleted_objects_total",
+        "counter",
+        "Dead cell data objects deleted inline by writers on this host.",
+        local.cleanup_deleted_objects,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_list_errors_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because listing refs/ failed.",
+        local.cleanup_list_errors,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_unrecognized_refs_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because refs/ held an unrecognized key or prefix.",
+        local.cleanup_unrecognized_refs,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_origin_errors_total",
+        "counter",
+        "Inline writer cleanup rounds skipped because a kept origin could not be recovered.",
+        local.cleanup_origin_errors,
+    );
+    single(
+        out,
+        "cladefsd_writer_cleanup_delete_errors_total",
+        "counter",
+        "Inline writer cleanup delete batches that failed and remain queued for retry.",
+        local.cleanup_delete_errors,
+    );
 }
 
 /// cladefs: the metrics of the daemon's live migrations, its FUSE mount of cells, its page cache,
@@ -1883,6 +1866,21 @@ pub(super) fn gauges_on(daemon: &Daemon) -> Vec<(&'static str, &'static str, u64
             "in_flight_limit_bytes",
             "The most of that the daemon holds before requests wait for it.",
             crate::memory::total_in_flight_on(daemon).budget(),
+        ),
+        (
+            "disk_commit_bytes",
+            "Memory held by F_DISK commit queues, pooled snapshot buffers, and copy/flush scratch.",
+            daemon.memory.disk_commits_total(),
+        ),
+        (
+            "disk_commit_limit_bytes",
+            "Governed limit on F_DISK commit queues and BlockDevice dirty/plan buffers.",
+            daemon.memory.disk_commits_limit(),
+        ),
+        (
+            "block_buffer_bytes",
+            "Memory held by open BlockDevice dirty_buf, plan_data, and plan_owners buffers.",
+            daemon.memory.block_buffers.held(),
         ),
     ];
     if let Some(limit) = slabs.total_cap() {

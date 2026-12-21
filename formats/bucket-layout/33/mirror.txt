@@ -1,3 +1,0 @@
-Mirror {
-    format: 33,
-}

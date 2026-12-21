@@ -2,7 +2,7 @@
 # Use of this source code is governed by a BSD-style license that can be
 # found in the LICENSE file.
 
-load("@crates//:defs.bzl", "all_crate_deps")
+load("@cladefs_crate_deps//:defs.bzl", "all_crate_deps")
 load("@rules_rust//cargo:defs.bzl", "cargo_build_script")
 load(
     "//tools/bazel:rust.bzl",
@@ -24,15 +24,7 @@ _CLADEFS_ALIASES = {
     "@crates//:tonic": "tonic",
 }
 
-exports_files([
-    "Cargo.toml",
-    "build/release_link.rs",
-])
-
-filegroup(
-    name = "proto_buf_yaml",
-    srcs = ["proto/buf.yaml"],
-)
+exports_files(["Cargo.toml"])
 
 filegroup(
     name = "peer_tls_testdata",
@@ -46,11 +38,7 @@ filegroup(
 
 cargo_build_script(
     name = "cladefs_build_script",
-    srcs = [
-        "build.rs",
-        "build/release_link.rs",
-        "//crates/cladefs_core:build/stamp.rs",
-    ],
+    srcs = ["build.rs"],
     build_script_env = {
         "CARGO_ENCODED_RUSTFLAGS": "-Cforce-frame-pointers=yes",
     },
@@ -199,9 +187,11 @@ cladefs_rust_binary(
     deps = _TEST_BIN_DEPS,
 )
 
+_SIM_SRCS = glob(["tests/sim/**/*.rs"])
+
 cladefs_rust_test(
     name = "madsim_test",
-    srcs = ["tests/madsim.rs", "tests/common/budgets.rs"] + glob(["tests/madsim/**/*.rs"]),
+    srcs = ["tests/madsim.rs", "tests/common/budgets.rs"] + _SIM_SRCS + glob(["tests/madsim/**/*.rs"]),
     crate_root = "tests/madsim.rs",
     # cladefs: board 16307: the control RPCs' budgets, as tests/common/budgets.rs judges them.
     compile_data = ["tests/budget-known"],
@@ -217,6 +207,7 @@ cladefs_rust_test(
     deps = _TEST_BIN_DEPS + [
         "//crates/block_device",
         "//crates/extent_device",
+        "//crates/fuzz_engine",
         "//crates/host_fs",
         "//crates/node_local",
         "//crates/sqlite_cladefs:sqlite_cladefs_madsim",
@@ -226,10 +217,13 @@ cladefs_rust_test(
 
 cladefs_rust_fuzz_test(
     name = "madsim_fuzz_test",
-    srcs = ["tests/madsim_fuzz.rs", "tests/madsim/world.rs"],
+    srcs = ["tests/madsim_fuzz.rs"] + _SIM_SRCS,
     crate_root = "tests/madsim_fuzz.rs",
     aliases = _CLADEFS_ALIASES,
     data = [":peer_tls_testdata"],
+    # Silence INFO daemon boot spam during high-throughput fuzzing (344 MB / 3 min otherwise);
+    # override with `--test_env=RUST_LOG=info` when debugging a crash replay.
+    env = {"RUST_LOG": "off"},
     proc_macro_deps = all_crate_deps(proc_macro = True, proc_macro_dev = True),
     tags = ["madsim", "fuzz"],
     target_compatible_with = select({
@@ -240,6 +234,7 @@ cladefs_rust_fuzz_test(
     deps = [":cladefs_for_test"] + _TEST_INTERNAL_DEPS + [
         "//crates/host_fs",
         "//crates/node_local",
+        "@crates//:futures",
         "@crates//:log",
         "@crates//:madsim-tokio",
         "@crates//:tonic",
@@ -261,6 +256,7 @@ _INTEGRATION_TESTS = {
     "cladefsctl": {"linux": False, "common": True, "bins": ["cladefsctl", "cladefsd"], "data": [], "isolated": True},
     # board 17698: a cold restart's anonymous memory against `[memory] bytes`, sampled from /proc.
     "cold_restart_memory": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [], "timeout": "long"},
+    "fdisk_density_memory": {"linux": True, "common": False, "bins": ["cladefsd"], "data": [], "timeout": "long"},
     # exclusive, one test at a time: its wall-clock budget test
     # (cells_are_made_within_their_budget_on_a_spaced_bucket) runs with nothing beside it, no other
     # target nor another of its own tests (the isolated runner's 4 workers otherwise; board 16444).
@@ -319,12 +315,11 @@ _CLI_PROGRAMS = [
     ":cladefs-memory-driver",
     ":cladefs-rewind-s3",
     "//crates/bucket_cell:cladefs-gc-fill",
-    "//crates/cladefs_9p_guest:cladefs-9pd",
     "//crates/cladefs_fskit:cladefs-setup",
     "//crates/cladefs_gofer:cladefs-gofer",
-    "//crates/cladefs_lisafs_guest:cladefs-lisafsd",
-    "//crates/cladefs_nfs_guest:cladefs-nfsd",
-    "//crates/libmachine-agent:libmachine-agent",
+    "//crates/cladefs_guest:cladefs-guest",
+    "//crates/fused_guest:fused-guest-localize",
+    "//crates/libmachine_agent:libmachine-agent",
     "//crates/machined:machined",
     "//crates/sqlite_cladefs:cladefs-rewind-driver",
 ]

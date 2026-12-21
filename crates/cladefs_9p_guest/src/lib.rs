@@ -12,6 +12,8 @@
 pub mod wire;
 
 #[cfg(target_os = "linux")]
+pub mod daemon;
+#[cfg(target_os = "linux")]
 pub mod server;
 
 /// Default `AF_VSOCK` port on which `cladefs-9pd` listens inside the `unkernel` guest.

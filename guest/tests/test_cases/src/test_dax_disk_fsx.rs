@@ -63,8 +63,8 @@ const CRASH_PORT: u32 = 5089;
 mod host {
     use super::*;
     use crate::common::{
-        cladefs_guest_should_run, control, create_disk_cell, give_to_the_jail, setup_rootfs,
-        spawn_host_daemon, wait_closed,
+        ManagedDaemon, cladefs_guest_should_run, control, create_disk_cell, give_to_the_jail,
+        setup_rootfs, spawn_host_daemon, wait_closed,
     };
     use crate::vm::Vm;
     use crate::{ShouldRun, Test, TestOutcome, TestSetup};
@@ -90,35 +90,6 @@ RUN apk add --no-cache xfsprogs xfsprogs-extra util-linux
     /// `governor::disk_reclaim_watermark(288 MiB) = 144 MiB` triggers `pid_cgroup_pressured`
     /// once Firecracker exceeds 144 MiB while swap remains enabled to avoid OOM kills.
     const TIGHT_CGROUP_MAX: u64 = 288 * MIB;
-
-    /// Guard that stops, reaps, and unregisters a test-spawned `cladefsd` process.
-    struct ManagedDaemon<'a> {
-        test_setup: &'a TestSetup,
-        child: std::process::Child,
-    }
-
-    impl<'a> ManagedDaemon<'a> {
-        fn new(test_setup: &'a TestSetup, child: std::process::Child) -> Self {
-            Self { test_setup, child }
-        }
-
-        fn stop(mut self) {
-            let pid = self.child.id();
-            let _ = self.child.kill();
-            let _ = self.child.wait();
-            let _ = self.test_setup.unregister_cleanup_pid(pid);
-        }
-    }
-
-    impl Drop for ManagedDaemon<'_> {
-        fn drop(&mut self) {
-            if matches!(self.child.try_wait(), Ok(None)) {
-                let _ = self.child.kill();
-                let _ = self.child.wait();
-            }
-            let _ = self.test_setup.unregister_cleanup_pid(self.child.id());
-        }
-    }
 
     #[derive(Debug, Default)]
     struct DiskReclaimMetrics {

@@ -1,0 +1,37 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+load("@cladefs_crate_deps//:defs.bzl", "aliases", "all_crate_deps")
+load("//tools/bazel:rust.bzl", "cladefs_rust_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files([
+    "Cargo.toml",
+    "src/main.rs",
+])
+
+filegroup(
+    name = "crate_files",
+    srcs = glob(["Cargo.toml", "src/**/*"], allow_empty = True),
+)
+
+# The fused program's source, which //gpl compiles for wasm64 and links into the kernel.
+filegroup(
+    name = "srcs",
+    srcs = glob(["src/**/*.rs"]),
+)
+
+# The host's build of it: clippy's, and cli_refusals_test's (its usage refusals).
+cladefs_rust_binary(
+    name = "cladefs-guest",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    deps = [
+        "//crates/cladefs_9p_guest",
+        "//crates/cladefs_lisafs_guest",
+        "//crates/cladefs_nfs_guest",
+    ] + all_crate_deps(normal = True),
+)

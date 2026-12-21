@@ -80,6 +80,16 @@ SCALES = {
         "go_fuzz": {"secs": 15, "timeout": 30},
         "fdisk": {"shards": 4, "seeds": 4, "ops": 150, "timeout": 90},
         "proptest": {"cases": 4_096, "timeout": 60},
+        "unkernel": {
+            "abi_secs": 30,
+            "hostile_ops": 10_000,
+            "xfs_seeds": 4,
+            "xfs_ops": 200,
+            "crash_rounds": 6,
+            "corrupt_cases": 48,
+            "gofer_rounds": 3,
+            "timeout": 120,
+        },
     },
     # hotbed's nodes: see the module's docs.
     "hotbed": {
@@ -91,6 +101,16 @@ SCALES = {
         "go_fuzz": {"secs": 1_800, "timeout": 180},
         "fdisk": {"shards": 8, "seeds": 16, "ops": 150, "timeout": 180},
         "proptest": {"cases": 16_384, "timeout": 120},
+        "unkernel": {
+            "abi_secs": 300,
+            "hostile_ops": 50_000,
+            "xfs_seeds": 12,
+            "xfs_ops": 300,
+            "crash_rounds": 20,
+            "corrupt_cases": 160,
+            "gofer_rounds": 10,
+            "timeout": 240,
+        },
     },
     # A few minutes of each, its shards more than one: the workflows' plumbing tried.
     "smoke": {
@@ -102,6 +122,16 @@ SCALES = {
         "go_fuzz": {"secs": 5, "timeout": 30},
         "fdisk": {"shards": 2, "seeds": 1, "ops": 30, "timeout": 60},
         "proptest": {"cases": 32, "timeout": 30},
+        "unkernel": {
+            "abi_secs": 3,
+            "hostile_ops": 1_000,
+            "xfs_seeds": 1,
+            "xfs_ops": 50,
+            "crash_rounds": 2,
+            "corrupt_cases": 8,
+            "gofer_rounds": 1,
+            "timeout": 60,
+        },
     },
 }
 
@@ -122,8 +152,8 @@ def plan(name, night):
     scale = SCALES[name]
     seed = int(night.strftime("%Y%m%d")) * SEEDS_PER_NIGHT + scale["offset"]
     madsim, hostile, soak = scale["madsim"], scale["hostile"], scale["soak"]
-    fuzz, go_fuzz, fdisk, proptest = (
-        scale["fuzz"], scale["go_fuzz"], scale["fdisk"], scale["proptest"]
+    fuzz, go_fuzz, fdisk, proptest, unkernel = (
+        scale["fuzz"], scale["go_fuzz"], scale["fdisk"], scale["proptest"], scale["unkernel"]
     )
     planned = {
         "name": name,
@@ -161,6 +191,17 @@ def plan(name, night):
             "seed": seed,
             "timeout": proptest["timeout"],
         },
+        "unkernel": {
+            "seed": seed,
+            "abi_secs": unkernel["abi_secs"],
+            "hostile_ops": unkernel["hostile_ops"],
+            "xfs_seeds": unkernel["xfs_seeds"],
+            "xfs_ops": unkernel["xfs_ops"],
+            "crash_rounds": unkernel["crash_rounds"],
+            "corrupt_cases": unkernel["corrupt_cases"],
+            "gofer_rounds": unkernel["gofer_rounds"],
+            "timeout": unkernel["timeout"],
+        },
     }
     for hunter, values in planned.items():
         if isinstance(values, dict) and not 0 < values["timeout"] <= MOST_MINUTES:
@@ -186,8 +227,8 @@ def fuzz_run(secs, budget, targets, cpus):
 
 def table(planned):
     """The scale, as Markdown, for the run's summary."""
-    madsim, hostile, fuzz, fdisk, proptest = (
-        planned[key] for key in ("madsim", "hostile", "fuzz", "fdisk", "proptest")
+    madsim, hostile, fuzz, fdisk, proptest, unkernel = (
+        planned[key] for key in ("madsim", "hostile", "fuzz", "fdisk", "proptest", "unkernel")
     )
     rows = [
         ("madsim", f"{madsim['count']:,} seeds from {madsim['first']}, "
@@ -199,6 +240,9 @@ def table(planned):
         ("F_DISK shadow fuzz", f"{fdisk['seeds']} seeds of {fdisk['ops']} ops x "
                                f"{len(fdisk['shards'])} shards"),
         ("proptest", f"{proptest['cases']:,} cases a test, from seed {proptest['seed']}"),
+        ("unkernel torture", f"ABI {unkernel['abi_secs']} s, {unkernel['xfs_seeds']} XFS seeds, "
+                             f"{unkernel['crash_rounds']} crashes, {unkernel['corrupt_cases']} "
+                             f"corrupt images, {unkernel['gofer_rounds']} gofer rounds"),
     ]
     lines = [f"### Hunters' scale: {planned['name']}", "", "| hunter | runs |", "| --- | --- |"]
     lines += [f"| {hunter} | {runs} |" for hunter, runs in rows]

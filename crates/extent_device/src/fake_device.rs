@@ -606,8 +606,8 @@ pub struct FakeDevice {
     /// cladefs: its host's grants, if it holds one before it writes (`FakeDevice::with_grants`).
     grants: Option<Arc<Grants>>,
     /// cladefs: simulated host storage format ratchet version (`Device::storage_version`),
-    /// defaulting to `u32::MAX` (latest supported by build) so tests exercise current formats
-    /// unless pinned to an older storage version via `with_storage_version` / `set_storage_version`.
+    /// defaulting to `CURRENT_STORAGE` so tests exercise current formats unless pinned to another
+    /// storage version via `with_storage_version` / `set_storage_version`.
     storage_version: Arc<AtomicU32>,
 }
 
@@ -653,7 +653,7 @@ impl FakeDevice {
             known_open: OpenExtents::default(),
             atomic_commits: false,
             grants: None,
-            storage_version: Arc::new(AtomicU32::new(u32::MAX)),
+            storage_version: Arc::new(AtomicU32::new(formats::gates::CURRENT_STORAGE)),
         }
     }
 

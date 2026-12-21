@@ -11,7 +11,6 @@
 //!   `formats/ephemeral-host`) and `cell_dir::Marker::read` (seeded from `formats/cell-records`)
 
 use std::future::Future;
-use std::path::Path;
 use std::pin::Pin;
 use std::task::{Context, Poll, RawWaker, RawWakerVTable, Waker};
 use std::time::Duration;
@@ -525,7 +524,6 @@ fn fuzz_ephemeral_host_and_cell_records() {
             let roundtrip: Entry =
                 ephemeral_host::decode(&reencoded).expect("re-encoded entry decodes");
             assert_eq!(roundtrip, entry);
-            let _ = ephemeral_host::staging(&entry.path, entry.epoch);
         }
         if let Ok(incarnation) = ephemeral_host::decode::<u64>(input) {
             let reencoded = ephemeral_host::encode(&incarnation).expect("incarnation re-encodes");
@@ -543,9 +541,6 @@ fn fuzz_ephemeral_host_and_cell_records() {
             assert_eq!(roundtrip.peer, marker.peer);
             assert_eq!(roundtrip.incarnation, marker.incarnation);
             assert_eq!(roundtrip.token, marker.token);
-        }
-        if let Ok(s) = std::str::from_utf8(input) {
-            let _ = ephemeral_host::staging(Path::new(s), 0x1234);
         }
     });
 

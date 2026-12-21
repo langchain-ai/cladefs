@@ -69,7 +69,7 @@ pub(super) struct ReclaimGuard<'a> {
 }
 
 impl ReclaimGuard<'_> {
-    pub fn check(&self, clean: &[(u64, u64, u64, u64)]) -> Result<(), String> {
+    pub fn check(&self, clean: &[(u64, u64, u64, u64)]) -> Result<(), Error> {
         // Disjoint commits can advance the disk generation. Only a change to
         // the protected victim itself invalidates verification.
         for &(node, start, end, _) in clean {
@@ -79,8 +79,8 @@ impl ReclaimGuard<'_> {
             let protected = covers(self.protected, start..end);
             if dirty || node_gen > self.scan_gen || lazy || !protected {
                 self.monitor.counters.reclaim_errors.fetch_add(1, Ordering::Relaxed);
-                return Err(self.monitor.conflict(self.id, format!(
-                    "reclaim node={node} offset={start:#x} end={end:#x} dirty={dirty} lazy={lazy} wp={protected} node_gen={node_gen} scan_gen={}", self.scan_gen)));
+                return Err(Error::conflict(self.monitor.conflict(self.id, format!(
+                    "reclaim node={node} offset={start:#x} end={end:#x} dirty={dirty} lazy={lazy} wp={protected} node_gen={node_gen} scan_gen={}", self.scan_gen))));
             }
         }
         Ok(())
@@ -176,7 +176,7 @@ impl<B> FlushShared<B> {
         monitor: &disk_metrics::Monitor,
         disk: u64,
         entries: &[Entry],
-    ) -> Result<(), String> {
+    ) -> Result<(), Error> {
         let range = |entry: &Entry| {
             let (Entry::Zeros { offset, len }
             | Entry::Lazy { offset, len }
@@ -185,7 +185,9 @@ impl<B> FlushShared<B> {
             offset..offset.saturating_add(len)
         };
         if entries.windows(2).any(|pair| range(&pair[0]).end > range(&pair[1]).start) {
-            return Err(monitor.conflict(disk, "overlapping or unsorted map entries".into()));
+            return Err(Error::conflict(
+                monitor.conflict(disk, "overlapping or unsorted map entries".into()),
+            ));
         }
         let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
             return Ok(());
@@ -221,7 +223,9 @@ impl<B> FlushShared<B> {
             pending.find_map(check)
         };
         if let Some((entry, pending)) = conflict {
-            return Err(monitor.conflict(disk, format!("map={entry:#x?} pending={pending:#x?}")));
+            return Err(Error::conflict(
+                monitor.conflict(disk, format!("map={entry:#x?} pending={pending:#x?}")),
+            ));
         }
         Ok(())
     }

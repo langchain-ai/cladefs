@@ -34,7 +34,6 @@ mod capacity;
 mod delete;
 mod fork;
 mod hold;
-mod making;
 mod open;
 mod stat;
 mod wal;
@@ -43,7 +42,6 @@ pub(crate) use capacity::*;
 pub(crate) use delete::*;
 pub(crate) use fork::*;
 pub(crate) use hold::*;
-pub(crate) use making::*;
 pub(crate) use open::*;
 pub(crate) use stat::*;
 pub(crate) use wal::*;
@@ -109,7 +107,7 @@ pub(super) const CLOSING_WAIT: std::time::Duration = std::time::Duration::from_s
 /// `ShareVersion`, `Versions`, `StatCell`, `LogicalCapacity`, `ForkCell`, `PlaceCell`,
 /// `MakePublic`) wait for a going connection's close upload/checkpoint or another daemon operation
 /// to release the cell (board 16200, board 16427): waiting only [`CLOSING_WAIT`] returned `EBUSY`
-/// whenever a closing connection's segment upload / checkpoint PUT and head swap took more than
+/// whenever a closing connection's segment upload / checkpoint PUT and acknowledgement took more than
 /// 10 s over a slow uplink, even though nobody else held the cell. Live non-going writers are
 /// either used directly (where allowed) or refused `EBUSY` immediately (for exclusive ops like
 /// `DeleteCell`), mounted cells fail `EBUSY` immediately, and caller disconnects still abort the
@@ -133,34 +131,13 @@ pub(super) fn cell_dir_key(path: &Path) -> PathBuf {
     })
 }
 
-/// How long [`sync_unuploaded`] waits before trying a failed upload again, at first, and at most.
-const UNUPLOADED_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
-const UNUPLOADED_RETRY_MOST: std::time::Duration = std::time::Duration::from_secs(10);
-
-/// Delay between retries of pending uploads and tombstone removal.
-struct Backoff {
-    next: std::time::Duration,
-    most: std::time::Duration,
-}
-
-impl Backoff {
-    fn unuploaded() -> Self {
-        Self { next: UNUPLOADED_RETRY_FIRST, most: UNUPLOADED_RETRY_MOST }
-    }
-
-    async fn wait(&mut self) {
-        tokio::time::sleep(self.next).await;
-        self.next = (self.next * 2).min(self.most);
-    }
-}
-
 #[cfg(all(any(test, feature = "testing"), not(madsim)))]
-pub fn daemon_bucket() -> Result<Arc<bucket_cell::object_bucket::RoutedBucket>, Errno> {
+pub fn daemon_bucket() -> Result<Arc<bucket_cell::object_bucket::ObjectBucket>, Errno> {
     daemon_bucket_on(Daemon::process())
 }
 
 #[cfg(all(test, target_os = "linux", not(madsim)))]
-pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::RoutedBucket>>) {
+pub(super) fn use_bucket(bucket: impl Into<Arc<bucket_cell::object_bucket::ObjectBucket>>) {
     crate::storage::use_bucket_on(Daemon::process(), bucket);
 }
 

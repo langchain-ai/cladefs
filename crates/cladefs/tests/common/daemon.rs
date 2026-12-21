@@ -158,22 +158,6 @@ impl Daemon {
         }
     }
 
-    /// Forks `from` onto a daemon-chosen disk (`ForkCell`), optionally into `target_tenant`.
-    pub fn fork(
-        &mut self,
-        from: CellId,
-        target_tenant: Option<u64>,
-    ) -> Result<CellId, tonic::Status> {
-        let request = ForkCellRequest {
-            tenant: from.tenant,
-            cell: from.id,
-            target_tenant,
-            ..Default::default()
-        };
-        let response = self.runtime.block_on(self.client.fork_cell(request))?.into_inner();
-        Ok(CellId { tenant: response.tenant, id: response.cell })
-    }
-
     /// Makes a version of `from` (`MakeVersion`), and returns it.
     pub fn version(&mut self, from: CellId) -> Result<cladefs::CellVersion, tonic::Status> {
         let request = MakeVersionRequest { tenant: from.tenant, cell: from.id, keep_last: 0 };

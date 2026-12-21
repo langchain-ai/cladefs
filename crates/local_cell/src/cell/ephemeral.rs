@@ -341,7 +341,7 @@ impl LocalCheckpoint {
     #[deny(clippy::arithmetic_side_effects, clippy::indexing_slicing)]
     fn decode(bytes: &[u8], keys: &dyn extent_frame::Keys) -> Result<Self, Error> {
         let extent_frame::table::Decoded { footer, entries, .. } =
-            extent_frame::table::decode(bytes, keys, bucket_cell::layout::FORMAT)
+            extent_frame::table::decode(bytes, keys, bucket_cell::layout::DATA_FOOTER_FORMAT)
                 .context("decoding an ephemeral cell's local checkpoint")?;
         let Rest {
             parent,
@@ -477,8 +477,8 @@ impl LocalCheckpoint {
         dir: &D,
         encrypting: impl bucket_cell::layout::KeyArg,
     ) -> Result<u64, Error> {
-        let bucket_format = super::bucket_layout_format(dir.host(), None);
-        let dir_format = crate::layout::format_for_dir(dir);
+        let bucket_format = super::bucket_layout_format(dir.host(), None)?;
+        let dir_format = crate::layout::format_for_dir(dir)?;
         let encoded = self.try_encode_as(encrypting, bucket_format, dir_format)?;
         let len = encoded.len() as u64;
         dir.replace(LOCAL_CHECKPOINT, &encoded)
@@ -512,7 +512,7 @@ fn ephemeral_next_sequence(
 }
 
 /// The key of the runs of segment `number` of `cell`, an ephemeral cell's (see the module's docs):
-/// of epoch 0, at format 38's flat keys, as no bucket keys it ([`PATHS`]).
+/// of epoch 0, using flat keys, as no bucket keys it ([`PATHS`]).
 pub(crate) fn key(cell: CellId, number: u64) -> String {
     bucket_cell::layout::flat::segment(cell, number, 0)
 }
@@ -690,7 +690,7 @@ impl<D: Dir> Recovering<D> {
         mut options: Options,
         opening: EphemeralOpening,
     ) -> Result<LocalCell<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet } = self;
         let CellFile { block_size, cell, bucket, capacity, kind, version, ephemeral, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
@@ -708,7 +708,7 @@ impl<D: Dir> Recovering<D> {
         );
         let segment = |number| SegmentId { cell: cell.id, number };
         // Close any segments left open at a crash in place as Encryption::Sectors.
-        recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
+        recovered.close(&*dir, cell, &keys, true, bucket_ratchet.as_deref())?;
 
         // Its extents: its parent's version's (if forked), its local checkpoint's over them, its
         // WAL's over those.
@@ -947,7 +947,7 @@ impl<D: Dir> Recovering<D> {
             keys,
             ephemeral: Some(Ephemeral::of(cell, &checkpoint, unpunched, pending_unlinks)),
             checkpoint_bytes,
-            bucket_storage,
+            bucket_ratchet,
             paths: PATHS,
             local_punch_enabled: false,
             local_punch: LocalPunchState::default(),
@@ -964,13 +964,13 @@ impl<D: Dir> Recovering<D> {
     /// reading its parent's version from the bucket, closing any open segment left by a crash
     /// (board 14975). Used by `PromoteEphemeralCell` to re-pack live extents into bucket segments.
     pub fn open_ephemeral_delta(self, keys: Arc<Ring>) -> Result<EphemeralDelta<D>, Error> {
-        let Self { dir, taken, claim, file, wal: mut recovered, bucket_storage } = self;
+        let Self { dir, taken, claim, file, wal: mut recovered, bucket_ratchet } = self;
         let CellFile { cell, capacity, ephemeral, version, .. } = file;
         ensure!(ephemeral, "cell {cell} is no ephemeral cell's");
         ensure!(version.is_none(), "an ephemeral cell is at no version");
         let checkpoint = LocalCheckpoint::read_under(&*dir, &keys.of(cell.id))?;
         // Close any segments left open at a crash in place as `Encryption::Sectors`.
-        recovered.close(&*dir, cell, &keys, true, bucket_storage)?;
+        recovered.close(&*dir, cell, &keys, true, bucket_ratchet.as_deref())?;
 
         let mut replay = Ephemeral::of(cell, &checkpoint, BTreeSet::new(), BTreeSet::new());
         for (footer, number) in &recovered.segments {
@@ -1384,12 +1384,20 @@ impl<D: Dir> LocalCell<D> {
         encrypting: impl bucket_cell::layout::KeyArg,
         extra: impl FnOnce(&mut crate::Making<'_, D>) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        Self::make_described(dir, description, bucket, kind, (None, true, None), |making| {
-            extra(making)?;
-            let dir = making.dir();
-            checkpoint.write(dir, encrypting)?;
-            StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)
-        })
+        let unmade_marker = bucket.map(|_| crate::host::UNMADE_OWNED_MARKER);
+        Self::make_described(
+            dir,
+            description,
+            bucket,
+            kind,
+            (None, true, unmade_marker),
+            |making| {
+                extra(making)?;
+                let dir = making.dir();
+                checkpoint.write(dir, encrypting)?;
+                StartFile::read(dir)?.0.write(dir, checkpoint.last_commit)
+            },
+        )
     }
 
     /// cladefs: whether its cell is ephemeral (doc-25, TASK-698.2).

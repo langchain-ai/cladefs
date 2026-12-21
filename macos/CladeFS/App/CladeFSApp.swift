@@ -130,9 +130,10 @@ private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CCh
     return value.withCString { body($0) }
 }
 
-/// Locates `unkernel.wasm` and `cladefs-lisafsd` bundled inside the embedded FSKit extension (or
-/// host app resources) so `CladeFS.app` can format & grow newly created XFS cells in-process.
-func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String) {
+/// Locates the fused guest `unkernel-fs-hardened` (the `unkernel` kernel with `lisafsd` linked
+/// into it, compiled by `wasm2c`) bundled inside the embedded FSKit extension (or host app
+/// resources), so that `CladeFS.app` can make new XFS images and cells in-process.
+func locateBundledFusedGuest() throws -> String {
     #if SETUP_TESTS
     let extensions = Bundle.main.bundleURL.deletingLastPathComponent()
     #else
@@ -140,27 +141,14 @@ func locateBundledUnkernelArtifacts() throws -> (kernel: String, lisafsd: String
     #endif
     let appexURL = extensions.appendingPathComponent("CladeFSExtension.appex", isDirectory: true)
     let candidates: [Bundle] = [Bundle(url: appexURL), Bundle.main].compactMap { $0 }
-    var kernelPath: String?
-    var lisafsdPath: String?
-    for b in candidates {
-        if kernelPath == nil, let p = b.path(forResource: "unkernel-fs-hardened", ofType: nil) {
-            kernelPath = p
-        }
-        if kernelPath == nil, let p = b.path(forResource: "unkernel", ofType: "wasm") {
-            kernelPath = p
-        }
-        if lisafsdPath == nil, let p = b.path(forResource: "cladefs-lisafsd", ofType: nil) {
-            lisafsdPath = p
-        }
-    }
-    guard let kernel = kernelPath, let lisafsd = lisafsdPath else {
+    guard let kernel = candidates.lazy.compactMap({ $0.path(forResource: "unkernel-fs-hardened", ofType: nil) }).first else {
         throw NSError(
             domain: NSPOSIXErrorDomain,
             code: Int(ENOENT),
-            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel-fs-hardened/unkernel.wasm or cladefs-lisafsd in CladeFS.app"]
+            userInfo: [NSLocalizedDescriptionKey: "Missing bundled unkernel-fs-hardened in CladeFS.app"]
         )
     }
-    return (kernel, lisafsd)
+    return kernel
 }
 
 /// Manages the lifetime of the in-process `CladefsDaemon` C handle with fine-grained reference
@@ -278,8 +266,7 @@ final class DaemonController: @unchecked Sendable {
 
     func createXfsCell(
         capacityBytes: UInt64,
-        kernelPath: String,
-        lisafsdPath: String
+        kernelPath: String
     ) -> Result<String, NSError> {
         guard let h = borrowHandle() else {
             return .failure(NSError(
@@ -293,19 +280,16 @@ final class DaemonController: @unchecked Sendable {
         var cellBuf = [CChar](repeating: 0, count: 128)
         var errBuf = [CChar](repeating: 0, count: 1024)
         let rc: Int32 = kernelPath.withCString { kPtr in
-            lisafsdPath.withCString { lPtr in
-                cladefs_daemon_create_xfs_cell(
-                    h,
-                    0,
-                    capacityBytes,
-                    kPtr,
-                    lPtr,
-                    &cellBuf,
-                    cellBuf.count,
-                    &errBuf,
-                    errBuf.count
-                )
-            }
+            cladefs_daemon_create_xfs_cell(
+                h,
+                0,
+                capacityBytes,
+                kPtr,
+                &cellBuf,
+                cellBuf.count,
+                &errBuf,
+                errBuf.count
+            )
         }
         if rc != 0 {
             let msg = String(cString: errBuf)
@@ -837,15 +821,11 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
     }
 
     func createXfsCell(capacityBytes: UInt64, mountImmediately: Bool) async throws -> String {
-        let artifacts = try locateBundledUnkernelArtifacts()
+        let kernel = try locateBundledFusedGuest()
         let controller = daemonController
         let cellID: String = try await withCheckedThrowingContinuation { cont in
             DispatchQueue.global(qos: .userInitiated).async {
-                let res = controller.createXfsCell(
-                    capacityBytes: capacityBytes,
-                    kernelPath: artifacts.kernel,
-                    lisafsdPath: artifacts.lisafsd
-                )
+                let res = controller.createXfsCell(capacityBytes: capacityBytes, kernelPath: kernel)
                 cont.resume(with: res)
             }
         }
@@ -949,13 +929,7 @@ final class CladeFSModel: NSObject, NSWindowDelegate, ObservableObject {
     // The undeclared --rdonly flag crashes the macOS 27 option parser.
     @available(macOS 27.0, *)
     static func mountVolume(_ resource: FSResource, readOnly: Bool) async throws -> URL {
-        if let local = resource as? FSPathURLResource {
-            let image = local.url
-            try await Task.detached(priority: .userInitiated) {
-                try GuestTools.prepareMount(image)
-            }.value
-        }
-        return try await withCheckedThrowingContinuation { cont in
+        try await withCheckedThrowingContinuation { cont in
             FSClient.shared.mountSingleVolume(
                 resource: resource,
                 bundleID: Self.extensionBundleID,
@@ -1229,7 +1203,7 @@ struct MountTargetView: View {
             .formStyle(.grouped)
             .frame(height: 120)
             .disabled(mounting)
-            Text("NTFS images use a Linux driver downloaded on first use.")
+            Text("CladeFS mounts XFS only.")
                 .foregroundStyle(.secondary)
             if let errorMessage {
                 Text(errorMessage).foregroundStyle(.red).textSelection(.enabled)

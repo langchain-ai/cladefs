@@ -1,0 +1,26 @@
+# Mutant (board 18874 / TLA+ writerPrefixes): list <C>refs/ flat key by key (bucket::list)
+# instead of by delimiter (refs::list_bounded), allowing an ephemeral migration or promotion across
+# listing pages to hide a live origin so inline cleanup deletes its checkpoint and data.
+# Killer: handoff::writer_inline_cleanup_preserves_migrating_and_promoting_origins
+--- a/crates/bucket_cell/src/cleanup.rs
++++ b/crates/bucket_cell/src/cleanup.rs
+@@ -52,3 +52,18 @@
+ pub async fn list_refs(bucket: &impl Bucket, cell: CellId) -> Result<ListedRefs, bucket::Error> {
+-    crate::refs::list_bounded(bucket, cell, CLEANUP_ATTEMPTS).await
++    let prefix = layout::references(cell);
++    let listed = bucket::list(bucket, &prefix).await.map_err(|r| bucket::Error::Refused(r.refusal))?;
++    let mut combined = ListedRefs::default();
++    for meta in listed {
++        match layout::referenced_at_key(&prefix, &meta.key) {
++            Some(at) => {
++                combined.ats.insert(at);
++            }
++            None => {
++                if combined.unrecognized.is_none() {
++                    combined.unrecognized = Some(meta.key);
++                }
++            }
++        }
++    }
++    Ok(combined)
+ }

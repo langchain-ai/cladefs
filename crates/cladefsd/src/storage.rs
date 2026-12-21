@@ -7,7 +7,7 @@
 
 use crate::Daemon;
 use bucket_cell::cache::Cache;
-use bucket_cell::object_bucket::RoutedBucket;
+use bucket_cell::object_bucket::ObjectBucket;
 use cladefs_core::Errno;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -17,17 +17,9 @@ pub(super) fn bucket_stats(daemon: &Daemon) -> Option<bucket_cell::object_bucket
     daemon.bucket.get().map(|bucket| bucket.stats())
 }
 
-/// cladefs: what `daemon` asked of each bucket, its own and those of other buckets' cells
-/// (TASK-633.4), by number (`metrics`).
-pub(super) fn bucket_stats_by_bucket(
-    daemon: &Daemon,
-) -> Vec<(u16, bucket_cell::object_bucket::Stats)> {
-    daemon.bucket.get().map(|bucket| bucket.stats_by_bucket()).unwrap_or_default()
-}
-
 /// cladefs: the host's configured home bucket (`[bucket].url`), which `daemon`'s cells are kept
 /// in: `EIO` if it names none, as the daemon's host must (`crate::bucket::Host`, TASK-45).
-pub(crate) fn daemon_bucket_on(daemon: &Arc<Daemon>) -> Result<Arc<RoutedBucket>, Errno> {
+pub(crate) fn daemon_bucket_on(daemon: &Arc<Daemon>) -> Result<Arc<ObjectBucket>, Errno> {
     if let Some(bucket) = daemon.bucket.get() {
         return Ok(bucket.clone());
     }
@@ -52,8 +44,8 @@ pub(crate) fn daemon_bucket_on(daemon: &Arc<Daemon>) -> Result<Arc<RoutedBucket>
 /// and starts its stats watcher once, returning the canonical handle.
 pub(crate) fn install_daemon_bucket_on(
     daemon: &Arc<Daemon>,
-    bucket: Arc<RoutedBucket>,
-) -> Arc<RoutedBucket> {
+    bucket: Arc<ObjectBucket>,
+) -> Arc<ObjectBucket> {
     daemon
         .bucket
         .get_or_init(|| {
@@ -81,8 +73,8 @@ pub(super) fn upload_closed() -> bool {
 /// Makes `bucket` `daemon`'s, before any cell opens: for tests that put themselves between the
 /// daemon's cells and their objects.
 #[cfg(any(test, madsim))]
-pub(super) fn use_bucket_on(daemon: &Arc<Daemon>, bucket: impl Into<Arc<RoutedBucket>>) {
-    let bucket = Arc::new(daemon.host.host_cells().routed(bucket.into().for_host()));
+pub(super) fn use_bucket_on(daemon: &Arc<Daemon>, bucket: impl Into<Arc<ObjectBucket>>) {
+    let bucket = Arc::new(daemon.host.host_cells().isolate_bucket(&bucket.into()));
     let url = cladefs_core::host_cell::host_bucket_url_on(&daemon.host)
         .unwrap_or_else(|| "memory:///cells".to_owned());
     cladefs_core::host_cell::use_bucket_on(&daemon.host, &url, bucket.clone());

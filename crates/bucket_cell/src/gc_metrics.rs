@@ -96,8 +96,6 @@ pub struct ObjectSample {
 #[derive(Clone, Copy, Debug)]
 pub struct CellSample<'a> {
     pub cell: CellId,
-    /// True when this pass ran over a mirrored foreign-bucket copy (`Collector::collect_copy`).
-    pub foreign_copy: bool,
     /// True when the cell was unchanged since its last pass and skipped full recovery.
     pub skipped: bool,
     /// True when this pass removed a dead cell whole.
@@ -435,7 +433,6 @@ pub struct CellCounts {
     pub deleted: u64,
     pub removed: u64,
     pub skipped: u64,
-    pub foreign_copy: u64,
     pub forked: u64,
     pub replicated: u64,
     pub versions_total: u64,
@@ -449,7 +446,6 @@ impl Merge for CellCounts {
         self.deleted = self.deleted.saturating_add(other.deleted);
         self.removed = self.removed.saturating_add(other.removed);
         self.skipped = self.skipped.saturating_add(other.skipped);
-        self.foreign_copy = self.foreign_copy.saturating_add(other.foreign_copy);
         self.forked = self.forked.saturating_add(other.forked);
         self.replicated = self.replicated.saturating_add(other.replicated);
         self.versions_total = self.versions_total.saturating_add(other.versions_total);
@@ -558,7 +554,6 @@ pub struct TenantStats {
     pub deleted_cells: u64,
     pub removed_cells: u64,
     pub skipped_cells: u64,
-    pub foreign_copy_cells: u64,
     pub stored: Sum,
     pub reclaimed: Sum,
     pub versions: u64,
@@ -574,7 +569,6 @@ impl Default for TenantStats {
             deleted_cells: 0,
             removed_cells: 0,
             skipped_cells: 0,
-            foreign_copy_cells: 0,
             stored: Sum::default(),
             reclaimed: Sum::default(),
             versions: 0,
@@ -591,7 +585,6 @@ impl Merge for TenantStats {
         self.deleted_cells = self.deleted_cells.saturating_add(other.deleted_cells);
         self.removed_cells = self.removed_cells.saturating_add(other.removed_cells);
         self.skipped_cells = self.skipped_cells.saturating_add(other.skipped_cells);
-        self.foreign_copy_cells = self.foreign_copy_cells.saturating_add(other.foreign_copy_cells);
         self.stored.merge(other.stored);
         self.reclaimed.merge(other.reclaimed);
         self.versions = self.versions.saturating_add(other.versions);
@@ -651,9 +644,6 @@ impl Merge for SweepReport {
 impl Metric for SweepReport {
     fn observe(&mut self, cell: &CellSample<'_>) {
         self.cells.total = self.cells.total.saturating_add(1);
-        if cell.foreign_copy {
-            self.cells.foreign_copy = self.cells.foreign_copy.saturating_add(1);
-        }
         if cell.skipped {
             self.cells.skipped = self.cells.skipped.saturating_add(1);
         }
@@ -708,9 +698,6 @@ impl Metric for SweepReport {
 
         self.tenants.observe_key(tenant_key, |tenant| {
             tenant.cells = tenant.cells.saturating_add(1);
-            if cell.foreign_copy {
-                tenant.foreign_copy_cells = tenant.foreign_copy_cells.saturating_add(1);
-            }
             if cell.skipped {
                 tenant.skipped_cells = tenant.skipped_cells.saturating_add(1);
             }
@@ -769,13 +756,8 @@ impl SweepReport {
              cladefs_gc_cell_states{{state=\"live\"}} {}\n\
              cladefs_gc_cell_states{{state=\"deleted\"}} {}\n\
              cladefs_gc_cell_states{{state=\"removed\"}} {}\n\
-             cladefs_gc_cell_states{{state=\"skipped\"}} {}\n\
-             cladefs_gc_cell_states{{state=\"foreign_copy\"}} {}",
-            self.cells.live,
-            self.cells.deleted,
-            self.cells.removed,
-            self.cells.skipped,
-            self.cells.foreign_copy
+             cladefs_gc_cell_states{{state=\"skipped\"}} {}",
+            self.cells.live, self.cells.deleted, self.cells.removed, self.cells.skipped
         );
         if !self.formats.head_versions.is_empty() || !self.formats.lease_versions.is_empty() {
             let _ = writeln!(

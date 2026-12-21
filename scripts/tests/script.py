@@ -12,6 +12,9 @@ from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(SCRIPTS))
+# Bazel's py_test sets PYTHONSAFEPATH=1, which stops subprocess invocations of scripts/*.py
+# (and git hooks calling them) from adding scripts/ to sys.path to import pylib.
+os.environ.pop("PYTHONSAFEPATH", None)
 
 
 def load(name):

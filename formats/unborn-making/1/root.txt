@@ -129,7 +129,6 @@ Head {
     runs: [],
     checkpoint: None,
     versions: [],
-    replication: None,
     fast_wal: None,
     promoting: None,
     opened: Some(
