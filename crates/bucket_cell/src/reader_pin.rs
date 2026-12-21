@@ -351,9 +351,11 @@ impl PinKeeper {
                             );
                             crate::buggify::probe("read_only_pin_lease_expired");
                             task_status.mark_lost();
-                            // Receiver may already be dropped if the owner dropped without closing.
-                            let _ = done_tx.send(true);
-                            return;
+                            // Halt refreshes immediately (never resurrecting an expired pin), then
+                            // wait until the owner closes/drops before deleting our own pin object
+                            // so retries and closes do not leave expired pins behind.
+                            wait_stopped(&mut stop_rx).await;
+                            break;
                         }
                         let refresh = async {
                             crate::buggify::maybe_yield("read_only::before_refresh").await;
@@ -407,9 +409,8 @@ impl PinKeeper {
                                     );
                                     crate::buggify::probe("read_only_pin_lease_expired");
                                     task_status.mark_lost();
-                                    // Receiver may already be dropped if the owner dropped without closing.
-                                    let _ = done_tx.send(true);
-                                    return;
+                                    wait_stopped(&mut stop_rx).await;
+                                    break;
                                 }
                                 log::warn!(
                                     "cladefs: refreshing reader pin {} for cell {}: {err}",
@@ -428,9 +429,8 @@ impl PinKeeper {
                                 );
                                 crate::buggify::probe("read_only_pin_lease_expired");
                                 task_status.mark_lost();
-                                // Receiver may already be dropped if the owner dropped without closing.
-                                let _ = done_tx.send(true);
-                                return;
+                                wait_stopped(&mut stop_rx).await;
+                                break;
                             }
                         }
                     }

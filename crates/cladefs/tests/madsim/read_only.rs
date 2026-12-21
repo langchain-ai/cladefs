@@ -238,8 +238,8 @@ async fn make_version_waits_for_upload_and_fences_taken_over_writer() {
     assert!(violations.is_empty(), "protocol violations: {violations:?}");
 }
 
-/// An immutable SQLite version opened via `Opening::SqliteVersion` on a second host holds a
-/// non-expiring `VersionReader` reference (no `ReaderPin`), survives version drop + writer
+/// An immutable SQLite version opened via `Opening::SqliteVersion` on a second host holds one
+/// expiring `ReaderPin` through its shared `VersionReader`, survives version drop + writer
 /// overwrite + GC passes byte-for-byte, refuses late opens after drop, and lets GC reclaim the
 /// dropped version's objects once the last reader closes.
 #[madsim::test]
@@ -1688,4 +1688,463 @@ async fn version_fork_and_open_recover_from_reader_pin_expiry() {
         list_pins(&own, cell1).await.is_empty(),
         "version fork/open retries must leave zero leaked reader pins"
     );
+}
+
+/// Board 19244: wrong-kind version opens and mid-open `PIN_LIVE` expiry retries must never create
+/// or leave behind extra `ReaderPin`s:
+/// 1. Wrong-kind version opens (`DiskVersion` on a SQLite cell, `SqliteVersion` on a Disk cell)
+///    must reject with `EINVAL` before acquiring any `ReaderPin` (zero `reader-pins/` PUTs).
+/// 2. When `PinKeeper`'s own refresh loop detects local `PIN_LIVE` expiry — both when
+///    `remaining.is_zero()` fires on resume after a host pause before `VersionReader::recover`
+///    resumes, and when refresh updates fail/time out at the local lease deadline while the host
+///    keeps running — retrying the open must still delete the expired pin on
+///    `PinKeeper::release_arc` instead of leaking it until `PIN_STALE`.
+#[madsim::test]
+async fn wrong_kind_and_expired_pin_retry_leave_no_extra_reader_pins() {
+    use super::{Home, Kept, ROOTS, boot, control};
+    use bucket_cell::layout::{self, Kind};
+    use bucket_cell::object_bucket::ObjectBucket;
+    use bucket_cell::reader_pin::PIN_LIVE;
+    use cladefs::cladefsd::control::proto::{
+        CellKind, CreateCellRequest, ForkCellRequest, MakeVersionRequest, SyncCellRequest,
+    };
+    use futures::stream::BoxStream;
+    use object_store::path::Path as Location;
+    use object_store::{
+        CopyOptions, GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore,
+        PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    };
+    use std::path::Path;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Op {
+        Get,
+    }
+
+    struct Hook {
+        op: Op,
+        contains: String,
+        node: madsim::task::NodeId,
+        pause_node: bool,
+        hit: tokio::sync::oneshot::Sender<()>,
+        release: tokio::sync::oneshot::Receiver<()>,
+    }
+
+    struct HookStore {
+        inner: Arc<object_store::memory::InMemory>,
+        hook: Arc<Mutex<Option<Hook>>>,
+        pin_puts: Arc<AtomicUsize>,
+        fail_pin_updates: Arc<AtomicBool>,
+    }
+
+    impl std::fmt::Debug for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("HookStore")
+        }
+    }
+
+    impl HookStore {
+        fn new(inner: Arc<object_store::memory::InMemory>) -> Self {
+            Self {
+                inner,
+                hook: Arc::default(),
+                pin_puts: Arc::default(),
+                fail_pin_updates: Arc::default(),
+            }
+        }
+
+        fn arm_pause(
+            &self,
+            op: Op,
+            contains: impl Into<String>,
+            node: madsim::task::NodeId,
+            pause_node: bool,
+        ) -> (tokio::sync::oneshot::Receiver<()>, tokio::sync::oneshot::Sender<()>) {
+            let (hit_tx, hit_rx) = tokio::sync::oneshot::channel();
+            let (rel_tx, rel_rx) = tokio::sync::oneshot::channel();
+            *self.hook.lock().unwrap() = Some(Hook {
+                op,
+                contains: contains.into(),
+                node,
+                pause_node,
+                hit: hit_tx,
+                release: rel_rx,
+            });
+            (hit_rx, rel_tx)
+        }
+
+        fn take_matching(&self, op: Op, key: &str) -> Option<Hook> {
+            let mut slot = self.hook.lock().unwrap();
+            let matches = slot.as_ref().is_some_and(|h| {
+                h.op == op && key.contains(&h.contains) && madsim::plugin::node() == h.node
+            });
+            if matches { slot.take() } else { None }
+        }
+
+        async fn pause(matched: Option<Hook>) {
+            if let Some(hook) = matched {
+                if hook.pause_node {
+                    node_local::pause(hook.node);
+                }
+                let _ = hook.hit.send(());
+                let _ = hook.release.await;
+            }
+        }
+    }
+
+    impl std::fmt::Display for HookStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "HookStore")
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for HookStore {
+        async fn put_opts(
+            &self,
+            location: &Location,
+            payload: PutPayload,
+            opts: PutOptions,
+        ) -> object_store::Result<PutResult> {
+            if location.as_ref().contains("reader-pins/") {
+                if self.fail_pin_updates.load(Ordering::Acquire)
+                    && matches!(opts.mode, object_store::PutMode::Update(_))
+                {
+                    return Err(object_store::Error::Generic {
+                        store: "HookStore",
+                        source: "HTTP status server error (503 Service Unavailable): pin refresh blocked".into(),
+                    });
+                }
+                if matches!(opts.mode, object_store::PutMode::Create) {
+                    self.pin_puts.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &Location,
+            opts: PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &Location,
+            options: GetOptions,
+        ) -> object_store::Result<GetResult> {
+            let matched = self.take_matching(Op::Get, location.as_ref());
+            Self::pause(matched).await;
+            self.inner.get_opts(location, options).await
+        }
+
+        fn delete_stream(
+            &self,
+            locations: BoxStream<'static, object_store::Result<Location>>,
+        ) -> BoxStream<'static, object_store::Result<Location>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&Location>,
+        ) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&Location>,
+        ) -> object_store::Result<ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &Location,
+            to: &Location,
+            options: CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    let _ = cladefs::cladefsd::logging::to_stderr();
+    bucket_cell::buggify::disable();
+    let objects = Arc::new(object_store::memory::InMemory::new());
+    let hooked = Arc::new(HookStore::new(objects.clone()));
+    let bucket1 = Arc::new(ObjectBucket::new(hooked.clone(), ""));
+    let bucket2 = Arc::new(ObjectBucket::new(hooked.clone(), ""));
+    let own = ObjectBucket::new(objects.clone(), "");
+    let nodes: Vec<_> = [(1u8, bucket1), (2u8, bucket2)]
+        .into_iter()
+        .map(|(host, b)| {
+            let root = Path::new(ROOTS).join(format!("host{host}"));
+            node_local::build_node(
+                |builder| builder.name(format!("host{host}")).ip(control(host).ip()),
+                move || {
+                    let (root, home) = (root.clone(), Home::Shared(b.clone()));
+                    async move { boot(host, &root, home, Kept::NONE).await }
+                },
+            )
+        })
+        .collect();
+    let handle = madsim::runtime::Handle::current();
+    let node_ids: Vec<_> = nodes.iter().map(madsim::runtime::NodeHandle::id).collect();
+    let node = |idx: usize| handle.get_node(node_ids[idx]).unwrap();
+    let mgr = manager();
+
+    async fn list_pins(b: &ObjectBucket, cell: CellId) -> Vec<bucket_cell::bucket::Meta> {
+        b.list(&cell.prefix())
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| matches!(layout::kind(&m.key), Kind::ReaderPin { .. }))
+            .collect()
+    }
+
+    async fn make_version_of(
+        mgr: &madsim::runtime::NodeHandle,
+        writer: madsim::runtime::NodeHandle,
+        kind: CellKind,
+        tag: u64,
+    ) -> (CellId, u64, ExtentId, Vec<u8>) {
+        let made = mgr
+            .spawn(async move {
+                connect(1)
+                    .await
+                    .create_cell(CreateCellRequest {
+                        capacity: CAPACITY,
+                        kind: kind as i32,
+                        token: Some(10 + tag),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+            })
+            .await
+            .unwrap();
+        let cell = CellId { tenant: made.tenant, id: made.cell };
+        let ext = ExtentId { cell: cell.id, sequence: 1 };
+        let expected = block_of(tag, 1);
+        let payload = expected.clone();
+        writer
+            .spawn(async move {
+                let g = guest().await;
+                match kind {
+                    CellKind::Sqlite => g.open_sqlite_cell(cell).await.unwrap(),
+                    _ => g.open_cell(cell).await.unwrap(),
+                };
+                g.write(ext, 0, &payload).await.unwrap();
+                g.commit(Commit::Uploaded).await.unwrap();
+                g.close();
+            })
+            .await
+            .unwrap();
+        let vid = mgr
+            .spawn(async move {
+                let v = connect(1)
+                    .await
+                    .make_version(MakeVersionRequest {
+                        tenant: cell.tenant,
+                        cell: cell.id,
+                        keep_last: 0,
+                    })
+                    .await
+                    .unwrap()
+                    .into_inner()
+                    .version;
+                connect(1)
+                    .await
+                    .sync_cell(SyncCellRequest { tenant: cell.tenant, cell: cell.id })
+                    .await
+                    .unwrap();
+                v
+            })
+            .await
+            .unwrap();
+        (cell, vid, ext, expected)
+    }
+
+    let (sql_cell, sql_vid, sql_ext, sql_expected) =
+        make_version_of(&mgr, node(0), CellKind::Sqlite, 1).await;
+    let (disk_cell, disk_vid, _disk_ext, _disk_expected) =
+        make_version_of(&mgr, node(0), CellKind::Disk, 2).await;
+
+    // --- 1. Wrong-kind opens must fail EINVAL without acquiring any ReaderPin ---
+    assert_eq!(hooked.pin_puts.load(Ordering::SeqCst), 0);
+    node(1)
+        .spawn(async move {
+            let wrong_sql = guest().await;
+            assert_eq!(wrong_sql.open_disk_version(sql_cell, sql_vid).await, Err(Errno::EINVAL));
+            wrong_sql.close();
+
+            let wrong_disk = guest().await;
+            assert_eq!(
+                wrong_disk.open_sqlite_version(disk_cell, disk_vid).await,
+                Err(Errno::EINVAL)
+            );
+            wrong_disk.close();
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        hooked.pin_puts.load(Ordering::SeqCst),
+        0,
+        "wrong-kind version opens must never write a ReaderPin"
+    );
+    assert!(list_pins(&own, sql_cell).await.is_empty());
+    assert!(list_pins(&own, disk_cell).await.is_empty());
+
+    // Valid open right after the rejected wrong-kind opens writes exactly one pin.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let sql_expected_copy = sql_expected.clone();
+    let reader = node(1).spawn(async move {
+        let g = guest().await;
+        g.open_sqlite_version(sql_cell, sql_vid).await.unwrap();
+        assert_eq!(
+            g.read(sql_ext, 0, sql_expected_copy.len() as u64).await.unwrap(),
+            sql_expected_copy
+        );
+        let _ = ready_tx.send(());
+        let _ = close_rx.await;
+        g.close();
+    });
+    ready_rx.await.unwrap();
+    assert_eq!(hooked.pin_puts.load(Ordering::SeqCst), 1);
+    assert_eq!(list_pins(&own, sql_cell).await.len(), 1);
+    let _ = close_tx.send(());
+    reader.await.unwrap();
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    while !list_pins(&own, sql_cell).await.is_empty() {
+        assert!(madsim::time::Instant::now() < deadline, "reader pin did not delete after close");
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // --- 2. Mid-open PIN_LIVE expiry via `remaining.is_zero()` after node pause ---
+    // Pause host 2 on `/ckpt/` past `PIN_LIVE`, resume host 2 while keeping `/ckpt/` paused briefly
+    // so `PinKeeper`'s own timer wakes first and takes the `remaining.is_zero()` branch before
+    // `VersionReader::recover` resumes. Retrying must still delete the expired pin.
+    let (pause_cell, pause_vid, pause_ext, pause_expected) =
+        make_version_of(&mgr, node(0), CellKind::Disk, 3).await;
+    let (pause_hit, pause_rel) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1], true);
+    let fork_pause = mgr.spawn(async move {
+        connect(2)
+            .await
+            .fork_cell(ForkCellRequest {
+                tenant: pause_cell.tenant,
+                cell: pause_cell.id,
+                version: pause_vid,
+                ..Default::default()
+            })
+            .await
+    });
+    madsim::time::timeout(Duration::from_secs(30), pause_hit)
+        .await
+        .expect("timed out waiting for checkpoint GET node pause")
+        .unwrap();
+    assert_eq!(list_pins(&own, pause_cell).await.len(), 1);
+    madsim::time::sleep(PIN_LIVE + Duration::from_secs(30)).await;
+    node_local::resume(node_ids[1]);
+    // Let host 2's PinKeeper tick and observe `remaining.is_zero()` before releasing `/ckpt/`.
+    madsim::time::sleep(Duration::from_millis(100)).await;
+    let _ = pause_rel.send(());
+    let forked_pause = fork_pause
+        .await
+        .unwrap()
+        .expect("fork whose PinKeeper hit remaining.is_zero() must retry and succeed")
+        .into_inner();
+    assert_eq!(
+        hooked.pin_puts.load(Ordering::SeqCst),
+        3,
+        "host-pause expiry must retry with a second ReaderPin"
+    );
+    let pause_child = CellId { tenant: forked_pause.tenant, id: forked_pause.cell };
+    let pause_len = pause_expected.len() as u64;
+    let got_pause = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(pause_child).await.unwrap(), pause_child.id);
+            let data = g.read(pause_ext, 0, pause_len).await.unwrap();
+            g.close();
+            data
+        })
+        .await
+        .unwrap();
+    assert_eq!(got_pause, pause_expected);
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    while !list_pins(&own, pause_cell).await.is_empty() {
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "expired PinKeeper pin (remaining.is_zero) leaked after mid-open retry: {:?}",
+            list_pins(&own, pause_cell).await
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // --- 3. Mid-open PIN_LIVE expiry via refresh failure/timeout while host stays running ---
+    // Pausing only the checkpoint GET leaves host 2's `PinKeeper` running while refresh `Update`s
+    // fail past `PIN_LIVE`, exercising the refresh-timeout/error expiry branch before
+    // `VersionReader::recover` resumes. Retrying must still delete the expired pin.
+    let (exp_cell, exp_vid, exp_ext, exp_expected) =
+        make_version_of(&mgr, node(0), CellKind::Disk, 4).await;
+    hooked.fail_pin_updates.store(true, Ordering::Release);
+    let (ckpt_hit, ckpt_rel) = hooked.arm_pause(Op::Get, "/ckpt/", node_ids[1], false);
+    let fork_exp = mgr.spawn(async move {
+        connect(2)
+            .await
+            .fork_cell(ForkCellRequest {
+                tenant: exp_cell.tenant,
+                cell: exp_cell.id,
+                version: exp_vid,
+                ..Default::default()
+            })
+            .await
+    });
+    madsim::time::timeout(Duration::from_secs(30), ckpt_hit)
+        .await
+        .expect("timed out waiting for checkpoint GET pause")
+        .unwrap();
+    assert_eq!(list_pins(&own, exp_cell).await.len(), 1);
+    madsim::time::sleep(PIN_LIVE + Duration::from_secs(10)).await;
+    hooked.fail_pin_updates.store(false, Ordering::Release);
+    let _ = ckpt_rel.send(());
+    let forked = fork_exp
+        .await
+        .unwrap()
+        .expect("fork whose PinKeeper expired mid-recover must retry and succeed")
+        .into_inner();
+    assert_eq!(
+        hooked.pin_puts.load(Ordering::SeqCst),
+        5,
+        "refresh-timeout expiry must retry with a second ReaderPin"
+    );
+    let child = CellId { tenant: forked.tenant, id: forked.cell };
+    let exp_len = exp_expected.len() as u64;
+    let got = node(1)
+        .spawn(async move {
+            let g = guest().await;
+            assert_eq!(g.open_cell(child).await.unwrap(), child.id);
+            let data = g.read(exp_ext, 0, exp_len).await.unwrap();
+            g.close();
+            data
+        })
+        .await
+        .unwrap();
+    assert_eq!(got, exp_expected);
+    let deadline = madsim::time::Instant::now() + Duration::from_secs(10);
+    while !list_pins(&own, exp_cell).await.is_empty() {
+        assert!(
+            madsim::time::Instant::now() < deadline,
+            "expired PinKeeper pin leaked after mid-open retry: {:?}",
+            list_pins(&own, exp_cell).await
+        );
+        madsim::time::sleep(Duration::from_millis(20)).await;
+    }
 }

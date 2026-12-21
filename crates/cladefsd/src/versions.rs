@@ -15,6 +15,7 @@
 use crate::Daemon;
 use crate::cells::{CellError, error_of};
 use crate::storage::{daemon_bucket_on, part_cache};
+use bucket_cell::cell::Kind;
 use bucket_cell::layout::{self, Head, Origin};
 use bucket_cell::object_bucket::ObjectBucket;
 use bucket_cell::reader_pin::{PinKeeper, PinLease, ReaderPin};
@@ -83,7 +84,19 @@ impl Versions {
         key: Key,
         tenant: Option<u64>,
     ) -> Result<Arc<VersionReader>, CellError> {
-        self.open_inner(daemon, key, tenant, true).await
+        self.open_inner(daemon, key, tenant, true, None).await
+    }
+
+    /// Opens a named version after validating its cell kind against `expected_kind` before
+    /// acquiring any [`ReaderPin`] (board 19244).
+    pub(super) async fn open_kind(
+        &self,
+        daemon: &Arc<Daemon>,
+        key: Key,
+        tenant: Option<u64>,
+        expected_kind: Kind,
+    ) -> Result<Arc<VersionReader>, CellError> {
+        self.open_inner(daemon, key, tenant, true, Some(expected_kind)).await
     }
 
     /// Runs a one-shot operation against a live [`VersionReader`], transparently reopening with a
@@ -119,13 +132,15 @@ impl Versions {
         unreachable!()
     }
 
-    /// VM requests name uploaded versions only. A miss cannot force a writer to sync.
+    /// VM requests name uploaded versions only and specify their expected cell kind. A miss cannot
+    /// force a writer to sync, and a wrong kind is refused before acquiring any [`ReaderPin`].
     pub(super) async fn open_uploaded(
         &self,
         daemon: &Arc<Daemon>,
         key: Key,
+        expected_kind: Kind,
     ) -> Result<Arc<VersionReader>, CellError> {
-        self.open_inner(daemon, key, None, false).await
+        self.open_inner(daemon, key, None, false, Some(expected_kind)).await
     }
 
     async fn open_inner(
@@ -134,6 +149,7 @@ impl Versions {
         key: Key,
         tenant: Option<u64>,
         sync_local: bool,
+        expected_kind: Option<Kind>,
     ) -> Result<Arc<VersionReader>, CellError> {
         let (cell, version) = key;
         let slot = self.slot(key)?;
@@ -145,8 +161,14 @@ impl Versions {
             let (head, origin) =
                 admitted(daemon, key, tenant, attempt == 0 && sync_local && existing.is_none())
                     .await?;
+            let kind = head.kind.ok_or(Errno::ENOENT)?;
+            if let Some(expected) = expected_kind
+                && kind != expected
+            {
+                return Err(Errno::EINVAL.into());
+            }
             if let Some(reader) = existing {
-                if reader.origin() != origin || Some(reader.kind()) != head.kind {
+                if reader.origin() != origin || reader.kind() != kind {
                     return Err(Errno::ESTALE.into());
                 }
                 match reader.info() {
@@ -191,7 +213,7 @@ impl Versions {
             };
             let lease = PinLease::new(acquired_at);
             if origin != current
-                || checked.kind != head.kind
+                || checked.kind != Some(kind)
                 || lease.is_expired_at(PinLease::now())
             {
                 pin_guard.release().await;

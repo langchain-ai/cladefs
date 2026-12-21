@@ -261,15 +261,15 @@ impl Connection {
             if cell.id == 0 {
                 return Err(Errno::EINVAL);
             }
+            if self.disk_version.get().is_some() {
+                return Err(Errno::EEXIST);
+            }
             let reader = self
                 .daemon()
                 .versions
-                .open_uploaded(self.daemon(), (cell, version))
+                .open_uploaded(self.daemon(), (cell, version), expected_kind)
                 .await
                 .map_err(|e| e.errno)?;
-            if reader.kind() != expected_kind {
-                return Err(Errno::EINVAL);
-            }
             let capacity = reader.info()?.capacity;
             let owner = Tenant::for_version(self.daemon(), reader.clone())?;
             let view = reader.open_view()?;

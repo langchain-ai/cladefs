@@ -134,11 +134,20 @@ pub(crate) async fn upload_pending(
     Ok(())
 }
 
+#[cfg(any(test, madsim))]
 pub(crate) async fn pin_version(
     daemon: &Arc<Daemon>,
     key: (CellId, u64),
 ) -> Result<Arc<VersionReader>, CellError> {
     daemon.versions.open(daemon, key, None).await
+}
+
+pub(crate) async fn pin_version_kind(
+    daemon: &Arc<Daemon>,
+    key: (CellId, u64),
+    expected_kind: Kind,
+) -> Result<Arc<VersionReader>, CellError> {
+    daemon.versions.open_kind(daemon, key, None, expected_kind).await
 }
 
 /// A capacity refers to the logical disk size, which can be smaller

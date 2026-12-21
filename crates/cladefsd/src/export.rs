@@ -398,7 +398,8 @@ async fn serve_held(
             return Err(Errno::EBUSY.into());
         }
         if key.1 != 0 {
-            let current = cells::pin_version(daemon, (key.0, key.1)).await?;
+            let current =
+                cells::pin_version_kind(daemon, (key.0, key.1), local_cell::Kind::Disk).await?;
             if !existing._version.as_ref().is_some_and(|old| Arc::ptr_eq(old, &current)) {
                 return Err(Errno::ESTALE.into());
             }
@@ -557,11 +558,7 @@ async fn start_now(
     let version = if key.1 == 0 {
         None
     } else {
-        let reader = cells::pin_version(daemon, (key.0, key.1)).await?;
-        if reader.kind() != local_cell::Kind::Disk {
-            return Err(Errno::EINVAL.into());
-        }
-        Some(reader)
+        Some(cells::pin_version_kind(daemon, (key.0, key.1), local_cell::Kind::Disk).await?)
     };
 
     let (runtime_dir, vm_socket) = if backend.needs_vm_socket() {
