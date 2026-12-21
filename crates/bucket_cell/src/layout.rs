@@ -946,12 +946,26 @@ impl Record {
             }
         }
         if let Some(transfer) = &self.transfer {
-            transfer.check(self)?;
+            if self.level == Some(Fsync::Wal)
+                && self.wal.is_none()
+                && transfer.target().2.is_none()
+                && storage < STORAGE_PEER_WAL
+            {
+                return Err(crate::Error::FormatGated {
+                    family: "storage",
+                    needed: STORAGE_PEER_WAL,
+                    gated: storage,
+                });
+            }
+        }
+        let encoded = Self { format, ..self.clone() };
+        if let Some(transfer) = &encoded.transfer {
+            transfer.check(&encoded)?;
         }
         if storage >= STORAGE_PEER_WAL {
-            Ok((format, encode(&Self { format, ..self.clone() })))
+            Ok((format, encode(&encoded)))
         } else {
-            Ok((format, encode(&v43::Record::for_storage(self, format))))
+            Ok((format, encode(&v43::Record::for_storage(&encoded, format))))
         }
     }
 

@@ -930,7 +930,13 @@ async fn write_record(
     if let Some(old) = found_head
         && (old.transfer.is_some() || next.transfer.is_some())
     {
-        let needed = if old.ephemeral_owner.is_some()
+        let peer_wal_transfer = next.wal_peer.is_some()
+            || (next.level == Some(layout::Fsync::Wal)
+                && next.wal.is_none()
+                && next.transfer.as_ref().is_some_and(|t| t.target().2.is_none()));
+        let needed = if peer_wal_transfer {
+            layout::STORAGE_PEER_WAL
+        } else if old.ephemeral_owner.is_some()
             || old.promoting.is_some()
             || next.ephemeral_owner.is_some()
             || next.promoting.is_some()
