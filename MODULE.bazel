@@ -423,6 +423,48 @@ firecracker_crate.annotation(
 )
 use_repo(firecracker_crate, "firecracker_crates")
 
+# Firecracker's aws-lc-rs on AWS-LC's FIPS module, for --config=firecracker-fips alone
+# (vendor/firecracker_fips): a crate universe of its own, as one universe builds each crate with one
+# set of features, and @firecracker_crates' aws-lc-rs (on aws-lc-sys) stays what every other build
+# links. Nothing fetches it unless a build sets the flag.
+firecracker_fips_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+firecracker_fips_crate.render_config(
+    platforms_template = "@@//tools/platforms:{triple}",
+)
+firecracker_fips_crate.from_cargo(
+    name = "firecracker_fips_crates",
+    cargo_lockfile = "//vendor/firecracker_fips:Cargo.lock",
+    manifests = ["//vendor/firecracker_fips:Cargo.toml"],
+    skip_cargo_lockfile_overwrite = True,
+    supported_platform_triples = [
+        "x86_64-unknown-linux-gnu",
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-musl",
+        "aarch64-unknown-linux-musl",
+    ],
+)
+
+# AWS-LC's FIPS module builds with CMake, and with Go and Perl (its delocate and inject_hash tools,
+# which put the module's code in one section and embed its integrity hash): the host's, found on
+# the action's PATH (--incompatible_strict_action_env: /bin, /usr/bin, /usr/local/bin), which
+# scripts/host-packages.txt installs. Go's caches go to the action's own /tmp, as an action has no
+# HOME; GOPROXY=off and GOTOOLCHAIN=local keep the build from the network, which AWS-LC's Go module
+# (no requirements) never needs. USE_SYSTEM=0: never a host's AWS-LC, always this crate's source.
+firecracker_fips_crate.annotation(
+    crate = "aws-lc-fips-sys",
+    build_script_env = {
+        "AWS_LC_FIPS_SYS_STATIC": "1",
+        "AWS_LC_FIPS_SYS_USE_SYSTEM": "0",
+        "GOCACHE": "/tmp/aws-lc-fips-sys/go-cache",
+        "GOENV": "off",
+        "GOPATH": "/tmp/aws-lc-fips-sys/go-path",
+        "GOPROXY": "off",
+        "GOTOOLCHAIN": "local",
+    },
+    repositories = ["firecracker_fips_crates"],
+)
+use_repo(firecracker_fips_crate, "firecracker_fips_crates")
+
 # tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).
 tlx_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
 tlx_crate.render_config(

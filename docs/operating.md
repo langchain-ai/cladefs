@@ -144,6 +144,37 @@ Key release build properties:
   with no `-dirty` suffix; `readelf -S` lists `.debug_line`; `ldd` reports `not a dynamic
   executable` (or `statically linked`).
 
+### Firecracker on AWS-LC's FIPS module (`--config=firecracker-fips`)
+
+Firecracker's cryptography (its random numbers and MMDS tokens) runs on aws-lc-rs. By default that
+is aws-lc-sys, AWS-LC's ordinary build. `--config=firecracker-fips` builds `//vendor:firecracker`
+on AWS-LC's FIPS module instead (aws-lc-fips-sys, pinned in `vendor/firecracker_fips/Cargo.toml`),
+with the `fips` feature of the vmm and firecracker crates. With that feature, Firecracker checks at
+startup that AWS-LC reports FIPS mode, logs `AWS-LC FIPS module <version> is active`, and exits
+otherwise. Initializing AWS-LC runs the module's power-on self-tests and integrity check, and
+aborts the process if they fail. The jailer does no cryptography and builds the same either way.
+
+```sh
+bazel build -c opt --stamp --platforms=//tools/platforms:linux_x86_64_musl \
+  --config=firecracker-fips //vendor:firecracker //vendor:jailer
+bazel test --config=firecracker-fips //vendor/firecracker_fips:fips_mode_test
+```
+
+- **Build hosts** need CMake, Go and Perl on the action's `PATH` (`scripts/host-packages.txt`).
+  AWS-LC's FIPS build runs Go for its `delocate` and `inject_hash` steps.
+- **The Firecracker tree** must carry the `fips` feature and its startup check. The build refuses a
+  tree whose `main.rs` has no `fips` feature, or that calls `aws_lc_rs::try_fips_mode()` nowhere
+  (`//vendor:firecracker_fips_check`). It refuses because such a binary would start without
+  saying whether AWS-LC is in FIPS mode.
+- **Run it jailed.** AWS-LC-FIPS 4.3.0 looks for `/dev/sysgenid` on its first random draw. If the
+  path exists, it maps the device for snapshot safety and seeds its DRBG from the OS instead of
+  its CPU-jitter source. A Firecracker process should never see the host's device. The jailer's
+  `/dev` holds only `kvm`, `net/tun`, `urandom`, `userfaultfd`, and `nitro_enclaves` when the host
+  has one, so a jailed Firecracker never sees `/dev/sysgenid`. An unjailed Firecracker sees the
+  host's whole `/dev`.
+- **Only Firecracker.** cladefsd, cladefs-gofer and `libsqlite_cladefs_ext.so` keep their own
+  cryptography (rustls and aws-lc-rs on aws-lc-sys, among others), which this flag doesn't change.
+
 ## Host prerequisites and `cladefsd --doctor`
 
 The daemon checks host limits and kernel features in one place at every boot

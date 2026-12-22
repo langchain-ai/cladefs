@@ -1,0 +1,32 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""aws-lc-rs on AWS-LC's FIPS module for Firecracker's --config=firecracker-fips build: the
+manifest and lock @firecracker_fips_crates resolves (MODULE.bazel), and a test of the module."""
+
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+
+exports_files([
+    "Cargo.lock",
+    "Cargo.toml",
+    "lib.rs",
+])
+
+# What a FIPS Firecracker checks as it starts, without a VM: that the module builds and links, that
+# its power-on self-tests and integrity check pass as AWS-LC initializes, and that AWS-LC then
+# reports FIPS mode. A --config=firecracker-fips build's alone:
+#   bazel test --config=firecracker-fips //vendor/firecracker_fips:fips_mode_test
+rust_test(
+    name = "fips_mode_test",
+    srcs = ["fips_mode_test.rs"],
+    crate_root = "fips_mode_test.rs",
+    edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    target_compatible_with = select({
+        "//tools/bazel:firecracker_fips_enabled": ["@platforms//os:linux"],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+    deps = ["@firecracker_fips_crates//:aws-lc-rs"],
+)
