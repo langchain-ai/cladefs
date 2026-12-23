@@ -45,7 +45,7 @@ rust_test(
     link_deps = LINUX_LLD_LINK_DEPS,
     target_compatible_with = _FIPS_ONLY,
     deps = [
-        "@crates//:aws-sigv4-lib",
+        "@crates//:aws-sigv4",
         "@crates//:rustls",
     ],
 )

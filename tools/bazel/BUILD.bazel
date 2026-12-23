@@ -184,15 +184,54 @@ selects.config_setting_group(
 
 # -----------------------------------------------------------------------------
 # AWS-LC by build config: @crates' aws-lc-rs and aws-lc-sys (MODULE.bazel's annotations name these
-# in their place) are the crates Cargo.lock pins, unless --config=fips makes them AWS-LC's FIPS
-# module's (tools/fips). Under the flag, aws-lc-sys's dependents take aws-lc-fips-sys under its
-# name (FIPS_AWS_LC_SYS_ALIASES, //tools/bazel:fips.bzl): its bindings are aws-lc-sys's.
+# in their place) are the crates Cargo.lock pins, built here from their sources and their own build
+# scripts as crate_universe builds them, unless --config=fips makes them AWS-LC's FIPS module's
+# (tools/fips). Under the flag, aws-lc-sys's dependents take aws-lc-fips-sys under its name
+# (with_fips_aliases, //tools/bazel:fips.bzl): its bindings are aws-lc-sys's.
 # -----------------------------------------------------------------------------
+_AWS_LC_FEATURES = ["alloc", "aws-lc-sys", "default", "prebuilt-nasm", "ring-io", "ring-sig-verify"]
+
+rust_library(
+    name = "aws_lc_rs_default",
+    srcs = ["@crates//:aws-lc-rs-srcs"],
+    aliases = {"@crates//:untrusted07": "untrusted"},
+    compile_data = ["@crates//:aws-lc-rs-compile-data"],
+    crate_features = _AWS_LC_FEATURES,
+    crate_name = "aws_lc_rs",
+    crate_root = "@crates//:aws-lc-rs-lib-rs",
+    edition = "2021",
+    rustc_env_files = ["@crates//:aws-lc-rs-env"],
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy"],
+    version = "1.18.2",
+    deps = [
+        ":aws_lc_sys_default",
+        "@crates//:aws-lc-rs-build-script",
+        "@crates//:untrusted07",
+        "@crates//:zeroize",
+    ],
+)
+
+rust_library(
+    name = "aws_lc_sys_default",
+    srcs = ["@crates//:aws-lc-sys-srcs"],
+    compile_data = ["@crates//:aws-lc-sys-compile-data"],
+    crate_features = ["all-bindings", "default", "prebuilt-nasm"],
+    crate_name = "aws_lc_sys",
+    crate_root = "@crates//:aws-lc-sys-lib-rs",
+    edition = "2021",
+    rustc_env_files = ["@crates//:aws-lc-sys-env"],
+    rustc_flags = ["--cap-lints=allow"],
+    tags = ["noclippy"],
+    version = "0.46.0",
+    deps = ["@crates//:aws-lc-sys-build-script"],
+)
+
 alias(
     name = "aws_lc_rs_lib",
     actual = select({
         ":fips_enabled": "@aws_lc_fips_crates//:aws-lc-rs",
-        "//conditions:default": "@crates//:aws-lc-rs-default",
+        "//conditions:default": ":aws_lc_rs_default",
     }),
 )
 
@@ -200,7 +239,7 @@ alias(
     name = "aws_lc_sys_lib",
     actual = select({
         ":fips_enabled": "@aws_lc_fips_crates//:aws-lc-fips-sys",
-        "//conditions:default": "@crates//:aws-lc-sys-default",
+        "//conditions:default": ":aws_lc_sys_default",
     }),
 )
 

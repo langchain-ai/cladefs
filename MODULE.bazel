@@ -386,18 +386,31 @@ firecracker_crate.from_cargo(
 )
 
 # AWS-LC by build config (//tools/bazel:aws_lc_rs_lib, :aws_lc_sys_lib): every dependent of aws-lc-rs
-# and aws-lc-sys in @crates takes those, which are these crates (`-default`) unless --config=fips
-# makes them AWS-LC's FIPS module's (tools/fips), so that a FIPS build links one AWS-LC.
+# and aws-lc-sys in @crates takes those, which build these crates from their sources and their own
+# build scripts, as published (`-srcs`, `-build-script`, ...), unless --config=fips makes them AWS-LC's
+# FIPS module's (tools/fips), so that a FIPS build links one AWS-LC. The rust_library targets live in
+# //tools/bazel/BUILD.bazel, as fail's and madsim's do.
 [
     crate.annotation(
+        additive_build_file_content = """
+exports_files(["src/lib.rs"])
+filegroup(name = "crate_srcs", srcs = glob(["**/*.rs"]))
+filegroup(name = "crate_compile_data", srcs = glob(["**"], exclude = ["**/* *", ".tmp_git_root/**/*", "BUILD", "BUILD.bazel", "WORKSPACE", "WORKSPACE.bazel"]))
+""",
         crate = crate_name,
-        extra_aliased_targets = {crate_name + "-default": target},
+        extra_aliased_targets = {
+            crate_name + "-build-script": build_script,
+            crate_name + "-compile-data": "crate_compile_data",
+            crate_name + "-env": "cargo_toml_env_vars",
+            crate_name + "-lib-rs": "src/lib.rs",
+            crate_name + "-srcs": "crate_srcs",
+        },
         override_target_lib = "//tools/bazel:" + override_name,
         repositories = ["crates"],
     )
-    for crate_name, target, override_name in [
-        ("aws-lc-rs", "aws_lc_rs", "aws_lc_rs_lib"),
-        ("aws-lc-sys", "aws_lc_sys", "aws_lc_sys_lib"),
+    for crate_name, build_script, override_name in [
+        ("aws-lc-rs", "build_script_build", "aws_lc_rs_lib"),
+        ("aws-lc-sys", "build_script_main", "aws_lc_sys_lib"),
     ]
 ]
 
@@ -408,8 +421,7 @@ firecracker_crate.from_cargo(
 # drops the patch fails //tools/fips:tls_and_sigv4_test.
 crate.annotation(
     crate = "aws-sigv4",
-    deps = ["//tools/bazel:aws_lc_rs_lib"],
-    extra_aliased_targets = {"aws-sigv4-lib": "aws_sigv4"},
+    deps = ["@@//tools/bazel:aws_lc_rs_lib"],
     patch_args = ["-p1"],
     patches = ["//tools/fips:aws-sigv4-aws-lc.patch"],
     repositories = ["crates"],
