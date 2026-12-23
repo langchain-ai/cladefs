@@ -1,0 +1,51 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+"""AWS-LC's FIPS module for cladefs's FIPS build (--config=fips): the manifest and lock
+@aws_lc_fips_crates resolves (MODULE.bazel), aws-sigv4's patch, and tests of what the build links."""
+
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel:rust.bzl", "LINUX_LLD_LINK_DEPS")
+
+exports_files([
+    "Cargo.lock",
+    "Cargo.toml",
+    "aws-sigv4-aws-lc.patch",
+    "lib.rs",
+])
+
+_FIPS_ONLY = select({
+    "//tools/bazel:fips_enabled": ["@platforms//os:linux"],
+    "//conditions:default": ["@platforms//:incompatible"],
+})
+
+# What a FIPS binary checks as it starts, without a VM or a daemon: that the module builds and
+# links, that its power-on self-tests and integrity check pass as AWS-LC initializes, and that
+# AWS-LC then reports FIPS mode. A --config=fips build's alone:
+#   bazel test --config=fips //tools/fips:fips_mode_test //tools/fips:tls_and_sigv4_test
+rust_test(
+    name = "fips_mode_test",
+    srcs = ["fips_mode_test.rs"],
+    crate_root = "fips_mode_test.rs",
+    edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    target_compatible_with = _FIPS_ONLY,
+    deps = ["@aws_lc_fips_crates//:aws-lc-rs"],
+)
+
+# That the build's TLS (rustls, which every client of cladefsd's is on) and AWS requests' SigV4
+# signatures run on the module: rustls's `fips` cfg and aws-sigv4's patch are set by .bazelrc and
+# MODULE.bazel by crate path and version, which a bump of either crate moves.
+rust_test(
+    name = "tls_and_sigv4_test",
+    srcs = ["tls_and_sigv4_test.rs"],
+    crate_root = "tls_and_sigv4_test.rs",
+    edition = "2024",
+    link_deps = LINUX_LLD_LINK_DEPS,
+    target_compatible_with = _FIPS_ONLY,
+    deps = [
+        "@crates//:aws-sigv4-lib",
+        "@crates//:rustls",
+    ],
+)

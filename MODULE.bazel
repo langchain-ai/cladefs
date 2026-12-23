@@ -385,6 +385,37 @@ firecracker_crate.from_cargo(
     ],
 )
 
+# AWS-LC by build config (//tools/bazel:aws_lc_rs_lib, :aws_lc_sys_lib): every dependent of aws-lc-rs
+# and aws-lc-sys in @crates takes those, which are these crates (`-default`) unless --config=fips
+# makes them AWS-LC's FIPS module's (tools/fips), so that a FIPS build links one AWS-LC.
+[
+    crate.annotation(
+        crate = crate_name,
+        extra_aliased_targets = {crate_name + "-default": target},
+        override_target_lib = "//tools/bazel:" + override_name,
+        repositories = ["crates"],
+    )
+    for crate_name, target, override_name in [
+        ("aws-lc-rs", "aws_lc_rs", "aws_lc_rs_lib"),
+        ("aws-lc-sys", "aws_lc_sys", "aws_lc_sys_lib"),
+    ]
+]
+
+# SigV4, which signs the AWS SDK's requests (AWS KMS's), on aws-lc-rs under --cfg cladefs_fips,
+# which --config=fips sets: aws-sigv4 has its SHA-256 and HMAC-SHA256 on RustCrypto's sha2 and
+# hmac alone (tools/fips/aws-sigv4-aws-lc.patch). Every other build compiles the crate as published,
+# with aws-lc-rs a dependency it doesn't use. Pinned to the version the patch is of; a bump that
+# drops the patch fails //tools/fips:tls_and_sigv4_test.
+crate.annotation(
+    crate = "aws-sigv4",
+    deps = ["//tools/bazel:aws_lc_rs_lib"],
+    extra_aliased_targets = {"aws-sigv4-lib": "aws_sigv4"},
+    patch_args = ["-p1"],
+    patches = ["//tools/fips:aws-sigv4-aws-lc.patch"],
+    repositories = ["crates"],
+    version = "=1.6.5",
+)
+
 # Unify serde, serde_core and serde_derive between @firecracker_crates and @crates (pinned to
 # 1.0.230, which must move together), so Firecracker's ExtentState can embed
 # virtio_extent::persist::State with a single serde crate. If serde_derive were not unified, it
@@ -423,18 +454,18 @@ firecracker_crate.annotation(
 )
 use_repo(firecracker_crate, "firecracker_crates")
 
-# Firecracker's aws-lc-rs on AWS-LC's FIPS module, for --config=firecracker-fips alone
-# (vendor/firecracker_fips): a crate universe of its own, as one universe builds each crate with one
-# set of features, and @firecracker_crates' aws-lc-rs (on aws-lc-sys) stays what every other build
-# links. Nothing fetches it unless a build sets the flag.
-firecracker_fips_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
-firecracker_fips_crate.render_config(
+# AWS-LC's FIPS module, for --config=fips alone (tools/fips): a crate universe of its own, as one
+# universe builds each crate with one set of features. Under the flag every aws-lc-rs and aws-lc-sys
+# of the build resolves to this universe's (//tools/bazel:aws_lc_rs_lib, vendor/BUILD.bazel); in
+# every other build nothing fetches it.
+aws_lc_fips_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)
+aws_lc_fips_crate.render_config(
     platforms_template = "@@//tools/platforms:{triple}",
 )
-firecracker_fips_crate.from_cargo(
-    name = "firecracker_fips_crates",
-    cargo_lockfile = "//vendor/firecracker_fips:Cargo.lock",
-    manifests = ["//vendor/firecracker_fips:Cargo.toml"],
+aws_lc_fips_crate.from_cargo(
+    name = "aws_lc_fips_crates",
+    cargo_lockfile = "//tools/fips:Cargo.lock",
+    manifests = ["//tools/fips:Cargo.toml"],
     skip_cargo_lockfile_overwrite = True,
     supported_platform_triples = [
         "x86_64-unknown-linux-gnu",
@@ -450,7 +481,7 @@ firecracker_fips_crate.from_cargo(
 # scripts/host-packages.txt installs. Go's caches go to the action's own /tmp, as an action has no
 # HOME; GOPROXY=off and GOTOOLCHAIN=local keep the build from the network, which AWS-LC's Go module
 # (no requirements) never needs. USE_SYSTEM=0: never a host's AWS-LC, always this crate's source.
-firecracker_fips_crate.annotation(
+aws_lc_fips_crate.annotation(
     crate = "aws-lc-fips-sys",
     build_script_env = {
         "AWS_LC_FIPS_SYS_STATIC": "1",
@@ -461,9 +492,9 @@ firecracker_fips_crate.annotation(
         "GOPROXY": "off",
         "GOTOOLCHAIN": "local",
     },
-    repositories = ["firecracker_fips_crates"],
+    repositories = ["aws_lc_fips_crates"],
 )
-use_repo(firecracker_fips_crate, "firecracker_fips_crates")
+use_repo(aws_lc_fips_crate, "aws_lc_fips_crates")
 
 # tlx TLA+ model checker crate universe (resolved from vendor/tlx/Cargo.lock without touching the submodule).
 tlx_crate = use_extension("@rules_rust//crate_universe:extensions.bzl", "crate", isolate = True)

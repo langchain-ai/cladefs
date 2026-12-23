@@ -2,7 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
-//! AWS-LC's FIPS module, as --config=firecracker-fips links it (BUILD.bazel).
+//! AWS-LC's FIPS module, as --config=fips links it (BUILD.bazel).
 
 #[test]
 fn aws_lc_reports_fips_mode() {

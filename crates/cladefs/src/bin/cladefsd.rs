@@ -208,6 +208,8 @@ fn main() -> anyhow::Result<()> {
     cfg.validate_for_daemon().map_err(anyhow::Error::msg)?;
     anyhow::ensure!(cfg.daemon.vm_socket.is_some(), "daemon.vm_socket is required in TOML config");
     cladefs::cladefsd::logging::to_stderr_with(&cfg.telemetry)?;
+    #[cfg(feature = "fips")]
+    check_fips()?;
     // cladefs: its large buffers given back as they are freed, before any thread is made
     // (TASK-317).
     cladefs::cladefsd::memory::return_large_allocations();
@@ -466,6 +468,26 @@ fn drain_on_signals(
             }
         }
     })
+}
+
+/// cladefs: a `fips` build's cryptography is AWS-LC's FIPS module's (Bazel's --config=fips), as its
+/// Firecracker's is: it refuses to start unless AWS-LC reports FIPS mode, and rustls's aws-lc-rs
+/// provider, which every TLS client and server of the daemon's is on, is FIPS (its cipher suites,
+/// key exchanges and signature checks the module's FIPS ones alone).
+#[cfg(all(feature = "fips", not(madsim)))]
+fn check_fips() -> anyhow::Result<()> {
+    let module = extent_keys::fips::module_version().map_err(|err| {
+        anyhow::anyhow!(
+            "this cladefsd was built with the `fips` feature, but AWS-LC is not in FIPS mode: {err}"
+        )
+    })?;
+    anyhow::ensure!(
+        rustls::crypto::aws_lc_rs::default_provider().fips(),
+        "this cladefsd was built with the `fips` feature, but rustls's aws-lc-rs provider is not \
+         FIPS: rustls lacks its `fips` cfg"
+    );
+    log::info!("cladefsd: AWS-LC FIPS module {module} is active");
+    Ok(())
 }
 
 #[cfg(madsim)]

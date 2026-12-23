@@ -1,0 +1,89 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+#
+# A patch of aws-sigv4 1.6.5 (Apache-2.0): SigV4's SHA-256 and HMAC-SHA256 on aws-lc-rs under
+# --cfg cladefs_fips, which cladefs's FIPS build (--config=fips) sets, as aws-sigv4 has them on
+# RustCrypto's sha2 and hmac alone. Other builds compile the crate as it is published
+# (MODULE.bazel's annotation of aws-sigv4).
+
+--- a/src/sign/v4.rs
++++ b/src/sign/v4.rs
+@@ -11,11 +11,61 @@
+ use aws_credential_types::Credentials;
+ use aws_smithy_runtime_api::{client::identity::Identity, http::Headers};
+ use bytes::Bytes;
++#[cfg(not(cladefs_fips))]
+ use hmac::{digest::FixedOutput, Hmac, KeyInit, Mac};
++#[cfg(not(cladefs_fips))]
+ use sha2::{Digest, Sha256};
+ use std::time::SystemTime;
+ 
++/// cladefs: whether SigV4's SHA-256 and HMAC-SHA256 run on aws-lc-rs (`--cfg cladefs_fips`, which
++/// cladefs's FIPS build sets, its aws-lc-rs on AWS-LC's FIPS module) rather than RustCrypto's
++/// sha2 and hmac.
++pub const AWS_LC: bool = cfg!(cladefs_fips);
++
++/// cladefs: SHA-256 and HMAC-SHA256 on aws-lc-rs, for `--cfg cladefs_fips`.
++#[cfg(cladefs_fips)]
++mod aws_lc {
++    use aws_lc_rs::{digest, hmac};
++
++    pub(super) fn sha256(bytes: &[u8]) -> digest::Digest {
++        digest::digest(&digest::SHA256, bytes)
++    }
++
++    pub(super) fn hmac_sha256(key: &[u8], message: &[u8]) -> hmac::Tag {
++        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), message)
++    }
++}
++
++/// HashedPayload = Lowercase(HexEncode(Hash(requestPayload)))
++#[cfg(cladefs_fips)]
++#[allow(dead_code)] // Unused when compiling without certain features
++pub(crate) fn sha256_hex_string(bytes: impl AsRef<[u8]>) -> String {
++    hex::encode(aws_lc::sha256(bytes.as_ref()))
++}
++
++/// Calculates a Sigv4 signature
++#[cfg(cladefs_fips)]
++pub fn calculate_signature(signing_key: impl AsRef<[u8]>, string_to_sign: &[u8]) -> String {
++    hex::encode(aws_lc::hmac_sha256(signing_key.as_ref(), string_to_sign))
++}
++
++/// Generates a signing key for Sigv4
++#[cfg(cladefs_fips)]
++pub fn generate_signing_key(
++    secret: &str,
++    time: SystemTime,
++    region: &str,
++    service: &str,
++) -> impl AsRef<[u8]> {
++    let secret = format!("AWS4{secret}");
++    let tag = aws_lc::hmac_sha256(secret.as_bytes(), format_date(time).as_bytes());
++    let tag = aws_lc::hmac_sha256(tag.as_ref(), region.as_bytes());
++    let tag = aws_lc::hmac_sha256(tag.as_ref(), service.as_bytes());
++    aws_lc::hmac_sha256(tag.as_ref(), "aws4_request".as_bytes())
++}
++
+ /// HashedPayload = Lowercase(HexEncode(Hash(requestPayload)))
++#[cfg(not(cladefs_fips))]
+ #[allow(dead_code)] // Unused when compiling without certain features
+ pub(crate) fn sha256_hex_string(bytes: impl AsRef<[u8]>) -> String {
+     let mut hasher = Sha256::new();
+@@ -24,6 +74,7 @@
+ }
+ 
+ /// Calculates a Sigv4 signature
++#[cfg(not(cladefs_fips))]
+ pub fn calculate_signature(signing_key: impl AsRef<[u8]>, string_to_sign: &[u8]) -> String {
+     let mut mac = Hmac::<Sha256>::new_from_slice(signing_key.as_ref())
+         .expect("HMAC can take key of any size");
+@@ -32,6 +83,7 @@
+ }
+ 
+ /// Generates a signing key for Sigv4
++#[cfg(not(cladefs_fips))]
+ pub fn generate_signing_key(
+     secret: &str,
+     time: SystemTime,

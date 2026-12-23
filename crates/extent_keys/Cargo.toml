@@ -108,3 +108,6 @@ crypto = [
 # TASK-411.17) and an OpenBao dev server (`testing::openbao::DevServer`, TASK-411.16), started for a
 # test.
 testing = ["crypto", "dep:tempfile"]
+# cladefs: aws-lc-rs and aws-lc-sys on AWS-LC's FIPS module, and `fips::module_version`, its check:
+# Bazel's --config=fips alone, which supplies the module's crates (tools/fips), sets it.
+fips = ["crypto"]

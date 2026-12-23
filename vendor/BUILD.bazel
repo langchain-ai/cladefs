@@ -138,23 +138,23 @@ rust_library(
     ],
 )
 
-# --config=firecracker-fips: aws-lc-rs on AWS-LC's FIPS module (vendor/firecracker_fips), and the
-# `fips` feature of the vmm and firecracker crates, with which Firecracker checks at startup that
-# AWS-LC reports FIPS mode, logs the module's version, and exits otherwise. Every other build:
-# @firecracker_crates' aws-lc-rs, on aws-lc-sys, and no `fips` feature. The jailer does no
-# cryptography and builds the same either way.
+# --config=fips: aws-lc-rs on AWS-LC's FIPS module (tools/fips), the one cladefs's crates the vmm
+# links take too (//tools/bazel:aws_lc_rs_lib), and the `fips` feature of the vmm and firecracker
+# crates, with which Firecracker checks at startup that AWS-LC reports FIPS mode, logs the module's
+# version, and exits otherwise. Every other build: @firecracker_crates' aws-lc-rs, on aws-lc-sys,
+# and no `fips` feature. The jailer does no cryptography and builds the same either way.
 _AWS_LC_RS = select({
-    "//tools/bazel:firecracker_fips_enabled": ["@firecracker_fips_crates//:aws-lc-rs"],
+    "//tools/bazel:fips_enabled": ["//tools/bazel:aws_lc_rs_lib"],
     "//conditions:default": ["@firecracker_crates//:aws-lc-rs"],
 })
 
 _FIPS_FEATURES = select({
-    "//tools/bazel:firecracker_fips_enabled": ["fips"],
+    "//tools/bazel:fips_enabled": ["fips"],
     "//conditions:default": [],
 })
 
 # A tree without that check would build a binary on the FIPS module that never says whether it is
-# in FIPS mode, and starts anyway: --config=firecracker-fips refuses such a tree rather than build it.
+# in FIPS mode, and starts anyway: --config=fips refuses such a tree rather than build it.
 genrule(
     name = "firecracker_fips_check",
     srcs = glob([
@@ -167,19 +167,19 @@ main=vendor/firecracker/src/firecracker/src/main.rs
 if ! grep -q 'feature = "fips"' "$$main" ||
    ! grep -rqF 'try_fips_mode()' vendor/firecracker/src/firecracker/src vendor/firecracker/src/vmm/src; then
   echo 'vendor/firecracker has no FIPS-mode check at startup (a fips feature calling aws_lc_rs::try_fips_mode()):' >&2
-  echo "--config=firecracker-fips needs a Firecracker tree that carries one" >&2
+  echo "--config=fips needs a Firecracker tree that carries one" >&2
   exit 1
 fi
 touch $@
 """,
     target_compatible_with = select({
-        "//tools/bazel:firecracker_fips_enabled": [],
+        "//tools/bazel:fips_enabled": [],
         "//conditions:default": ["@platforms//:incompatible"],
     }),
 )
 
 _FIPS_CHECK = select({
-    "//tools/bazel:firecracker_fips_enabled": [":firecracker_fips_check"],
+    "//tools/bazel:fips_enabled": [":firecracker_fips_check"],
     "//conditions:default": [],
 })
 
