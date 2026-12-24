@@ -29,6 +29,8 @@ use zeroize::Zeroize;
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub use zeroize::Zeroizing;
 
+#[cfg(feature = "fips")]
+pub mod fips;
 #[cfg(any(feature = "crypto", feature = "pure-crypto"))]
 pub mod kms;
 #[cfg(any(all(feature = "pure-crypto", not(feature = "crypto")), all(test, feature = "crypto"),))]

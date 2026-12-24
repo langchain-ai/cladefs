@@ -13,10 +13,10 @@
 #                                 push, and none lands unseen
 #
 # The locks: Cargo.lock, the workspace's;
-# guest/tests/Cargo.lock, the guest tests' and their agent's; vendor/firecracker_fips/Cargo.lock,
-# AWS-LC's FIPS module for Firecracker's --config=firecracker-fips build; and
-# vendor/firecracker.lock, Firecracker's as cladefs builds it (scripts/firecracker-cargo.sh). Each
-# read --locked, by its workspace's own toolchain, every lock's findings said before it fails.
+# guest/tests/Cargo.lock, the guest tests' and their agent's; tools/fips/Cargo.lock, AWS-LC's FIPS
+# module for the --config=fips build; and vendor/firecracker.lock, Firecracker's as cladefs builds
+# it (scripts/firecracker-cargo.sh). Each read --locked, by its workspace's own toolchain, every
+# lock's findings said before it fails.
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 case ${1:-} in
@@ -26,7 +26,7 @@ case ${1:-} in
 esac
 deny=(deny --config "$root/deny.toml" --locked)
 status=0
-for workspace in . guest/tests vendor/firecracker_fips; do
+for workspace in . guest/tests tools/fips; do
     echo "scripts/audit.sh: $workspace/Cargo.lock" >&2
     (cd "$root/$workspace" && cargo "${deny[@]}" check "${checks[@]}") || status=1
 done

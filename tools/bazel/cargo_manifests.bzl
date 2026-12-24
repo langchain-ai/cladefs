@@ -38,14 +38,17 @@ def _rewrite_member_manifest(text, crate_name):
         # to `madsim-tokio`, so its feature entry `"dep:tokio"` must follow.
         text = text.replace('"dep:tokio"', '"dep:madsim-tokio"')
     elif crate_name == "node_local":
-        # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, serde_core and
-        # serde_derive in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
+        # Materialize locked deps of fail, madsim, madsim-tokio, madsim-tonic, serde_core,
+        # serde_derive, aws-lc-rs (untrusted 0.7) and aws-sigv4 in @crates so //tools/bazel:{fail,madsim,madsim_tokio,madsim_tonic}_lib and
         # @firecracker_crates' serde unification can reference them without touching Cargo.toml.
         text = text + """
 [dev-dependencies]
 ahash = "0.8"
 async-channel = "2"
 async-stream = "0.3"
+# aws-sigv4, a dependency of the AWS SDK's alone, for //tools/fips:tls_and_sigv4_test, which checks
+# that --config=fips signs on aws-lc-rs.
+aws-sigv4 = "=1.6.5"
 cfg-if = "1.0.5"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 downcast-rs = "1.2"
@@ -70,6 +73,8 @@ tokio-util = { version = "0.7.20", features = ["codec"] }
 toml = "0.9"
 tracing = "0.1.44"
 tracing-subscriber = "0.3.23"
+# aws-lc-rs's, for //tools/bazel:aws_lc_rs_default.
+untrusted07 = { package = "untrusted", version = "0.7.1" }
 """
     elif crate_name in ("cladefs_core", "cladefs_fs", "cladefs_wire", "cladefsd"):
         text = text.replace('features = ["failpoints", "testing", "tests-kms"]', 'features = ["testing", "tests-kms"]')
@@ -92,6 +97,7 @@ _NODE_LOCAL_EXTRA_LOCK_DEPS = [
     ("ahash", "0.8."),
     ("async-channel", "2."),
     ("async-stream", "0.3."),
+    ("aws-sigv4", "1.6."),
     ("cfg-if", "1.0."),
     ("chrono", "0.4."),
     ("downcast-rs", "1.2."),
@@ -116,6 +122,7 @@ _NODE_LOCAL_EXTRA_LOCK_DEPS = [
     ("tonic", "0.14."),
     ("tracing", "0.1."),
     ("tracing-subscriber", "0.3."),
+    ("untrusted", "0.7."),
 ]
 
 def _rewrite_cargo_lock(lock_text):

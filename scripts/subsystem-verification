@@ -197,7 +197,7 @@ madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_
 
 crate extent_keys production
 madsim //crates/cladefs:madsim_test cladefs/tests/madsim.rs two_daemons_boot_as_hosts_and_one_takes_the_others_cell
-  kms/aws.rs kms/azure.rs kms/background.rs kms/bucket.rs kms/fake_http.rs kms/gcp.rs
+  fips.rs kms/aws.rs kms/azure.rs kms/background.rs kms/bucket.rs kms/fake_http.rs kms/gcp.rs
   kms/gcp/service.rs kms/http.rs kms/local.rs kms/master.rs kms/mod.rs kms/names.rs kms/openbao.rs
   kms/real.rs kms/retry.rs kms/trust.rs kms/vars.rs lib.rs pure_crypto.rs random.rs testing.rs
   testing/gcp.rs testing/openbao.rs xts.rs

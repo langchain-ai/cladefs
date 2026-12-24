@@ -14,6 +14,9 @@ shuttle = ["cladefs_core/shuttle"]
 failpoints = ["fail/failpoints", "cladefs_core/failpoints", "cladefs_fs/failpoints", "cladefs_wire/failpoints", "cladefsd/failpoints"]
 loom = ["cladefs_core/loom"]
 tests-kms = ["testing", "cladefs_core/tests-kms", "cladefs_fs/tests-kms", "cladefs_wire/tests-kms", "cladefsd/tests-kms"]
+# cladefs: cladefsd refuses to start unless AWS-LC reports FIPS mode: Bazel's --config=fips alone,
+# which builds every crate's cryptography on AWS-LC's FIPS module (tools/fips), sets it.
+fips = ["extent_keys/fips"]
 
 [dependencies]
 anyhow.workspace = true

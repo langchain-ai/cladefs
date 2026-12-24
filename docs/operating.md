@@ -144,21 +144,38 @@ Key release build properties:
   with no `-dirty` suffix; `readelf -S` lists `.debug_line`; `ldd` reports `not a dynamic
   executable` (or `statically linked`).
 
-### Firecracker on AWS-LC's FIPS module (`--config=firecracker-fips`)
+### AWS-LC's FIPS module (`--config=fips`)
 
-Firecracker's cryptography (its random numbers and MMDS tokens) runs on aws-lc-rs. By default that
-is aws-lc-sys, AWS-LC's ordinary build. `--config=firecracker-fips` builds `//vendor:firecracker`
-on AWS-LC's FIPS module instead (aws-lc-fips-sys, pinned in `vendor/firecracker_fips/Cargo.toml`),
-with the `fips` feature of the vmm and firecracker crates. With that feature, Firecracker checks at
-startup that AWS-LC reports FIPS mode, logs `AWS-LC FIPS module <version> is active`, and exits
-otherwise. Initializing AWS-LC runs the module's power-on self-tests and integrity check, and
-aborts the process if they fail. The jailer does no cryptography and builds the same either way.
+cladefs's cryptography runs on AWS-LC: aws-lc-rs and aws-lc-sys for encryption at rest, and rustls
+on aws-lc-rs for TLS. By default that is AWS-LC's ordinary build. `--config=fips` builds every
+binary on AWS-LC's FIPS module instead (aws-lc-fips-sys, pinned in `tools/fips/Cargo.toml`). It
+does four things:
+
+- **One AWS-LC, the module.** Every aws-lc-rs and aws-lc-sys of the build resolves to the module's
+  (`//tools/bazel:aws_lc_rs_lib`, `:aws_lc_sys_lib`). That covers Firecracker's own, the crates of
+  cladefs's that Firecracker links, and `extent_keys`' direct EVP calls (AES-256-GCM's streaming
+  tag, AES-256-XTS), so a binary links no other AWS-LC.
+- **FIPS TLS.** rustls is built with its `fips` feature. Its aws-lc-rs provider then offers only
+  FIPS cipher suites (no ChaCha20-Poly1305) and key exchanges, and requires the extended master
+  secret. Every TLS client and server of cladefs's is on that provider: buckets (S3, Azure, GCS
+  over HTTP and gRPC), KMS clients, the AWS SDK's HTTP client, OTLP export, and the 9P/NFS exports'
+  mTLS.
+- **FIPS SigV4.** aws-sigv4, which signs AWS KMS requests, computes its SHA-256 and HMAC-SHA256 on
+  aws-lc-rs (`tools/fips/aws-sigv4-aws-lc.patch`) rather than RustCrypto's.
+- **Startup checks.** Firecracker and cladefsd take their `fips` features. Both refuse to start
+  unless AWS-LC reports FIPS mode, and cladefsd also unless rustls's provider is FIPS. Each logs
+  `AWS-LC FIPS module <version> is active`. Initializing AWS-LC runs the module's power-on
+  self-tests and integrity check, and aborts the process if they fail. The jailer does no
+  cryptography and builds the same either way.
 
 ```sh
+bazel build --config=musl-x86_64 --config=fips //crates/cladefs:cladefsd
 bazel build -c opt --stamp --platforms=//tools/platforms:linux_x86_64_musl \
-  --config=firecracker-fips //vendor:firecracker //vendor:jailer
-bazel test --config=firecracker-fips //vendor/firecracker_fips:fips_mode_test
+  --config=fips //vendor:firecracker //vendor:jailer
+bazel test --config=fips //tools/fips:fips_mode_test //tools/fips:tls_and_sigv4_test
 ```
+
+`--config=firecracker-fips`, the flag's first name, is the same build.
 
 - **Build hosts** need CMake, Go and Perl on the action's `PATH` (`scripts/host-packages.txt`).
   AWS-LC's FIPS build runs Go for its `delocate` and `inject_hash` steps.
@@ -166,14 +183,20 @@ bazel test --config=firecracker-fips //vendor/firecracker_fips:fips_mode_test
   tree whose `main.rs` has no `fips` feature, or that calls `aws_lc_rs::try_fips_mode()` nowhere
   (`//vendor:firecracker_fips_check`). It refuses because such a binary would start without
   saying whether AWS-LC is in FIPS mode.
-- **Run it jailed.** AWS-LC-FIPS 4.3.0 looks for `/dev/sysgenid` on its first random draw. If the
-  path exists, it maps the device for snapshot safety and seeds its DRBG from the OS instead of
-  its CPU-jitter source. A Firecracker process should never see the host's device. The jailer's
+- **Crate bumps.** rustls's `fips` cfg and aws-sigv4's `cladefs_fips` cfg are set in `.bazelrc` by
+  the crates' paths, and aws-sigv4's patch is of 1.6.5. `//tools/fips:tls_and_sigv4_test` fails if
+  a bump of either crate drops them, and cladefsd refuses to start without rustls's.
+- **Run Firecracker jailed.** AWS-LC-FIPS 4.3.0 looks for `/dev/sysgenid` on its first random draw.
+  If the path exists, it maps the device for snapshot safety and seeds its DRBG from the OS instead
+  of its CPU-jitter source. A Firecracker process should never see the host's device. The jailer's
   `/dev` holds only `kvm`, `net/tun`, `urandom`, `userfaultfd`, and `nitro_enclaves` when the host
   has one, so a jailed Firecracker never sees `/dev/sysgenid`. An unjailed Firecracker sees the
   host's whole `/dev`.
-- **Only Firecracker.** cladefsd, cladefs-gofer and `libsqlite_cladefs_ext.so` keep their own
-  cryptography (rustls and aws-lc-rs on aws-lc-sys, among others), which this flag doesn't change.
+- **Not on the module:** hashes that protect nothing secret, which no FIPS boundary covers: SHA-256
+  for rendezvous placement, recovery holder ids and listing digests (`sha2`), SipHash for placement,
+  CRCs, xxHash, MD5 as object_store's content checksum, and SHA-1 as the AWS SDK's SSO token cache
+  file name. `rand` draws ids, fencing and lock tokens, and names; every key, salt and nonce of
+  encryption at rest is the KMS's or the module's (`extent_keys::random`).
 
 ## Host prerequisites and `cladefsd --doctor`
 

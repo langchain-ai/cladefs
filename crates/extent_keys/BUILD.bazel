@@ -3,6 +3,7 @@
 # found in the LICENSE file.
 
 load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("//tools/bazel:fips.bzl", "FIPS_FEATURES", "with_fips_aliases")
 load("//tools/bazel:rust.bzl", "cladefs_rust_library", "cladefs_rust_test")
 
 package(default_visibility = ["//visibility:public"])
@@ -20,11 +21,13 @@ _COMMON_DEPS = [
     "//crates/node_local",
 ]
 
+# --config=fips: aws-lc-rs and aws-lc-sys on AWS-LC's FIPS module (//tools/bazel:aws_lc_rs_lib), with
+# the `fips` feature's check of it (src/fips.rs).
 cladefs_rust_library(
     name = "extent_keys",
     srcs = glob(["src/**/*.rs"]),
-    aliases = aliases(),
-    crate_features = ["crypto"],
+    aliases = with_fips_aliases(aliases()),
+    crate_features = ["crypto"] + FIPS_FEATURES,
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _COMMON_DEPS + all_crate_deps(normal = True),
 )
@@ -46,11 +49,11 @@ cladefs_rust_library(
 cladefs_rust_library(
     name = "extent_keys_testing",
     srcs = glob(["src/**/*.rs"]),
-    aliases = aliases(),
+    aliases = with_fips_aliases(aliases()),
     crate_features = [
         "crypto",
         "testing",
-    ],
+    ] + FIPS_FEATURES,
     crate_name = "extent_keys",
     proc_macro_deps = all_crate_deps(proc_macro = True),
     deps = _COMMON_DEPS + all_crate_deps(normal = True) + [
@@ -60,12 +63,12 @@ cladefs_rust_library(
 
 cladefs_rust_test(
     name = "extent_keys_test",
-    aliases = aliases(normal_dev = True, proc_macro_dev = True),
+    aliases = with_fips_aliases(aliases(normal_dev = True, proc_macro_dev = True)),
     crate = ":extent_keys_testing",
     crate_features = [
         "crypto",
         "testing",
-    ],
+    ] + FIPS_FEATURES,
     data = [
         "//:Cargo.lock",
         "//formats:all",

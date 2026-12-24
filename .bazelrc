@@ -151,12 +151,25 @@ build:musl-x86_64 --platforms=//tools/platforms:linux_x86_64_musl
 build:musl-aarch64 --config=musl-common
 build:musl-aarch64 --platforms=//tools/platforms:linux_aarch64_musl
 
-# Firecracker on AWS-LC's FIPS module (vendor/firecracker_fips): its aws-lc-rs on aws-lc-fips-sys
-# rather than aws-lc-sys, and its `fips` feature, with which it refuses to start unless AWS-LC
-# reports FIPS mode. On top of the build's own configuration, e.g.
-#   bazel build -c opt --config=firecracker-fips --platforms=//tools/platforms:linux_x86_64_musl //vendor:firecracker
-# AWS-LC's FIPS build runs CMake, Go and Perl from the host (scripts/host-packages.txt).
-build:firecracker-fips --//tools/bazel:firecracker_fips=true
+# Everything on AWS-LC's FIPS module (tools/fips), on top of the build's own configuration, e.g.
+#   bazel build --config=musl-x86_64 --config=fips //crates/cladefs:cladefsd
+#   bazel build -c opt --config=fips --platforms=//tools/platforms:linux_x86_64_musl //vendor:firecracker
+# - every aws-lc-rs and aws-lc-sys of the build is the module's (//tools/bazel:aws_lc_rs_lib);
+# - rustls is built with its `fips` feature, so that its aws-lc-rs provider, which every TLS client
+#   of the build's is on (reqwest, object_store, tonic, the AWS SDK's, OTLP's), offers FIPS cipher
+#   suites and key exchanges alone, and requires the extended master secret;
+# - aws-sigv4 signs AWS requests on aws-lc-rs (tools/fips/aws-sigv4-aws-lc.patch);
+# - Firecracker and cladefsd take their `fips` features, and refuse to start unless AWS-LC reports
+#   FIPS mode.
+# rustls's and aws-sigv4's flags name their crates' paths in @crates; //tools/fips:tls_and_sigv4_test
+# fails if a crate bump moves them. AWS-LC's FIPS build runs CMake, Go and Perl from the host
+# (scripts/host-packages.txt).
+build:fips --//tools/bazel:fips=true
+build:fips '--@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+crates__rustls-0.@--cfg=feature="fips"'
+build:fips --@rules_rust//rust/settings:per_crate_rustc_flag=external/rules_rust++crate+crates__aws-sigv4-1.@--cfg=cladefs_fips
+# The name Firecracker's FIPS build had first: Firecracker links cladefs's crates, and so their
+# AWS-LC, so it is no build of its own.
+build:firecracker-fips --config=fips
 
 # RewindVM probe-guided exploration build: musl + debug assertions + failpoints + /dev/rewind-cov BUGGIFY & probes (no LLVM SanCov).
 build:rewind --config=musl-aarch64

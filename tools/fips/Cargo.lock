@@ -27,13 +27,21 @@ dependencies = [
 
 [[package]]
 name = "aws-lc-rs"
-version = "1.18.0"
+version = "1.18.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ce2b2dcc879c3bae0d371e77c99f2238400ef24ec001394befa67b6e543add9e"
+checksum = "faac5829c2b74c28f830747e7818ccfb684261b5f48a1118b1e2a13d36dfab13"
 dependencies = [
  "aws-lc-fips-sys",
  "untrusted",
  "zeroize",
+]
+
+[[package]]
+name = "aws_lc_fips"
+version = "0.0.0"
+dependencies = [
+ "aws-lc-fips-sys",
+ "aws-lc-rs",
 ]
 
 [[package]]
@@ -117,14 +125,6 @@ name = "find-msvc-tools"
 version = "0.1.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3e0f1c7c3a72c66fd80abe965175f7523475c0489a87d3ff9d6e8c87d87a9d2d"
-
-[[package]]
-name = "firecracker_fips"
-version = "0.0.0"
-dependencies = [
- "aws-lc-fips-sys",
- "aws-lc-rs",
-]
 
 [[package]]
 name = "glob"

@@ -1,0 +1,30 @@
+# Copyright 2026 The cladefs Authors. All rights reserved.
+# Use of this source code is governed by a BSD-style license that can be
+# found in the LICENSE file.
+
+# AWS-LC's FIPS module, for cladefs's FIPS build (--config=fips): the crates
+# @aws_lc_fips_crates resolves from this manifest and the Cargo.lock beside it. Under the flag,
+# aws-lc-rs and aws-lc-sys of @crates and @firecracker_crates resolve to these
+# (//tools/bazel:aws_lc_rs_lib, //tools/bazel:aws_lc_sys_lib, vendor/BUILD.bazel), so that every
+# binary of the build has one AWS-LC, the FIPS module. Nothing builds this package itself.
+#
+# The versions are pinned exactly, as the FIPS module a build links is a choice of its own:
+# aws-lc-fips-sys 0.14.5 builds AWS-LC-FIPS 4.3.0. aws-lc-rs is the version Cargo.lock pins for
+# @crates. A bump moves them on purpose, and updates the lock (`cargo generate-lockfile` here).
+[package]
+name = "aws_lc_fips"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[lib]
+path = "lib.rs"
+
+[dependencies]
+# @crates' features of aws-lc-rs less aws-lc-sys (and prebuilt-nasm, aws-lc-sys's alone), with
+# `fips`.
+aws-lc-rs = { version = "=1.18.2", default-features = false, features = ["fips", "alloc", "ring-io", "ring-sig-verify"] }
+aws-lc-fips-sys = "=0.14.5"
+
+# Its own workspace, not the root's.
+[workspace]
