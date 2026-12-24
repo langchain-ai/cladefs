@@ -155,13 +155,16 @@ _FIPS_FEATURES = select({
 
 # A tree without that check would build a binary on the FIPS module that never says whether it is
 # in FIPS mode, and starts anyway: --config=firecracker-fips refuses such a tree rather than build it.
+# The check is an (empty) crate the binary depends on, not compile_data of the binary's: a generated
+# file among a crate's srcs or compile_data has rules_rust link every source of it under bazel-out,
+# where vendor/firecracker/src/... can't sit beside the binary's own output, vendor/firecracker.
 genrule(
     name = "firecracker_fips_check",
     srcs = glob([
         "firecracker/src/firecracker/src/**/*.rs",
         "firecracker/src/vmm/src/**/*.rs",
     ]),
-    outs = ["firecracker_fips_check.ok"],
+    outs = ["firecracker_fips_check.rs"],
     cmd = """
 main=vendor/firecracker/src/firecracker/src/main.rs
 if ! grep -q 'feature = "fips"' "$$main" ||
@@ -170,7 +173,7 @@ if ! grep -q 'feature = "fips"' "$$main" ||
   echo "--config=firecracker-fips needs a Firecracker tree that carries one" >&2
   exit 1
 fi
-touch $@
+echo '//! vendor/firecracker has its FIPS-mode check at startup (vendor/BUILD.bazel).' >$@
 """,
     target_compatible_with = select({
         "//tools/bazel:firecracker_fips_enabled": [],
@@ -178,8 +181,19 @@ touch $@
     }),
 )
 
+rust_library(
+    name = "firecracker_fips_checked",
+    srcs = [":firecracker_fips_check"],
+    crate_root = ":firecracker_fips_check",
+    edition = "2024",
+    target_compatible_with = select({
+        "//tools/bazel:firecracker_fips_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
 _FIPS_CHECK = select({
-    "//tools/bazel:firecracker_fips_enabled": [":firecracker_fips_check"],
+    "//tools/bazel:firecracker_fips_enabled": [":firecracker_fips_checked"],
     "//conditions:default": [],
 })
 
@@ -319,7 +333,6 @@ rust_binary(
     srcs = glob(["firecracker/src/firecracker/src/**/*.rs"]),
     crate_features = ["cladefs"] + _FIPS_FEATURES,
     crate_root = "firecracker/src/firecracker/src/main.rs",
-    compile_data = _FIPS_CHECK,
     edition = "2024",
     link_deps = LINUX_LLD_LINK_DEPS,
     proc_macro_deps = _FIRECRACKER_PROC_MACRO_DEPS,
@@ -327,7 +340,7 @@ rust_binary(
         "CARGO_PKG_VERSION": "1.18.0",
     },
     target_compatible_with = ["@platforms//os:linux"],
-    deps = _FIRECRACKER_DEPS,
+    deps = _FIRECRACKER_DEPS + _FIPS_CHECK,
 )
 
 rust_test(
