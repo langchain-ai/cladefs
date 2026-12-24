@@ -158,6 +158,7 @@ _FIPS_FEATURES = select({
 # The check is an (empty) crate the binary depends on, not compile_data of the binary's: a generated
 # file among a crate's srcs or compile_data has rules_rust link every source of it under bazel-out,
 # where vendor/firecracker/src/... can't sit beside the binary's own output, vendor/firecracker.
+# It greps its inputs by name: Bazel's sandbox links them in, and `grep -r` skips symlinks.
 genrule(
     name = "firecracker_fips_check",
     srcs = glob([
@@ -168,7 +169,7 @@ genrule(
     cmd = """
 main=vendor/firecracker/src/firecracker/src/main.rs
 if ! grep -q 'feature = "fips"' "$$main" ||
-   ! grep -rqF 'try_fips_mode()' vendor/firecracker/src/firecracker/src vendor/firecracker/src/vmm/src; then
+   ! grep -qF 'try_fips_mode()' $(SRCS); then
   echo 'vendor/firecracker has no FIPS-mode check at startup (a fips feature calling aws_lc_rs::try_fips_mode()):' >&2
   echo "--config=fips needs a Firecracker tree that carries one" >&2
   exit 1
