@@ -151,6 +151,13 @@ build:musl-x86_64 --platforms=//tools/platforms:linux_x86_64_musl
 build:musl-aarch64 --config=musl-common
 build:musl-aarch64 --platforms=//tools/platforms:linux_aarch64_musl
 
+# Firecracker on AWS-LC's FIPS module (vendor/firecracker_fips): its aws-lc-rs on aws-lc-fips-sys
+# rather than aws-lc-sys, and its `fips` feature, with which it refuses to start unless AWS-LC
+# reports FIPS mode. On top of the build's own configuration, e.g.
+#   bazel build -c opt --config=firecracker-fips --platforms=//tools/platforms:linux_x86_64_musl //vendor:firecracker
+# AWS-LC's FIPS build runs CMake, Go and Perl from the host (scripts/host-packages.txt).
+build:firecracker-fips --//tools/bazel:firecracker_fips=true
+
 # RewindVM probe-guided exploration build: musl + debug assertions + failpoints + /dev/rewind-cov BUGGIFY & probes (no LLVM SanCov).
 build:rewind --config=musl-aarch64
 build:rewind --//tools/bazel:rewind_cov=true

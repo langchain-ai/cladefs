@@ -138,11 +138,70 @@ rust_library(
     ],
 )
 
+# --config=firecracker-fips: aws-lc-rs on AWS-LC's FIPS module (vendor/firecracker_fips), and the
+# `fips` feature of the vmm and firecracker crates, with which Firecracker checks at startup that
+# AWS-LC reports FIPS mode, logs the module's version, and exits otherwise. Every other build:
+# @firecracker_crates' aws-lc-rs, on aws-lc-sys, and no `fips` feature. The jailer does no
+# cryptography and builds the same either way.
+_AWS_LC_RS = select({
+    "//tools/bazel:firecracker_fips_enabled": ["@firecracker_fips_crates//:aws-lc-rs"],
+    "//conditions:default": ["@firecracker_crates//:aws-lc-rs"],
+})
+
+_FIPS_FEATURES = select({
+    "//tools/bazel:firecracker_fips_enabled": ["fips"],
+    "//conditions:default": [],
+})
+
+# A tree without that check would build a binary on the FIPS module that never says whether it is
+# in FIPS mode, and starts anyway: --config=firecracker-fips refuses such a tree rather than build it.
+# The check is an (empty) crate the binary depends on, not compile_data of the binary's: a generated
+# file among a crate's srcs or compile_data has rules_rust link every source of it under bazel-out,
+# where vendor/firecracker/src/... can't sit beside the binary's own output, vendor/firecracker.
+# It greps its inputs by name: Bazel's sandbox links them in, and `grep -r` skips symlinks.
+genrule(
+    name = "firecracker_fips_check",
+    srcs = glob([
+        "firecracker/src/firecracker/src/**/*.rs",
+        "firecracker/src/vmm/src/**/*.rs",
+    ]),
+    outs = ["firecracker_fips_check.rs"],
+    cmd = """
+main=vendor/firecracker/src/firecracker/src/main.rs
+if ! grep -q 'feature = "fips"' "$$main" ||
+   ! grep -qF 'try_fips_mode()' $(SRCS); then
+  echo 'vendor/firecracker has no FIPS-mode check at startup (a fips feature calling aws_lc_rs::try_fips_mode()):' >&2
+  echo "--config=firecracker-fips needs a Firecracker tree that carries one" >&2
+  exit 1
+fi
+echo '//! vendor/firecracker has its FIPS-mode check at startup (vendor/BUILD.bazel).' >$@
+""",
+    target_compatible_with = select({
+        "//tools/bazel:firecracker_fips_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+rust_library(
+    name = "firecracker_fips_checked",
+    srcs = [":firecracker_fips_check"],
+    crate_root = ":firecracker_fips_check",
+    edition = "2024",
+    target_compatible_with = select({
+        "//tools/bazel:firecracker_fips_enabled": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
+
+_FIPS_CHECK = select({
+    "//tools/bazel:firecracker_fips_enabled": [":firecracker_fips_checked"],
+    "//conditions:default": [],
+})
+
 _VMM_COMMON_DEPS = [
     ":acpi_tables",
     "//crates/cladefs",
     "//crates/virtio_extent",
-    "@firecracker_crates//:aws-lc-rs",
     "@firecracker_crates//:base64",
     "@firecracker_crates//:bitcode",
     "@firecracker_crates//:bitflags",
@@ -176,7 +235,7 @@ _VMM_COMMON_DEPS = [
 ] + select({
     "@platforms//cpu:aarch64": ["@firecracker_crates//:vm-fdt"],
     "//conditions:default": [],
-})
+}) + _AWS_LC_RS
 
 _VMM_PROC_MACRO_DEPS = [
     "@firecracker_crates//:displaydoc",
@@ -185,7 +244,7 @@ _VMM_PROC_MACRO_DEPS = [
 rust_library(
     name = "vmm",
     srcs = glob(["firecracker/src/vmm/src/**/*.rs"]),
-    crate_features = ["cladefs"],
+    crate_features = ["cladefs"] + _FIPS_FEATURES,
     crate_name = "vmm",
     crate_root = "firecracker/src/vmm/src/lib.rs",
     edition = "2024",
@@ -197,7 +256,7 @@ rust_library(
 rust_test(
     name = "vmm_test",
     srcs = glob(["firecracker/src/vmm/src/**/*.rs"]),
-    crate_features = ["cladefs"],
+    crate_features = ["cladefs"] + _FIPS_FEATURES,
     crate_name = "vmm",
     crate_root = "firecracker/src/vmm/src/lib.rs",
     data = glob(["firecracker/src/vmm/src/test_utils/**/*"]),
@@ -258,7 +317,7 @@ rust_library(
         ["firecracker/src/firecracker/src/**/*.rs"],
         exclude = ["firecracker/src/firecracker/src/main.rs"],
     ),
-    crate_features = ["cladefs"],
+    crate_features = ["cladefs"] + _FIPS_FEATURES,
     crate_name = "firecracker",
     crate_root = "firecracker/src/firecracker/src/lib.rs",
     edition = "2024",
@@ -273,7 +332,7 @@ rust_library(
 rust_binary(
     name = "firecracker",
     srcs = glob(["firecracker/src/firecracker/src/**/*.rs"]),
-    crate_features = ["cladefs"],
+    crate_features = ["cladefs"] + _FIPS_FEATURES,
     crate_root = "firecracker/src/firecracker/src/main.rs",
     edition = "2024",
     link_deps = LINUX_LLD_LINK_DEPS,
@@ -282,13 +341,13 @@ rust_binary(
         "CARGO_PKG_VERSION": "1.18.0",
     },
     target_compatible_with = ["@platforms//os:linux"],
-    deps = _FIRECRACKER_DEPS,
+    deps = _FIRECRACKER_DEPS + _FIPS_CHECK,
 )
 
 rust_test(
     name = "firecracker_test",
     crate = ":firecracker",
-    crate_features = ["cladefs"],
+    crate_features = ["cladefs"] + _FIPS_FEATURES,
     link_deps = LINUX_LLD_LINK_DEPS,
     proc_macro_deps = _FIRECRACKER_PROC_MACRO_DEPS,
     tags = ["firecracker"],

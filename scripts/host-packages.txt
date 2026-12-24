@@ -17,6 +17,9 @@ clang libclang-dev llvm lld libclang-rt-dev
 musl-tools
 # Firecracker's seccompiler.
 libseccomp-dev
+# AWS-LC's FIPS module, for Firecracker's --config=firecracker-fips build: CMake, and Go and Perl
+# for its delocate and inject_hash steps.
+cmake golang-go perl
 # The root filesystems of guests that need one, and the image of fxfs-guest-docker-dax's
 # containers.
 podman busybox-static

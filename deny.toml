@@ -3,9 +3,9 @@
 # found in the LICENSE file.
 
 # What cargo-deny holds every lock file's dependencies to (scripts/audit.sh, board 8605): the
-# workspace's, guest/rust's, guest/tests' and vendor/firecracker.lock. CI checks licences, bans and
-# sources on each push; the nightly checks advisories, so that one published overnight fails no
-# unrelated push.
+# workspace's, guest/rust's, guest/tests', vendor/firecracker.lock and
+# vendor/firecracker_fips/Cargo.lock. CI checks licences, bans and sources on each push; the
+# nightly checks advisories, so that one published overnight fails no unrelated push.
 
 [graph]
 # Every feature's dependencies, the optional ones too, for every target.
@@ -70,7 +70,7 @@ allow = [
     "Zlib",
 ]
 confidence-threshold = 0.93
-# One list for four locks, some of whose licences only one holds.
+# One list for five locks, some of whose licences only one holds.
 unused-allowed-license = "allow"
 # The workspaces' own crates, which are published nowhere.
 private = { ignore = true }
@@ -81,6 +81,10 @@ exceptions = [
     # cladefs: openmetrics-parser, a test's alone, in no binary: the daemon's /metrics parsed as a
     # scraper parses it (board 10482, hotbed question 552).
     { crate = "openmetrics-parser", allow = ["LGPL-3.0"] },
+    # AWS-LC's FIPS module (vendor/firecracker_fips, Firecracker's --config=firecracker-fips build
+    # alone): its FIPS branch keeps parts of OpenSSL under OpenSSL's original licence (the crate's
+    # "ISC AND (Apache-2.0 OR ISC) AND OpenSSL"), not an OSI licence.
+    { crate = "aws-lc-fips-sys", allow = ["OpenSSL"] },
 ]
 
 [bans]

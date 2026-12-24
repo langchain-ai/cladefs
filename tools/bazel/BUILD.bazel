@@ -39,6 +39,13 @@ bool_flag(
     build_setting_default = False,
 )
 
+# Builds Firecracker (//vendor:firecracker) on AWS-LC's FIPS module, with its `fips` feature
+# (--config=firecracker-fips; vendor/firecracker_fips). Off in every other build.
+bool_flag(
+    name = "firecracker_fips",
+    build_setting_default = False,
+)
+
 # Enables /dev/rewind-cov BUGGIFY, named probes, and rewind fault hooks (--config=rewind).
 bool_flag(
     name = "rewind_cov",
@@ -74,6 +81,11 @@ config_setting(
 config_setting(
     name = "fuzz_enabled",
     flag_values = {":fuzz": "true"},
+)
+
+config_setting(
+    name = "firecracker_fips_enabled",
+    flag_values = {":firecracker_fips": "true"},
 )
 
 config_setting(
